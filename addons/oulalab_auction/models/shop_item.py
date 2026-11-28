@@ -42,14 +42,21 @@ def fmt_clp(amount):
     return "$" + "{:,.0f}".format(amount or 0).replace(",", ".")
 
 
+def _field_text(value):
+    """Convierte de forma segura campos de Studio (Char, Selection, Many2one o Many2many) a texto."""
+    if not value:
+        return False
+    if hasattr(value, "_name"):
+        return value[:1].display_name if value else False
+    return str(value)
+
+
 def garment_type_of(product):
     """Tipo de prenda para los filtros web: la clasificación de Studio
     (Abrigo, Falda, Blazer…). La categoría de producto no sirve: las prendas en
     liquidación están todas en la categoría de subastas y ventas."""
     if product and "x_studio_clasificacion_de_la_prenda" in product._fields:
-        value = product.x_studio_clasificacion_de_la_prenda
-        if value:
-            return value.display_name if hasattr(value, "display_name") else str(value)
+        return _field_text(product.x_studio_clasificacion_de_la_prenda)
     return False
 
 
@@ -216,7 +223,7 @@ class LiquidationShopItem(models.Model):
         for rec in self:
             prod = rec.product_id
             value = prod.x_studio_talla if prod and "x_studio_talla" in prod._fields else False
-            rec.size = str(value) if value else False
+            rec.size = _field_text(value)
 
     def _compute_web_title(self):
         for rec in self:
