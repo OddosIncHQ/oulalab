@@ -1,25 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
-    <record id="view_partner_form_inherit_oulalab_bo_client" model="ir.ui.view">
-        <field name="name">res.partner.form.inherit.oulalab.bo.client</field>
+    <record id="view_partner_form_inherit_oulalab_auction" model="ir.ui.view">
+        <field name="name">res.partner.form.inherit.oulalab.auction</field>
         <field name="model">res.partner</field>
         <field name="inherit_id" ref="base.view_partner_form"/>
         <field name="arch" type="xml">
             <xpath expr="//notebook" position="inside">
-                <page string="BO Client (Sync)" name="oulalab_bo_client_sync_page" invisible="is_company">
+                <page string="Subastas OulaLab" name="oulalab_auction_page">
                     <group>
-                        <group string="Datos Cliente BackOffice">
-                            <field name="x_bo_client_id"/>
-                            <field name="x_bo_client_name"/>
-                            <field name="x_bo_client_last_name"/>
-                            <field name="x_bo_client_email"/>
-                            <field name="x_bo_client_mobile"/>
-                            <field name="x_bo_client_commune_id"/>
+                        <group string="Membresía y Origen">
+                            <field name="is_oulalab_member"/>
+                            <field name="auction_source"/>
+                            <field name="auction_bid_count"/>
                         </group>
-                        <group string="Estado y Auditoría BO">
-                            <field name="x_bo_active"/>
-                            <field name="x_bo_created_at"/>
-                            <field name="x_bo_last_sync_at"/>
+                        <group string="Entrega y Términos">
+                            <field name="auction_delivery_mode"/>
+                            <field name="auction_commune"/>
+                            <field name="auction_terms_version"/>
+                            <field name="auction_terms_accepted_at"/>
                         </group>
                     </group>
                 </page>
