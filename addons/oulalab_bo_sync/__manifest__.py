@@ -8,7 +8,7 @@ Módulo de integración para Odoo 19 Enterprise donde el BackOffice (BO) de Oula
 a una Bandeja de Revisión Previa (Staging) con motor de validaciones e incongruencias antes de registrar cambios en Odoo.
     ''',
     'author': 'OulaLab Tech',
-    'website': 'https://oulalab.com',
+    'website': 'https://www.oulalab.com',
     'license': 'LGPL-3',
     'depends': [
         'base',
