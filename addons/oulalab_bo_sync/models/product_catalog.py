@@ -1,66 +1,16 @@
 import re
+import base64
+import urllib.request
+from markupsafe import Markup
 from odoo import api, fields, models
 
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
-
-BO_STYLE_NAMES = {
-    'boho', 'cargo', 'casual', 'clásico', 'clasico', 'contemporáneo', 'contemporaneo',
-    'country', 'cowgirl', 'edgy', 'elegante', 'glam', 'grunge', 'gráfico', 'grafico',
-    'kitsch', 'maximalista', 'minimalista', 'moderno', 'moto', 'noventero',
-    'office / sastrero', 'outbound', 'party', 'patchwork', 'pop', 'preppy', 'punk',
-    'retro', 'rockero', 'romántico', 'romantico', 'setentero', 'sofisticada',
-    'vanguardista', 'vintage', 'western',
-}
-
-# Mapeo de nombres repetidos/sinónimos del BO -> Nombre canónico limpio en Odoo
-BO_CATEGORY_CANONICAL_MAP = {
-    'chaquetas': 'Chaquetas y Blazers',
-    'sweaters y polerones': 'Tejidos y Sudaderas',
-    'knitwear': 'Tejidos y Sudaderas',
-    'sweaters, hoodies & other warm vest': 'Tejidos y Sudaderas',
-    'gilet': 'Abrigos',
-    'lencera': 'Poleras y Tops',
-    'shirts, tops & blouses': 'Poleras y Tops',
-    'dresses & skirts': 'Vestidos',
-    'vestidos y enteritos': 'Vestidos',
-    'jumpsuits & other one piece apparels': 'Enteritos',
-}
-
-# Subcategorías que deben quedar anidadas bajo un padre específico (en minúsculas)
-BO_SUBCATEGORY_PARENT_MAP = {
-    'maxi': 'Vestidos',
-    'midi': 'Vestidos',
-    'mini': 'Vestidos',
-    'faldas maxi': 'Faldas',
-    'faldas midi': 'Faldas',
-    'faldas mini': 'Faldas',
-    'skorts': 'Faldas',
-    'abrigos de pelo': 'Abrigos',
-}
 
 
 class ProductCategory(models.Model):
     _inherit = 'product.category'
 
     x_bo_category_uuid = fields.Char(string='UUID Categoría BO', index=True, copy=False)
-
-    @api.model
-    def _get_default_bo_parent_category(self):
-        """
-        Retorna la categoría padre oficial para mantener la estructura y herencia de rutas:
-        All / Saleable / Leaseback Products / BO Categories / Subscription Apparels
-        """
-        target = self.env.ref('__export__.product_category_114_dad98ea9', raise_if_not_found=False)
-        if target:
-            return target
-        target = self.search([
-            ('complete_name', '=', 'All / Saleable / Leaseback Products / BO Categories / Subscription Apparels')
-        ], limit=1)
-        if target:
-            return target
-        return self.search([
-            ('complete_name', '=', 'All / Saleable / Leaseback Products / BO Categories')
-        ], limit=1)
 
     @api.model
     def _find_by_bo_uuid(self, cat_uuid):
@@ -74,89 +24,36 @@ class ProductCategory(models.Model):
     @api.model
     def upsert_from_bo_category(self, row, dry_run=False):
         cat_uuid = (row.get('Id') or row.get('ID') or '').strip()
-        raw_name = (row.get('Nombre') or '').strip()
-        if not raw_name or UUID_RE.match(raw_name):
+        name = (row.get('Nombre') or '').strip()
+        if not name or UUID_RE.match(name):
             return 'skipped', self.browse(), 'Fila de categoría sin Nombre válido.'
 
-        name_lower = raw_name.lower()
+        existing = self._find_by_bo_uuid(cat_uuid) if cat_uuid else self.browse()
+        if not existing:
+            existing = self.search([('name', '=ilike', name)], limit=1)
 
-        # 1. Estilos del BO -> derivar a product.tag para no ensuciar product.category
-        if name_lower in BO_STYLE_NAMES:
-            if not dry_run:
-                Tag = self.env['product.tag'].sudo()
-                if not Tag.search([('name', '=ilike', raw_name)], limit=1):
-                    Tag.create({'name': raw_name})
-            return 'skipped', self.browse(), f"Estilo '{raw_name}' derivado a Etiqueta (product.tag), omitido de categorías."
-
-        default_parent = self._get_default_bo_parent_category()
-
-        # 2. Resolver nombre canónico (unifica repetidas) y padre esperado (subcategorías)
-        canonical_name = BO_CATEGORY_CANONICAL_MAP.get(name_lower, raw_name)
-        expected_parent = default_parent
-        parent_name = BO_SUBCATEGORY_PARENT_MAP.get(name_lower)
-        if parent_name and default_parent:
-            parent_cat = self.search([
-                ('name', '=ilike', parent_name),
-                ('id', 'child_of', default_parent.id),
-            ], limit=1)
-            if parent_cat:
-                expected_parent = parent_cat
-
-        # 3. Buscar categoría existente: primero por nombre canónico dentro de Subscription Apparels
-        existing = self.browse()
-        if expected_parent:
-            existing = self.search([
-                ('name', '=ilike', canonical_name),
-                ('id', 'child_of', expected_parent.id),
-            ], limit=1)
-        if not existing and default_parent:
-            existing = self.search([
-                ('name', '=ilike', canonical_name),
-                ('id', 'child_of', default_parent.id),
-            ], limit=1)
-        if not existing and cat_uuid:
-            existing = self._find_by_bo_uuid(cat_uuid).filtered(
-                lambda c: not default_parent or c.id in self.search([('id', 'child_of', default_parent.id)]).ids
-            )[:1]
-
-        # 4. Vincular UUID(s) a la categoría canónica existente sin romper jerarquía
-        if existing:
-            if not dry_run:
-                for cat in existing:
-                    cat_vals = {}
-                    if cat_uuid:
-                        if not cat.x_bo_category_uuid:
-                            cat_vals['x_bo_category_uuid'] = cat_uuid
-                        if 'x_studio_id_bo_categoria' in self._fields:
-                            cur = (cat.x_studio_id_bo_categoria or '').strip()
-                            existing_uuids = [u.strip() for u in cur.split(',') if u.strip()]
-                            if cat_uuid not in existing_uuids:
-                                existing_uuids.append(cat_uuid)
-                                cat_vals['x_studio_id_bo_categoria'] = ','.join(existing_uuids)
-                    # Solo reubicar si estaba huérfana (sin padre) o si es subcategoría mal ubicada
-                    if expected_parent and cat.id != expected_parent.id:
-                        if not cat.parent_id or (parent_name and cat.parent_id != expected_parent):
-                            cat_vals['parent_id'] = expected_parent.id
-                    if cat_vals:
-                        cat.with_context(skip_bo_outbound=True).write(cat_vals)
-
-            alias_note = f" (consolidada desde '{raw_name}')" if canonical_name != raw_name else ''
-            return 'updated', existing[:1], f"Categoría vinculada: {existing[:1].complete_name}{alias_note}"
-
-        # 5. Crear categoría nueva siempre dentro de la rama correcta
-        create_vals = {
-            'name': canonical_name,
-            'parent_id': expected_parent.id if expected_parent else False,
-        }
+        vals = {}
         if cat_uuid:
-            create_vals['x_bo_category_uuid'] = cat_uuid
+            vals['x_bo_category_uuid'] = cat_uuid
             if 'x_studio_id_bo_categoria' in self._fields:
-                create_vals['x_studio_id_bo_categoria'] = cat_uuid
+                for cat in existing:
+                    cur = (cat.x_studio_id_bo_categoria or '').strip()
+                    if cat_uuid not in cur:
+                        new_val = f"{cur},{cat_uuid}" if cur else cat_uuid
+                        if not dry_run:
+                            cat.with_context(skip_bo_outbound=True).write({'x_studio_id_bo_categoria': new_val, 'x_bo_category_uuid': cat_uuid})
+
+        if existing:
+            if not dry_run and vals:
+                existing.with_context(skip_bo_outbound=True).write(vals)
+            return 'updated', existing[:1], f"Categoría vinculada ({name})"
+
+        create_vals = {'name': name, **vals}
+        if 'x_studio_id_bo_categoria' in self._fields and cat_uuid:
+            create_vals['x_studio_id_bo_categoria'] = cat_uuid
         if not dry_run:
             existing = self.with_context(skip_bo_outbound=True).create(create_vals)
-
-        parent_label = expected_parent.name if expected_parent else 'Subscription Apparels'
-        return 'created', existing, f"Categoría creada bajo {parent_label}: {canonical_name}"
+        return 'created', existing, f"Categoría creada ({name})"
 
 
 class ProductTag(models.Model):
@@ -191,14 +88,9 @@ class ProductTag(models.Model):
 
     @api.model
     def upsert_from_bo_occasion(self, row, dry_run=False):
-        clean_row = {
-            str(k).lstrip('\ufeff').strip().lower(): (str(v).strip() if v is not None else '')
-            for k, v in row.items()
-            if k is not None
-        }
-        name = clean_row.get('nombre') or clean_row.get('descripción') or clean_row.get('descripcion') or ''
+        name = (row.get('Nombre') or '').strip()
         if not name:
-            return 'skipped', self.browse(), 'Fila de ocasión sin Nombre ni Descripción (registro vacío en BO).'
+            return 'skipped', self.browse(), 'Fila de ocasión sin Nombre (registro vacío en BO).'
 
         existing = self.search([('name', '=ilike', name)], limit=1)
         if existing:
@@ -212,8 +104,23 @@ class ProductTag(models.Model):
     def upsert_from_bo_collection(self, row, dry_run=False):
         col_uuid = (row.get('Id') or row.get('ID') or '').strip()
         name = (row.get('Nombre') or '').strip()
+        brand_name = (row.get('Marca') or '').strip()
+        cats_raw = (row.get('Categorías') or '').strip()
+        single_img = (row.get('Imagen') or '').strip()
+
         if not name or name == col_uuid or UUID_RE.match(name):
             return 'skipped', self.browse(), f"Fila de colección sin nombre descriptivo ({name or col_uuid})."
+
+        # Si trae Marca/Categorías/Imagen (export The Collection de prendas), sincronizar también sobre product.template
+        if brand_name or cats_raw or single_img:
+            garment_row = {
+                'Id': col_uuid,
+                'Nombre': name,
+                'Marca': brand_name,
+                'Categorías': cats_raw,
+                'foto_1': single_img,
+            }
+            return self.env['product.template'].upsert_from_bo_garment(garment_row, dry_run=dry_run)
 
         domain = [('name', '=ilike', name)]
         if col_uuid:
@@ -239,6 +146,85 @@ class ProductTemplate(models.Model):
     x_bo_operational_status = fields.Char(string='Estado Operativo BO', copy=False)
     x_bo_photo_urls = fields.Text(string='URLs Fotos BO', copy=False)
     x_bo_sku = fields.Char(string='Código SKU BO Sync', index=True, copy=False)
+    x_bo_image_url_1 = fields.Char(string='URL Imagen 1 (BO)', copy=False)
+    x_bo_image_url_2 = fields.Char(string='URL Imagen 2 (BO)', copy=False)
+    x_bo_image_url_3 = fields.Char(string='URL Imagen 3 (BO)', copy=False)
+    x_bo_image_url_4 = fields.Char(string='URL Imagen 4 (BO)', copy=False)
+    x_bo_image_url_5 = fields.Char(string='URL Imagen 5 (BO)', copy=False)
+    x_bo_image_url_6 = fields.Char(string='URL Imagen 6 (BO)', copy=False)
+    x_bo_image_url_7 = fields.Char(string='URL Imagen 7 (BO)', copy=False)
+    x_bo_image_url_8 = fields.Char(string='URL Imagen 8 (BO)', copy=False)
+    x_bo_image_url_9 = fields.Char(string='URL Imagen 9 (BO)', copy=False)
+    x_bo_main_image_url = fields.Char(string='URL Imagen Principal Ficha (Última Foto BO)', copy=False)
+    x_bo_gallery_html = fields.Html(string='Galería Visual BO', compute='_compute_x_bo_gallery_html', sanitize=False)
+
+    @api.depends(
+        'x_bo_image_url_1', 'x_bo_image_url_2', 'x_bo_image_url_3',
+        'x_bo_image_url_4', 'x_bo_image_url_5', 'x_bo_image_url_6',
+        'x_bo_image_url_7', 'x_bo_image_url_8', 'x_bo_image_url_9',
+        'x_bo_main_image_url',
+    )
+    def _compute_x_bo_gallery_html(self):
+        for rec in self:
+            urls = [
+                rec.x_bo_image_url_1, rec.x_bo_image_url_2, rec.x_bo_image_url_3,
+                rec.x_bo_image_url_4, rec.x_bo_image_url_5, rec.x_bo_image_url_6,
+                rec.x_bo_image_url_7, rec.x_bo_image_url_8, rec.x_bo_image_url_9,
+            ]
+            clean_urls = [u.strip() for u in urls if u and u.strip()]
+            if not clean_urls:
+                rec.x_bo_gallery_html = Markup('<p class="text-muted">Sin imágenes BO registradas para esta prenda.</p>')
+                continue
+            main_url = (rec.x_bo_main_image_url or clean_urls[-1]).strip()
+            cards = []
+            for idx, u in enumerate(clean_urls, start=1):
+                is_main = (u == main_url)
+                border = '3px solid #714B67' if is_main else '1px solid #dee2e6'
+                badge = '<div style="background:#714B67;color:#fff;font-size:11px;padding:2px 6px;border-radius:3px;margin-top:4px;font-weight:600;">★ Ficha Odoo (Última)</div>' if is_main else f'<div style="color:#6c757d;font-size:11px;margin-top:4px;">Foto {idx}</div>'
+                cards.append(
+                    f'<div style="display:inline-block;margin:6px;padding:6px;border:{border};border-radius:6px;text-align:center;vertical-align:top;background:#fff;width:155px;">'
+                    f'<a href="{u}" target="_blank" rel="noopener noreferrer">'
+                    f'<img src="{u}" style="width:140px;height:185px;object-fit:cover;border-radius:4px;" loading="lazy"/>'
+                    f'</a>{badge}</div>'
+                )
+            rec.x_bo_gallery_html = Markup('<div>' + ''.join(cards) + '</div>')
+
+    @api.model
+    def _download_image_b64_from_url(self, url):
+        if not url or not str(url).strip().startswith(('http://', 'https://')):
+            return False
+        try:
+            req = urllib.request.Request(
+                str(url).strip(),
+                headers={'User-Agent': 'Odoo-19-OulaLab-Sync/1.0'},
+                method='GET',
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.getcode() == 200:
+                    raw = resp.read()
+                    if raw and len(raw) > 100:
+                        return base64.b64encode(raw)
+        except Exception:
+            return False
+        return False
+
+    def action_fetch_bo_main_image(self):
+        for rec in self:
+            urls = [
+                rec.x_bo_image_url_1, rec.x_bo_image_url_2, rec.x_bo_image_url_3,
+                rec.x_bo_image_url_4, rec.x_bo_image_url_5, rec.x_bo_image_url_6,
+                rec.x_bo_image_url_7, rec.x_bo_image_url_8, rec.x_bo_image_url_9,
+            ]
+            clean = [u.strip() for u in urls if u and u.strip()]
+            target_url = (rec.x_bo_main_image_url or (clean[-1] if clean else '')).strip()
+            if not target_url:
+                continue
+            img_b64 = self._download_image_b64_from_url(target_url)
+            if img_b64:
+                rec.with_context(skip_bo_outbound=True).write({
+                    'image_1920': img_b64,
+                    'x_bo_main_image_url': target_url,
+                })
 
     @api.model
     def _filter_existing_fields(self, vals):
@@ -346,11 +332,14 @@ class ProductTemplate(models.Model):
         if not name and not garment_uuid:
             return 'skipped', self.browse(), 'Fila de prenda sin Nombre ni Id.'
 
-        photos = [
-            (row.get(f'foto_{i}') or '').strip()
-            for i in range(1, 11)
-            if (row.get(f'foto_{i}') or '').strip()
-        ]
+        photo_slots = {}
+        photos = []
+        for i in range(1, 10):
+            u = (row.get(f'foto_{i}') or '').strip()
+            photo_slots[f'x_bo_image_url_{i}'] = u or False
+            if u:
+                photos.append(u)
+        last_photo_url = photos[-1] if photos else ''
 
         cat_uuids = [c.strip() for c in cats_raw.split(',') if c.strip()]
         primary_categ = self.env['product.category'].browse()
@@ -396,15 +385,34 @@ class ProductTemplate(models.Model):
             vals['x_studio_nombre_marca_grupo_industrial'] = brand_partner.id
         if primary_categ:
             vals['categ_id'] = primary_categ.id
+        vals.update(photo_slots)
         if photos:
             vals['x_bo_photo_urls'] = '\n'.join(photos)
+            vals['x_bo_main_image_url'] = last_photo_url
         if tag_ids:
             vals['x_studio_clasificacion_de_la_prenda'] = [(4, tid) for tid in tag_ids]
 
         if existing:
             if not dry_run:
-                existing.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(vals))
-            return 'updated', existing[:1], f"Prenda maestra sincronizada en {len(existing)} unidad(es) ({name})"
+                write_vals = dict(vals)
+                if last_photo_url:
+                    needs_img = existing.filtered(lambda t: not t.image_1920 or t.x_bo_main_image_url != last_photo_url)
+                    if needs_img:
+                        img_b64 = self._download_image_b64_from_url(last_photo_url)
+                        if img_b64:
+                            needs_img.with_context(skip_bo_outbound=True).write(
+                                self._filter_existing_fields({**write_vals, 'image_1920': img_b64})
+                            )
+                            rem = existing - needs_img
+                            if rem:
+                                rem.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(write_vals))
+                        else:
+                            existing.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(write_vals))
+                    else:
+                        existing.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(write_vals))
+                else:
+                    existing.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(write_vals))
+            return 'updated', existing[:1], f"Prenda maestra sincronizada en {len(existing)} unidad(es) ({name} | {len(photos)} foto(s))"
 
         create_vals = {
             'name': name or garment_uuid,
@@ -415,8 +423,12 @@ class ProductTemplate(models.Model):
             **vals,
         }
         if not dry_run:
+            if last_photo_url:
+                img_b64 = self._download_image_b64_from_url(last_photo_url)
+                if img_b64:
+                    create_vals['image_1920'] = img_b64
             existing = self.with_context(skip_bo_outbound=True).create(self._filter_existing_fields(create_vals))
-        return 'created', existing, f"Prenda maestra creada ({name})"
+        return 'created', existing, f"Prenda maestra creada ({name} | {len(photos)} foto(s))"
 
     @api.model
     def _next_unique_barcode(self, rep_barcode, bo_sku, seq_num):
