@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_move_form_inherit_oulalab_bo_tax" model="ir.ui.view">
+        <field name="name">account.move.form.inherit.oulalab.bo.tax</field>
+        <field name="model">account.move</field>
+        <field name="inherit_id" ref="account.view_move_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//page[@name='other_info']/group" position="inside">
+                <group string="Validación Tributaria SII &amp; Mercado Pago (OulaLab BO Sync)"
+                       name="oulalab_bo_tax_sync_group"
+                       invisible="move_type not in ('out_invoice', 'out_refund')">
+                    <field name="x_bo_sii_status" widget="badge"
+                           decoration-success="x_bo_sii_status == 'matched_sii'"
+                           decoration-warning="x_bo_sii_status == 'pending'"
+                           decoration-danger="x_bo_sii_status in ('amount_mismatch', 'not_in_sii')"/>
+                    <field name="x_bo_mp_tax_status"/>
+                    <field name="x_bo_mp_payment_id" invisible="not x_bo_mp_payment_id"/>
+                    <field name="x_bo_mp_device_id" invisible="not x_bo_mp_device_id"/>
+                    <field name="x_bo_tax_last_sync_at"/>
+                </group>
+            </xpath>
+        </field>
+    </record>
+</odoo>
