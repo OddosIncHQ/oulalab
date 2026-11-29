@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_order_form_inherit_oulalab_bo" model="ir.ui.view">
+        <field name="name">sale.order.form.inherit.oulalab.bo</field>
+        <field name="model">sale.order</field>
+        <field name="inherit_id" ref="sale.view_order_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//page[@name='other_information']/group" position="inside">
+                <group string="Sincronización BackOffice &amp; Pagos (OulaLab BO Sync)" name="oulalab_bo_sync_group">
+                    <field name="x_bo_subscription_id" invisible="not x_bo_subscription_id"/>
+                    <field name="x_bo_order_code"/>
+                    <field name="x_bo_rental_id"/>
+                    <field name="x_bo_return_order_id" invisible="not x_bo_return_order_id"/>
+                    <field name="x_bo_return_status" invisible="not x_bo_return_status"/>
+                    <field name="x_bo_channel"/>
+                    <field name="x_bo_sync_status"/>
+                    <field name="x_bo_last_sync_at"/>
+                    <field name="x_bo_last_payment_id" invisible="not x_bo_last_payment_id"/>
+                    <field name="x_bo_last_payment_status" invisible="not x_bo_last_payment_status"/>
+                    <field name="x_bo_last_payment_amount" invisible="not x_bo_last_payment_amount"/>
+                    <field name="x_bo_last_payment_method" invisible="not x_bo_last_payment_method"/>
+                    <field name="x_bo_last_payment_date" invisible="not x_bo_last_payment_date"/>
+                    <field name="x_bo_mp_operation_id" invisible="not x_bo_mp_operation_id"/>
+                    <field name="x_bo_mp_external_ref" invisible="not x_bo_mp_external_ref"/>
+                </group>
+            </xpath>
+        </field>
+    </record>
+</odoo>
