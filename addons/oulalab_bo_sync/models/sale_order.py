@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 import re
+from markupsafe import Markup
 from odoo import api, fields, models
 from .res_partner import parse_bo_iso_datetime
 
@@ -51,6 +52,16 @@ class SaleOrder(models.Model):
     x_bo_return_status = fields.Char(string='Estado Devolución BO', copy=False, readonly=True)
     x_bo_order_code = fields.Char(string='Código Pedido BO', index=True, copy=False, readonly=True)
     x_bo_rental_id = fields.Char(string='ID Alquiler BO', index=True, copy=False, readonly=True)
+    x_bo_subscription_id = fields.Char(string='ID Suscripción BO', index=True, copy=False, readonly=True)
+    x_bo_channel = fields.Char(string='Canal BO', copy=False, readonly=True)
+    x_bo_last_sync_at = fields.Datetime(string='Última sincronización BO', copy=False, readonly=True)
+    x_bo_last_payment_id = fields.Char(string='Último ID Pago BO', copy=False, readonly=True)
+    x_bo_last_payment_status = fields.Char(string='Estado Último Pago BO', copy=False, readonly=True)
+    x_bo_last_payment_amount = fields.Float(string='Monto Último Pago BO (CLP)', copy=False, readonly=True)
+    x_bo_last_payment_method = fields.Char(string='Método Último Pago BO', copy=False, readonly=True)
+    x_bo_last_payment_date = fields.Datetime(string='Fecha Último Pago BO', copy=False, readonly=True)
+    x_bo_mp_operation_id = fields.Char(string='N° Operación Mercado Pago', index=True, copy=False, readonly=True)
+    x_bo_mp_external_ref = fields.Char(string='Referencia Externa Mercado Pago', index=True, copy=False, readonly=True)
 
     @api.model
     def _filter_existing_fields(self, vals):
@@ -83,28 +94,26 @@ class SaleOrder(models.Model):
         base_dom = [('name', '=ilike', 'OULAPLAN-%')]
         if bo_sub_id:
             sub = self.search(
-                base_dom + ['|', ('x_bo_order_code', '=', bo_sub_id), ('x_studio_bo_order_code', '=', bo_sub_id)],
+                base_dom + ['|', '|', ('x_bo_subscription_id', '=', bo_sub_id), ('x_bo_order_code', '=', bo_sub_id), ('x_studio_bo_order_code', '=', bo_sub_id)],
                 order='id desc',
                 limit=1,
             )
             if sub:
                 return sub
 
-        if mp_op_id and 'x_studio_numero_operacion_mercado_pago' in self._fields:
-            sub = self.search(
-                base_dom + [('x_studio_numero_operacion_mercado_pago', '=', str(mp_op_id).strip())],
-                order='id desc',
-                limit=1,
-            )
+        if mp_op_id:
+            op_dom = [('x_bo_mp_operation_id', '=', str(mp_op_id).strip())]
+            if 'x_studio_numero_operacion_mercado_pago' in self._fields:
+                op_dom = ['|', ('x_studio_numero_operacion_mercado_pago', '=', str(mp_op_id).strip())] + op_dom
+            sub = self.search(base_dom + op_dom, order='id desc', limit=1)
             if sub:
                 return sub
 
-        if mp_ext_ref and 'x_studio_referencia_externa_mercado_pago' in self._fields:
-            sub = self.search(
-                base_dom + [('x_studio_referencia_externa_mercado_pago', 'ilike', str(mp_ext_ref).strip())],
-                order='id desc',
-                limit=1,
-            )
+        if mp_ext_ref:
+            ref_dom = [('x_bo_mp_external_ref', 'ilike', str(mp_ext_ref).strip())]
+            if 'x_studio_referencia_externa_mercado_pago' in self._fields:
+                ref_dom = ['|', ('x_studio_referencia_externa_mercado_pago', 'ilike', str(mp_ext_ref).strip())] + ref_dom
+            sub = self.search(base_dom + ref_dom, order='id desc', limit=1)
             if sub:
                 return sub
 
@@ -232,7 +241,10 @@ class SaleOrder(models.Model):
 
         vals = {
             'x_bo_sync_status': status_raw,
-            'x_bo_order_code': bo_sub_id,
+            'x_bo_subscription_id': bo_sub_id or False,
+            'x_bo_order_code': bo_sub_id or False,
+            'x_bo_channel': 'subscription',
+            'x_bo_last_sync_at': fields.Datetime.now(),
         }
         if bo_sub_id and 'x_studio_bo_order_code' in self._fields:
             vals['x_studio_bo_order_code'] = bo_sub_id
@@ -258,18 +270,18 @@ class SaleOrder(models.Model):
                         sub_line.write(line_update)
                         plan_changed_msg = f" | Cambio de plan: {old_plan_name} -> {product.display_name}"
                         existing.message_post(
-                            body=f"<b>Cambio de Plan desde BO:</b> {old_plan_name} → <b>{product.display_name}</b> (Tope prendas: {plan_map.garment_limit if plan_map else 'N/A'})"
+                            body=Markup(f"<b>Cambio de Plan desde BO:</b> {old_plan_name} → <b>{product.display_name}</b> (Tope prendas: {plan_map.garment_limit if plan_map else 'N/A'})")
                         )
 
                 if is_cancelled and 'subscription_state' in existing._fields:
                     existing.subscription_state = '6_churn'
-                    existing.message_post(body="<b>Suscripción Cancelada desde BO.</b>")
+                    existing.message_post(body=Markup("<b>Suscripción Cancelada desde BO.</b>"))
                 elif is_paused and 'subscription_state' in existing._fields:
                     existing.subscription_state = '4_paused'
-                    existing.message_post(body="<b>Suscripción Pausada desde BO.</b>")
+                    existing.message_post(body=Markup("<b>Suscripción Pausada desde BO.</b>"))
                 elif status_raw in ('active', 'trial') and 'subscription_state' in existing._fields and existing.subscription_state in ('4_paused', '6_churn', '1_draft'):
                     existing.subscription_state = '3_progress'
-                    existing.message_post(body=f"<b>Suscripción Activada desde BO ({status_raw}).</b>")
+                    existing.message_post(body=Markup(f"<b>Suscripción Activada desde BO ({status_raw}).</b>"))
             return 'updated', existing, (
                 f"Contrato {existing.name} consolidado ({client_name} | Plan: {plan_code} | Estado: {status_raw} | Próx. factura: {next_dt.date() if next_dt else 'N/A'}{plan_changed_msg})"
             )
@@ -344,11 +356,32 @@ class SaleOrder(models.Model):
                 f"No se encontró contrato OULAPLAN para pago {pay_id} ({client_name} / ref: {ref_raw})."
             )
 
-        vals = {}
-        if ref_raw and 'x_studio_referencia_externa_mercado_pago' in self._fields:
-            vals['x_studio_referencia_externa_mercado_pago'] = ref_raw
-        if mp_op_id and 'x_studio_numero_operacion_mercado_pago' in self._fields:
-            vals['x_studio_numero_operacion_mercado_pago'] = mp_op_id
+        paid_dt, _ = parse_bo_iso_datetime(paid_at_str)
+        vals = {
+            'x_bo_last_sync_at': fields.Datetime.now(),
+            'x_bo_last_payment_id': pay_id or False,
+            'x_bo_last_payment_status': status_raw or False,
+            'x_bo_last_payment_amount': amount_clp,
+            'x_bo_last_payment_method': method_raw or False,
+        }
+        if paid_dt:
+            vals['x_bo_last_payment_date'] = paid_dt
+        if sub_uuid:
+            vals['x_bo_subscription_id'] = sub_uuid
+            if not sub.x_bo_order_code:
+                vals['x_bo_order_code'] = sub_uuid
+            if 'x_studio_bo_order_code' in self._fields and not sub.x_studio_bo_order_code:
+                vals['x_studio_bo_order_code'] = sub_uuid
+        if ref_raw:
+            vals['x_bo_mp_external_ref'] = ref_raw
+            if 'x_studio_referencia_externa_mercado_pago' in self._fields:
+                vals['x_studio_referencia_externa_mercado_pago'] = ref_raw
+        if mp_op_id:
+            vals['x_bo_mp_operation_id'] = mp_op_id
+            if 'x_studio_numero_operacion_mercado_pago' in self._fields:
+                vals['x_studio_numero_operacion_mercado_pago'] = mp_op_id
+        if status_raw == 'paid' and not sub.x_bo_sync_status:
+            vals['x_bo_sync_status'] = 'active'
 
         if not dry_run:
             if vals:
@@ -363,7 +396,7 @@ class SaleOrder(models.Model):
                         pmap.write({'monthly_price': amount_clp})
 
             sub.message_post(
-                body=(
+                body=Markup(
                     f"<b>Cobro Mensual BO ({pay_id})</b><br/>"
                     f"Estado: <b>{status_raw}</b> | Monto Bruto: <b>{amount_clp:,.0f} CLP</b> | "
                     f"Método: {method_raw} | Ref: <code>{ref_raw}</code> | Fecha pago: {paid_at_str or 'Pendiente'}"
@@ -461,11 +494,19 @@ class SaleOrder(models.Model):
                 f"Op MP {op_num} ({mp_status} | {item_desc} | Ref={ext_ref or 'N/A'}) sin contrato/orden enlazada."
             )
 
-        vals = {}
-        if op_num and 'x_studio_numero_operacion_mercado_pago' in self._fields:
-            vals['x_studio_numero_operacion_mercado_pago'] = str(op_num).strip()
-        if ext_ref and 'x_studio_referencia_externa_mercado_pago' in self._fields and not target_order.x_studio_referencia_externa_mercado_pago:
-            vals['x_studio_referencia_externa_mercado_pago'] = ext_ref
+        vals = {
+            'x_bo_last_sync_at': fields.Datetime.now(),
+            'x_bo_last_payment_status': mp_status or False,
+            'x_bo_last_payment_method': pay_method or 'mercadopago',
+        }
+        if op_num:
+            vals['x_bo_mp_operation_id'] = str(op_num).strip()
+            if 'x_studio_numero_operacion_mercado_pago' in self._fields:
+                vals['x_studio_numero_operacion_mercado_pago'] = str(op_num).strip()
+        if ext_ref:
+            vals['x_bo_mp_external_ref'] = ext_ref
+            if 'x_studio_referencia_externa_mercado_pago' in self._fields and not target_order.x_studio_referencia_externa_mercado_pago:
+                vals['x_studio_referencia_externa_mercado_pago'] = ext_ref
 
         status_lower = mp_status.lower()
         is_approved = status_lower == 'aprobado'
@@ -491,7 +532,7 @@ class SaleOrder(models.Model):
                 target_order.payment_exception = True
             elif is_approved and 'payment_exception' in target_order._fields:
                 target_order.payment_exception = False
-            target_order.message_post(body=body_html)
+            target_order.message_post(body=Markup(body_html))
 
         return 'updated', target_order, (
             f"Op MP {op_num} [{mp_status}] -> {target_order.name} "
@@ -560,6 +601,8 @@ class SaleOrder(models.Model):
         vals = {
             'x_bo_sync_status': status_raw,
             'x_bo_rental_id': bo_rental_id,
+            'x_bo_channel': 'btl' if is_btl_rental else 'subscription',
+            'x_bo_last_sync_at': fields.Datetime.now(),
         }
         if bo_rental_id and 'x_studio_bo_rental_id' in self._fields:
             vals['x_studio_bo_rental_id'] = bo_rental_id
@@ -733,6 +776,8 @@ class SaleOrder(models.Model):
         vals = {
             'x_bo_sync_status': f"{status_raw}|{pay_status}|{fulfill_status}",
             'x_bo_order_code': order_code,
+            'x_bo_channel': channel or ('btl' if is_btl_order else 'subscription'),
+            'x_bo_last_sync_at': fields.Datetime.now(),
         }
         if is_btl_order and 'x_studio_ciclo' in self._fields:
             vals['x_studio_ciclo'] = 'BLT'
@@ -799,7 +844,7 @@ class SaleOrder(models.Model):
                     pass
         comp_alerts = self.env['oulalab.bo.cycle.family.rule'].evaluate_order_composition(names)
         if comp_alerts and existing and not dry_run:
-            existing.message_post(body="<br/>".join(f"⚠️ <b>{a}</b>" for a in comp_alerts))
+            existing.message_post(body=Markup("<br/>".join(f"⚠️ <b>{a}</b>" for a in comp_alerts)))
         alert_suffix = f" | {' ; '.join(comp_alerts)}" if comp_alerts else ""
         return 'created', existing, f"Pedido {order_code} creado: {' | '.join(selection_notes)}{alert_suffix}"
 
@@ -848,6 +893,7 @@ class SaleOrder(models.Model):
             vals['x_bo_return_status'] = return_state
         if rental_state:
             vals['x_bo_sync_status'] = rental_state
+        vals['x_bo_last_sync_at'] = fields.Datetime.now()
 
         qty = 1.0
         ProductTmpl = self.env['product.template']
@@ -926,13 +972,14 @@ class SaleOrder(models.Model):
         vals = {
             'x_bo_return_order_id': ret_id,
             'x_bo_return_status': status_raw,
+            'x_bo_last_sync_at': fields.Datetime.now(),
         }
         if not dry_run:
             order.write(vals)
             if status_raw in ('received', 'inspected') and 'rental_status' in order._fields:
                 order.rental_status = 'returned'
             order.message_post(
-                body=f"<b>Devolución BO ({ret_id})</b>: estado actualizado a <b>{status_raw}</b>."
+                body=Markup(f"<b>Devolución BO ({ret_id})</b>: estado actualizado a <b>{status_raw}</b>.")
             )
         return 'updated', order, f"Devolución ({status_raw}) vinculada a {order.name}"
 
