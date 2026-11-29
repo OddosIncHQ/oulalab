@@ -161,6 +161,7 @@ class OulalabBoStagingBatch(models.Model):
                             auto_create_partner=self.auto_create_partner_from_lead,
                             dry_run=False,
                         )
+                    self.env.flush_all()
                 if action == 'created':
                     created += 1
                 elif action == 'updated':
@@ -185,10 +186,11 @@ class OulalabBoStagingBatch(models.Model):
                     'message': msg,
                 }))
             except Exception as exc:
+                self.env.invalidate_all()
                 errors += 1
                 line.write({
                     'validation_status': 'error',
-                    'apply_result_message': str(exc),
+                    'apply_result_message': str(exc)[:500],
                 })
                 log_lines.append((0, 0, {
                     'row_number': line.row_number,
@@ -567,6 +569,7 @@ class OulalabBoStagingLine(models.Model):
                         auto_create_partner=(False if only_upd else line.batch_id.auto_create_partner_from_lead),
                         dry_run=True,
                     )
+                    self.env.flush_all()
                 if line.batch_id.only_update_existing and (action == 'created' or not rec):
                     action = 'skipped'
                     dry_msg = f"Omitido (Modo Solo Actualizar Existentes en Odoo): {dry_msg}"
@@ -576,6 +579,7 @@ class OulalabBoStagingLine(models.Model):
                         eff_type, row, action, rec, dry_msg
                     )
             except Exception as exc:
+                self.env.invalidate_all()
                 action = 'error'
                 rec = False
                 dry_msg = str(exc)
