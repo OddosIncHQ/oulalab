@@ -46,9 +46,37 @@ def is_valid_phone(phone_str):
 class ResPartner(models.Model):
     _inherit = 'res.partner'
 
-    x_bo_last_sync_at = fields.Datetime(string='Última Sincronización BO', readonly=True, copy=False)
+    x_bo_last_sync_at = fields.Datetime(string='Fecha Sync Contacto BO', readonly=True, copy=False)
     x_bo_brand_uuid = fields.Char(string='UUID Marca BO', index=True, copy=False)
     x_bo_brand_slug = fields.Char(string='Slug Marca BO', copy=False)
+    x_bo_client_id = fields.Char(string='BO Client ID', index=True, copy=False)
+    x_bo_client_name = fields.Char(string='Nombre Cliente BO', copy=False)
+    x_bo_client_last_name = fields.Char(string='Apellido Cliente BO', copy=False)
+    x_bo_client_email = fields.Char(string='Email Cliente BO', copy=False)
+    x_bo_client_mobile = fields.Char(string='Teléfono Cliente BO', copy=False)
+    x_bo_client_commune_id = fields.Char(string='Comuna ID Cliente BO', copy=False)
+    x_bo_active = fields.Boolean(string='Cliente Activo BO', copy=False)
+    x_bo_created_at = fields.Datetime(string='Fecha Alta BO', copy=False)
+
+    @api.model
+    def _deduce_name_from_email(self, email, is_lead=False):
+        email_clean = (email or '').strip().lower()
+        if not email_clean or '@' not in email_clean:
+            return '', '', email_clean
+        local = email_clean.split('@', 1)[0]
+        # Separar por puntos, guiones o guiones bajos (ej. "juliana.suarez" -> "Juliana", "Suarez")
+        parts = [p for p in re.split(r'[._\-]+', local) if p and not p.isdigit()]
+        # Filtrar prefijos genéricos que no son nombres reales
+        generic_prefixes = {'info', 'contacto', 'ventas', 'admin', 'hola', 'soporte', 'noreply', 'test', 'prueba', 'lead'}
+        if len(parts) >= 2 and parts[0].lower() not in generic_prefixes:
+            first_d = parts[0].capitalize()
+            last_d = ' '.join(p.capitalize() for p in parts[1:])
+            return first_d, last_d, f"{first_d} {last_d}".strip()
+        if len(parts) == 1 and len(parts[0]) >= 3 and parts[0].lower() not in generic_prefixes and not any(c.isdigit() for c in parts[0]):
+            first_d = parts[0].capitalize()
+            return first_d, '', first_d
+        fallback = f"Lead {email_clean}" if is_lead else email_clean
+        return '', '', fallback
 
     @api.model
     def _find_bo_partner(self, email=None, phone=None, name=None):
@@ -138,10 +166,11 @@ class ResPartner(models.Model):
         return 'created', partner, f"Marca creada ({name})"
 
     @api.model
-    def upsert_from_bo_customer(self, row, dry_run=False):
+    def upsert_from_bo_customer(self, row, dry_run=False, is_lead_source=False):
+        bo_client_id = (row.get('ID') or row.get('Id') or row.get('BO Client ID') or '').strip()
         first_name = (row.get('Nombre') or '').strip()
         last_name = (row.get('Apellido') or '').strip()
-        email = (row.get('Email') or '').strip().lower()
+        email = (row.get('Email') or row.get('Correo') or '').strip().lower()
         phone_raw = (row.get('Teléfono') or '').strip()
         bo_commune = (row.get('Comuna') or '').strip()
         app_address = (row.get('Dirección app') or '').strip()
@@ -152,11 +181,24 @@ class ResPartner(models.Model):
         if not email and not first_name and not last_name:
             return 'skipped', self.browse(), 'Fila sin email ni nombre.'
 
-        full_name = f"{first_name} {last_name}".strip()
-        if full_name and full_name == full_name.lower():
-            full_name = full_name.title()
-        if not full_name:
-            full_name = email
+        # Si Nombre contiene nombre y apellido juntos (ej. desde Leads) y Apellido viene vacío, separar
+        if first_name and not last_name and ' ' in first_name and not first_name.lower().startswith('lead '):
+            tokens = first_name.split()
+            first_name = tokens[0]
+            last_name = ' '.join(tokens[1:])
+
+        # Si faltan Nombre y Apellido, intentar deducir del correo o generar nombre genérico
+        if not first_name and not last_name and email:
+            d_first, d_last, d_full = self._deduce_name_from_email(email, is_lead=is_lead_source)
+            first_name = d_first
+            last_name = d_last
+            full_name = d_full
+        else:
+            full_name = f"{first_name} {last_name}".strip()
+            if full_name and full_name == full_name.lower():
+                full_name = full_name.title()
+            if not full_name:
+                full_name = f"Lead {email}" if (is_lead_source and email) else (email or bo_client_id)
 
         commune_info = self.env['oulalab.bo.commune.map'].resolve_commune(bo_commune)
         dt_alta, hora_alta = parse_bo_iso_datetime(created_at_str)
@@ -166,17 +208,29 @@ class ResPartner(models.Model):
 
         vals = {
             'is_oulalab_member': True,
+            'x_bo_active': bo_active,
+            'x_bo_client_email': email or False,
+            'x_bo_client_name': first_name or False,
+            'x_bo_client_last_name': last_name or False,
+            'x_bo_client_mobile': phone_raw or False,
+            'x_bo_client_commune_id': bo_commune or False,
+            'x_bo_last_sync_at': fields.Datetime.now(),
             'x_studio_bo_active': bo_active,
             'x_studio_bo_client_email': email or False,
             'x_studio_bo_client_name': first_name or False,
             'x_studio_bo_client_last_name': last_name or False,
             'x_studio_bo_client_mobile': phone_raw or False,
             'x_studio_client_comuna_id': bo_commune or False,
-            'x_bo_last_sync_at': fields.Datetime.now(),
         }
+        if bo_client_id:
+            vals['x_bo_client_id'] = bo_client_id
+            vals['x_studio_bo_client_id'] = bo_client_id
         if dt_alta:
+            vals['x_bo_created_at'] = dt_alta
+            vals['x_studio_fecha_de_alta'] = dt_alta.date()
             vals['x_studio_fecha_y_hora_de_alta'] = dt_alta
             vals['x_studio_hora_de_alta'] = hora_alta
+            vals['x_studio_time_id_code'] = dt_alta.strftime('%Y%m%d%H%M%S')
         if commune_info['city']:
             vals['city'] = commune_info['city']
         if commune_info['state_id']:
@@ -185,8 +239,12 @@ class ResPartner(models.Model):
             vals['street'] = app_address
 
         if partner:
-            if email and not partner.email:
+            if email:
                 vals['email'] = email
+            # Si el contacto tenía nombre genérico o igual al correo y ahora tenemos nombre/apellido real, actualizarlo
+            if full_name and not full_name.lower().startswith('lead ') and '@' not in full_name:
+                if not partner.name or '@' in partner.name or partner.name.lower().startswith('lead '):
+                    vals['name'] = full_name
             if is_valid_phone(phone_raw) and not is_valid_phone(partner.phone):
                 vals['phone'] = phone_raw
             if not partner.country_id and chile:
