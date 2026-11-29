@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_partner_form_inherit_oulalab_bo_client" model="ir.ui.view">
+        <field name="name">res.partner.form.inherit.oulalab.bo.client</field>
+        <field name="model">res.partner</field>
+        <field name="inherit_id" ref="base.view_partner_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//notebook" position="inside">
+                <page string="BO Client (Sync)" name="oulalab_bo_client_sync_page" invisible="is_company">
+                    <group>
+                        <group string="Datos Cliente BackOffice">
+                            <field name="x_bo_client_id"/>
+                            <field name="x_bo_client_name"/>
+                            <field name="x_bo_client_last_name"/>
+                            <field name="x_bo_client_email"/>
+                            <field name="x_bo_client_mobile"/>
+                            <field name="x_bo_client_commune_id"/>
+                        </group>
+                        <group string="Estado y Auditoría BO">
+                            <field name="x_bo_active"/>
+                            <field name="x_bo_created_at"/>
+                            <field name="x_bo_last_sync_at"/>
+                        </group>
+                    </group>
+                </page>
+            </xpath>
+        </field>
+    </record>
+</odoo>
