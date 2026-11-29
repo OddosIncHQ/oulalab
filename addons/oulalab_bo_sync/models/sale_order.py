@@ -62,10 +62,6 @@ class SaleOrder(models.Model):
     x_bo_last_payment_date = fields.Datetime(string='Fecha Último Pago BO', copy=False, readonly=True)
     x_bo_mp_operation_id = fields.Char(string='N° Operación Mercado Pago', index=True, copy=False, readonly=True)
     x_bo_mp_external_ref = fields.Char(string='Referencia Externa MP (Sync)', index=True, copy=False, readonly=True)
-    # Campos de compatibilidad con bo_sync_views.xml
-    bo_order_ref = fields.Char(string='Ref. Pedido BO', index=True, copy=False, readonly=True)
-    bo_channel = fields.Char(string='Canal BO (Vista)', copy=False, readonly=True)
-    bo_last_sync = fields.Datetime(string='Última Sync BO (Vista)', copy=False, readonly=True)
 
     @api.model
     def _filter_existing_fields(self, vals):
