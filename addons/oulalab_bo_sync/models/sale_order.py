@@ -1103,5 +1103,22 @@ class SaleOrderLine(models.Model):
         index=True,
         copy=False,
         readonly=True,
-        help='Identificador de prenda / línea proveniente del BackOffice OulaLab.',
     )
+    bo_rental_line_id = fields.Char(
+        string='ID Línea Arriendo BO',
+        index=True,
+        copy=False,
+        readonly=True,
+    )
+    bo_order_line_id = fields.Char(
+        string='ID Línea Pedido BO',
+        index=True,
+        copy=False,
+        readonly=True,
+    )
+    bo_sku = fields.Char(
+        string='SKU BO (Línea)',
+        copy=False,
+        readonly=True,
+    )
+
