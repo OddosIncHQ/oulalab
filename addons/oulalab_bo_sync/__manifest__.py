@@ -1,6 +1,6 @@
 {
     'name': 'OulaLab BackOffice CSV & Webhook Sync',
-    'version': '19.0.16.3.2',
+    'version': '19.0.16.3.3',
     'category': 'Sales/CRM',
     'summary': 'Sincronización BO OulaLab -> Odoo 19 con Bandeja de Revisión Previa (Staging), Validación de Incongruencias y Aprobación antes de escribir en Odoo',
     'description': '''
@@ -8,7 +8,7 @@ Módulo de integración para Odoo 19 Enterprise donde el BackOffice (BO) de Oula
 a una Bandeja de Revisión Previa (Staging) con motor de validaciones e incongruencias antes de registrar cambios en Odoo.
     ''',
     'author': 'OulaLab Tech',
-    'website': 'https://oulalab.cl',
+    'website': 'https://oulalab.com',
     'license': 'LGPL-3',
     'depends': [
         'base',
