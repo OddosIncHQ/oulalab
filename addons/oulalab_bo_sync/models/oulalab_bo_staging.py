@@ -23,6 +23,8 @@ ENTITY_SELECTION = [
     ('orders', 'Detalle Pedidos / Ítems -> RO/STKOUT/BTL (sale.order)'),
     ('inventory_reservations', 'Reservas Inventario -> RO/STKOUT/BTL (sale.order)'),
     ('return_orders', 'Órdenes de Devolución -> RO/STKOUT/BTL (sale.order)'),
+    ('sii_rcv_sales', 'Registro Ventas SII RCV -> BEL/FAC/NC (account.move)'),
+    ('mp_tax_documents', 'Facturador / POS Mercado Pago -> BEL/FAC/NC (account.move)'),
     ('webhook_event', 'Evento Webhook BO'),
 ]
 
@@ -329,6 +331,10 @@ class OulalabBoStagingLine(models.Model):
             return env['sale.order'].upsert_from_bo_inventory_reservation(row, dry_run=dry_run)
         elif resolved_type == 'return_orders':
             return env['sale.order'].upsert_from_bo_return_order(row, dry_run=dry_run)
+        elif resolved_type == 'sii_rcv_sales':
+            return env['account.move'].upsert_from_sii_rcv_row(row, dry_run=dry_run)
+        elif resolved_type == 'mp_tax_documents':
+            return env['account.move'].upsert_from_mp_tax_row(row, dry_run=dry_run)
         raise UserError(f'Tipo de entidad no soportado: {resolved_type}')
 
     def _detect_business_inconsistencies(self, resolved_type, row, action, rec, dry_msg):
@@ -515,6 +521,28 @@ class OulalabBoStagingLine(models.Model):
             mp_status = (row.get('Estado') or '').strip().lower()
             if mp_status in ('rechazado', 'reembolsado', 'cobro anulado', 'failed', 'refunded'):
                 warnings.append(f"Transacción con estado financiero '{row.get('Estado')}': marcará alerta en contrato.")
+            diffs.append(dry_msg)
+
+        elif resolved_type in ('sii_rcv_sales', 'mp_tax_documents'):
+            folio_raw = str(row.get('Folio') or '').strip()
+            rut_raw = str(row.get('RUT Receptor') or '').strip()
+            enviado_sii = str(row.get('Enviado SII') or '').strip().upper()
+            try:
+                tot_val = float(str(row.get('Monto Total') or row.get('Total') or 0))
+            except ValueError:
+                tot_val = 0.0
+            if enviado_sii == 'NO':
+                warnings.append(f"Documento MP Folio {folio_raw} marca 'Enviado SII = NO' (no aparece en RCV del SII).")
+            if rec:
+                diff_v = abs((rec.amount_total or 0.0) - tot_val)
+                if diff_v > 5.0:
+                    warnings.append(
+                        f"Diferencia de monto en Folio {folio_raw}: Archivo=${tot_val:,.0f} vs Odoo (${rec.name or rec.id})=${rec.amount_total:,.0f}."
+                    )
+                if rec.state == 'draft':
+                    warnings.append(f"Documento en Odoo ({rec.name or rec.id}) está en Borrador sin publicar.")
+            else:
+                warnings.append(f"Folio {folio_raw} (RUT {rut_raw or 'N/A'}, ${tot_val:,.0f} CLP) no existe en Odoo: se creará en borrador.")
             diffs.append(dry_msg)
 
         else:

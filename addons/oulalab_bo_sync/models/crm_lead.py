@@ -1,272 +1,150 @@
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
-import re
-import unicodedata
 from odoo import api, fields, models
+from .res_partner import parse_bo_iso_datetime, is_valid_phone
 
 
-DUMMY_PHONES = {'00000000', '56900000000', '900000000'}
+class CrmLead(models.Model):
+    _inherit = 'crm.lead'
 
-
-def normalize_text(value):
-    if not value:
-        return ''
-    nfkd = unicodedata.normalize('NFKD', str(value))
-    ascii_str = ''.join(c for c in nfkd if not unicodedata.combining(c))
-    return re.sub(r'\s+', ' ', ascii_str).strip().lower()
-
-
-def parse_bo_iso_datetime(dt_str):
-    if not dt_str:
-        return False, 0
-    raw = str(dt_str).strip()
-    if not raw:
-        return False, 0
-    try:
-        iso_val = raw.replace('Z', '+00:00')
-        dt_aware = datetime.fromisoformat(iso_val)
-        if dt_aware.tzinfo is None:
-            dt_aware = dt_aware.replace(tzinfo=timezone.utc)
-        dt_utc_naive = dt_aware.astimezone(timezone.utc).replace(tzinfo=None)
-        dt_santiago = dt_aware.astimezone(ZoneInfo('America/Santiago'))
-        return dt_utc_naive, dt_santiago.hour
-    except ValueError:
-        return False, 0
-
-
-def is_valid_phone(phone_str):
-    if not phone_str:
-        return False
-    digits = re.sub(r'\D', '', str(phone_str))
-    if len(digits) < 8:
-        return False
-    return digits not in DUMMY_PHONES and digits[-8:] != '00000000'
-
-
-class ResPartner(models.Model):
-    _inherit = 'res.partner'
-
-    x_bo_last_sync_at = fields.Datetime(string='Fecha Sync Contacto BO', readonly=True, copy=False)
-    x_bo_brand_uuid = fields.Char(string='UUID Marca BO', index=True, copy=False)
-    x_bo_brand_slug = fields.Char(string='Slug Marca BO', copy=False)
-    x_bo_client_id = fields.Char(string='BO Client ID', index=True, copy=False)
-    x_bo_client_name = fields.Char(string='Nombre Cliente BO', copy=False)
-    x_bo_client_last_name = fields.Char(string='Apellido Cliente BO', copy=False)
-    x_bo_client_email = fields.Char(string='Email Cliente BO', copy=False)
-    x_bo_client_mobile = fields.Char(string='Teléfono Cliente BO', copy=False)
-    x_bo_client_commune_id = fields.Char(string='Comuna ID Cliente BO', copy=False)
-    x_bo_active = fields.Boolean(string='Cliente Activo BO', copy=False)
-    x_bo_created_at = fields.Datetime(string='Fecha Alta BO', copy=False)
-
-    @api.model
-    def _deduce_name_from_email(self, email, is_lead=False):
-        email_clean = (email or '').strip().lower()
-        if not email_clean or '@' not in email_clean:
-            return '', '', email_clean
-        local = email_clean.split('@', 1)[0]
-        # Separar por puntos, guiones o guiones bajos (ej. "juliana.suarez" -> "Juliana", "Suarez")
-        parts = [p for p in re.split(r'[._\-]+', local) if p and not p.isdigit()]
-        # Filtrar prefijos genéricos que no son nombres reales
-        generic_prefixes = {'info', 'contacto', 'ventas', 'admin', 'hola', 'soporte', 'noreply', 'test', 'prueba', 'lead'}
-        if len(parts) >= 2 and parts[0].lower() not in generic_prefixes:
-            first_d = parts[0].capitalize()
-            last_d = ' '.join(p.capitalize() for p in parts[1:])
-            return first_d, last_d, f"{first_d} {last_d}".strip()
-        if len(parts) == 1 and len(parts[0]) >= 3 and parts[0].lower() not in generic_prefixes and not any(c.isdigit() for c in parts[0]):
-            first_d = parts[0].capitalize()
-            return first_d, '', first_d
-        fallback = f"Lead {email_clean}" if is_lead else email_clean
-        return '', '', fallback
-
-    @api.model
-    def _find_bo_partner(self, email=None, phone=None, name=None):
-        email_clean = (email or '').strip().lower()
-        if email_clean:
-            partner = self.search(
-                ['|', ('email_normalized', '=', email_clean), ('email', '=ilike', email_clean)],
-                limit=1,
-            )
-            if partner:
-                return partner
-            if 'x_studio_bo_client_email' in self._fields:
-                partner = self.search([('x_studio_bo_client_email', '=ilike', email_clean)], limit=1)
-                if partner:
-                    return partner
-
-        if is_valid_phone(phone):
-            digits = re.sub(r'\D', '', str(phone))[-8:]
-            partner = self.search([('phone', 'ilike', digits)], limit=1)
-            if partner:
-                return partner
-
-        name_clean = (name or '').strip()
-        if name_clean:
-            partner = self.search([('name', '=ilike', name_clean)], limit=1)
-            if partner:
-                return partner
-            target_norm = normalize_text(name_clean)
-            tokens = [t for t in target_norm.split(' ') if len(t) >= 2]
-            if tokens:
-                candidates = self.search([('name', 'ilike', tokens[0]), ('is_company', '=', False)], limit=40)
-                for cand in candidates:
-                    cand_norm = normalize_text(cand.name)
-                    if cand_norm == target_norm or all(tok in cand_norm.split(' ') for tok in tokens):
-                        return cand
-                if 'x_studio_bo_client_name' in self._fields:
-                    bo_cands = self.search([('x_studio_bo_client_name', 'ilike', tokens[0])], limit=40)
-                    for cand in bo_cands:
-                        bo_full = normalize_text(f"{cand.x_studio_bo_client_name or ''} {cand.x_studio_bo_client_last_name or ''}")
-                        if bo_full == target_norm:
-                            return cand
-        return self.browse()
+    x_bo_last_sync_at = fields.Datetime(string='Última Sincronización BO', readonly=True, copy=False)
 
     @api.model
     def _filter_existing_fields(self, vals):
         return {k: v for k, v in vals.items() if k in self._fields}
 
     @api.model
-    def upsert_from_bo_brand(self, row, dry_run=False):
-        brand_uuid = (row.get('Id') or row.get('ID') or '').strip()
-        name = (row.get('Nombre') or '').strip()
-        slug = (row.get('Slug') or '').strip()
-        desc = (row.get('Descripción') or '').strip()
-
-        if not name:
-            return 'skipped', self.browse(), 'Fila de marca sin Nombre.'
-
-        domain = [('name', '=ilike', name)]
-        if brand_uuid:
-            domain = ['|', ('x_bo_brand_uuid', '=', brand_uuid)] + domain
-        partner = self.search(domain, limit=1)
-
-        Tag = self.env['product.tag']
-        if not dry_run and not Tag.search([('name', '=ilike', name)], limit=1):
-            Tag.create({'name': name})
-
-        vals = {
-            'name': name,
-            'company_type': 'company',
-            'is_company': True,
-            'supplier_rank': 1,
-            'x_bo_brand_slug': slug or False,
-            'x_bo_last_sync_at': fields.Datetime.now(),
-        }
-        if brand_uuid:
-            vals['x_bo_brand_uuid'] = brand_uuid
-        if desc:
-            vals['comment'] = desc
-
-        if partner:
-            if not dry_run:
-                partner.write(self._filter_existing_fields(vals))
-            return 'updated', partner, f"Marca actualizada ({name})"
-
-        if not dry_run:
-            partner = self.create(self._filter_existing_fields(vals))
-        return 'created', partner, f"Marca creada ({name})"
+    def _get_or_create_tags(self, tag_names):
+        Tag = self.env['crm.tag']
+        tag_ids = []
+        for raw_name in tag_names:
+            name = (raw_name or '').strip()
+            if not name:
+                continue
+            tag = Tag.search([('name', '=ilike', name)], limit=1)
+            if not tag:
+                tag = Tag.create({'name': name})
+            tag_ids.append(tag.id)
+        return tag_ids
 
     @api.model
-    def upsert_from_bo_customer(self, row, dry_run=False, is_lead_source=False):
-        bo_client_id = (row.get('ID') or row.get('Id') or row.get('BO Client ID') or '').strip()
-        first_name = (row.get('Nombre') or '').strip()
-        last_name = (row.get('Apellido') or '').strip()
-        email = (row.get('Email') or row.get('Correo') or '').strip().lower()
+    def _get_or_create_utm_source(self, source_name):
+        name = (source_name or '').strip()
+        if not name:
+            return False
+        Source = self.env['utm.source']
+        src = Source.search([('name', '=ilike', name)], limit=1)
+        if not src:
+            src = Source.create({'name': name})
+        return src.id
+
+    @api.model
+    def upsert_from_bo_lead(self, row, auto_create_partner=False, dry_run=False):
+        name_raw = (row.get('Nombre') or '').strip()
+        email = (row.get('Email') or '').strip().lower()
         phone_raw = (row.get('Teléfono') or '').strip()
         bo_commune = (row.get('Comuna') or '').strip()
-        app_address = (row.get('Dirección app') or '').strip()
-        active_raw = str(row.get('Activo', '')).strip().lower()
-        bo_active = active_raw in ('true', '1', 'si', 'sí', 'yes', 'activo')
+        origin_raw = (row.get('Origen') or '').strip()
+        status_raw = (row.get('Estado') or 'new').strip()
         created_at_str = (row.get('Fecha de alta') or '').strip()
 
-        if not email and not first_name and not last_name:
-            return 'skipped', self.browse(), 'Fila sin email ni nombre.'
-
-        # Si Nombre contiene nombre y apellido juntos (ej. desde Leads) y Apellido viene vacío, separar
-        if first_name and not last_name and ' ' in first_name and not first_name.lower().startswith('lead '):
-            tokens = first_name.split()
-            first_name = tokens[0]
-            last_name = ' '.join(tokens[1:])
-
-        # Si faltan Nombre y Apellido, intentar deducir del correo o generar nombre genérico
-        if not first_name and not last_name and email:
-            d_first, d_last, d_full = self._deduce_name_from_email(email, is_lead=is_lead_source)
-            first_name = d_first
-            last_name = d_last
-            full_name = d_full
-        else:
-            full_name = f"{first_name} {last_name}".strip()
-            if full_name and full_name == full_name.lower():
-                full_name = full_name.title()
-            if not full_name:
-                full_name = f"Lead {email}" if (is_lead_source and email) else (email or bo_client_id)
+        if not email and not name_raw:
+            return 'skipped', self.browse(), 'Fila de lead sin email ni nombre.'
 
         commune_info = self.env['oulalab.bo.commune.map'].resolve_commune(bo_commune)
-        dt_alta, hora_alta = parse_bo_iso_datetime(created_at_str)
+        stage = self.env['oulalab.bo.stage.map'].resolve_stage(
+            status_raw, in_coverage=commune_info['in_coverage']
+        )
+        dt_alta, _ = parse_bo_iso_datetime(created_at_str)
         chile = self.env.ref('base.cl', raise_if_not_found=False)
 
-        partner = self._find_bo_partner(email=email, phone=phone_raw, name=full_name)
+        Partner = self.env['res.partner']
+        if not name_raw and email:
+            _, _, deduced_full = Partner._deduce_name_from_email(email, is_lead=True)
+            name_raw = deduced_full
+        elif not name_raw:
+            lead_id_tok = (row.get('ID') or row.get('Id') or '').strip()
+            name_raw = f"Lead {lead_id_tok}" if lead_id_tok else 'Lead BO'
+
+        partner = Partner._find_bo_partner(email=email, phone=phone_raw, name=name_raw)
+        if not partner and auto_create_partner and not dry_run:
+            _, partner, _ = Partner.upsert_from_bo_customer(
+                {
+                    'ID': (row.get('ID') or row.get('Id') or '').strip(),
+                    'Nombre': name_raw,
+                    'Email': email,
+                    'Teléfono': phone_raw,
+                    'Comuna': bo_commune,
+                    'Activo': 'False',
+                    'Fecha de alta': created_at_str,
+                },
+                dry_run=False,
+                is_lead_source=True,
+            )
+        elif partner and not dry_run:
+            # Sincronizar campos BO Client también sobre el contacto existente
+            Partner.upsert_from_bo_customer(
+                {
+                    'ID': (row.get('ID') or row.get('Id') or '').strip(),
+                    'Nombre': name_raw,
+                    'Email': email,
+                    'Teléfono': phone_raw,
+                    'Comuna': bo_commune,
+                    'Activo': 'True' if partner.x_bo_active else 'False',
+                    'Fecha de alta': created_at_str,
+                },
+                dry_run=False,
+                is_lead_source=True,
+            )
+
+        lead = self.browse()
+        if email:
+            lead = self.search(
+                ['|', ('email_normalized', '=', email), ('email_from', '=ilike', email)],
+                order='id desc',
+                limit=1,
+            )
+        if not lead and partner:
+            lead = self.search([('partner_id', '=', partner.id)], order='id desc', limit=1)
+
+        tag_ids = self._get_or_create_tags([origin_raw, status_raw]) if not dry_run else []
+        source_id = self._get_or_create_utm_source(origin_raw) if not dry_run else False
 
         vals = {
-            'is_oulalab_member': True,
-            'x_bo_active': bo_active,
-            'x_bo_client_email': email or False,
-            'x_bo_client_name': first_name or False,
-            'x_bo_client_last_name': last_name or False,
-            'x_bo_client_mobile': phone_raw or False,
-            'x_bo_client_commune_id': bo_commune or False,
+            'contact_name': name_raw or False,
+            'email_from': email or False,
+            'city': commune_info['city'],
+            'x_studio_tipo_de_lead': origin_raw or 'BackOffice',
+            'x_studio_fecha_ultima_actualizacion_1': fields.Date.context_today(self),
             'x_bo_last_sync_at': fields.Datetime.now(),
-            'x_studio_bo_active': bo_active,
-            'x_studio_bo_client_email': email or False,
-            'x_studio_bo_client_name': first_name or False,
-            'x_studio_bo_client_last_name': last_name or False,
-            'x_studio_bo_client_mobile': phone_raw or False,
-            'x_studio_client_comuna_id': bo_commune or False,
         }
-        if bo_client_id:
-            vals['x_bo_client_id'] = bo_client_id
-            vals['x_studio_bo_client_id'] = bo_client_id
-        if dt_alta:
-            vals['x_bo_created_at'] = dt_alta
-            vals['x_studio_fecha_de_alta'] = dt_alta.date()
-            vals['x_studio_fecha_y_hora_de_alta'] = dt_alta
-            vals['x_studio_hora_de_alta'] = hora_alta
-            vals['x_studio_time_id_code'] = dt_alta.strftime('%Y%m%d%H%M%S')
-        if commune_info['city']:
-            vals['city'] = commune_info['city']
+        if is_valid_phone(phone_raw):
+            vals['phone'] = phone_raw
+        if partner:
+            vals['partner_id'] = partner.id
         if commune_info['state_id']:
             vals['state_id'] = commune_info['state_id']
-        if app_address:
-            vals['street'] = app_address
+        if dt_alta:
+            vals['x_studio_fecha_de_contacto'] = dt_alta.date()
+        if source_id:
+            vals['source_id'] = source_id
+        if tag_ids:
+            vals['tag_ids'] = [(4, tid) for tid in tag_ids]
 
-        if partner:
-            if email:
-                vals['email'] = email
-            # Si el contacto tenía nombre genérico o igual al correo y ahora tenemos nombre/apellido real, actualizarlo
-            if full_name and not full_name.lower().startswith('lead ') and '@' not in full_name:
-                if not partner.name or '@' in partner.name or partner.name.lower().startswith('lead '):
-                    vals['name'] = full_name
-            if is_valid_phone(phone_raw) and not is_valid_phone(partner.phone):
-                vals['phone'] = phone_raw
-            if not partner.country_id and chile:
-                vals['country_id'] = chile.id
+        if lead:
+            if stage and lead.stage_id.name in (False, 'Prospectos', 'Nuevo', 'New'):
+                vals['stage_id'] = stage.id
             filtered_vals = self._filter_existing_fields(vals)
             if not dry_run:
-                partner.write(filtered_vals)
-            return 'updated', partner, f"Cliente actualizado ({email or full_name})"
+                lead.write(filtered_vals)
+            return 'updated', lead, f"Lead actualizado ({email or name_raw})"
 
         create_vals = {
-            'name': full_name,
-            'company_type': 'person',
-            'is_company': False,
-            'customer_rank': 1,
-            'email': email or False,
-            'phone': phone_raw if is_valid_phone(phone_raw) else False,
+            'name': name_raw or email,
+            'type': 'opportunity',
             'country_id': chile.id if chile else False,
-            'lang': 'es_CL',
-            'tz': 'America/Santiago',
+            'stage_id': stage.id if stage else False,
             **vals,
         }
         filtered_vals = self._filter_existing_fields(create_vals)
         if not dry_run:
-            partner = self.create(filtered_vals)
-        return 'created', partner, f"Cliente creado ({email or full_name})"
+            lead = self.create(filtered_vals)
+        return 'created', lead, f"Lead creado ({email or name_raw})"

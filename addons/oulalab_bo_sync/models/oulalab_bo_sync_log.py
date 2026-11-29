@@ -28,6 +28,8 @@ class OulalabBoSyncLog(models.Model):
             ('orders', 'Detalle Pedidos / Líneas -> RO/STKOUT (sale.order)'),
             ('inventory_reservations', 'Reservas Inventario -> RO/STKOUT (sale.order)'),
             ('return_orders', 'Órdenes de Devolución -> RO/STKOUT (sale.order)'),
+            ('sii_rcv_sales', 'Registro Ventas SII RCV -> BEL/FAC/NC (account.move)'),
+            ('mp_tax_documents', 'Facturador / POS Mercado Pago -> BEL/FAC/NC (account.move)'),
             ('webhook_event', 'Webhook Tiempo Real (integration-service)'),
         ],
         string='Entidad Sincronizada',
