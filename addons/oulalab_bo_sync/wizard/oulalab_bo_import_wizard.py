@@ -1,5 +1,6 @@
 import base64
 import csv
+import gzip
 import io
 import json
 from odoo import fields, models
@@ -38,6 +39,8 @@ class OulalabBoImportWizard(models.TransientModel):
             ('orders', '16. Detalle Pedidos / Ítems -> RO/STKOUT/BTL (sale.order)'),
             ('inventory_reservations', '17. Reservas de Inventario -> RO/STKOUT/BTL (sale.order)'),
             ('return_orders', '18. Órdenes de Devolución -> RO/STKOUT/BTL (sale.order)'),
+            ('sii_rcv_sales', '19. Registro Ventas SII RCV (.csv / .csv.gz) -> BEL/FAC/NC (account.move)'),
+            ('mp_tax_documents', '20. Facturador / POS Mercado Pago (Emitidos.xlsx / reporte.csv) -> BEL/FAC/NC'),
         ],
         string='Tipo de Registro',
         default='auto',
@@ -74,7 +77,9 @@ class OulalabBoImportWizard(models.TransientModel):
         for idx, row_vals in enumerate(ws.iter_rows(values_only=True), start=1):
             cleaned = [str(v).strip() if v is not None else '' for v in row_vals]
             if header_row_idx is None:
-                if 'Número de operación' in cleaned and 'Referencia externa' in cleaned:
+                if ('Número de operación' in cleaned and 'Referencia externa' in cleaned) or (
+                    'Folio' in cleaned and 'Monto Total' in cleaned and 'Enviado SII' in cleaned
+                ):
                     header_row_idx = idx
                     headers = cleaned
                 continue
@@ -83,7 +88,7 @@ class OulalabBoImportWizard(models.TransientModel):
             row_dict = {headers[i]: (cleaned[i] if i < len(cleaned) else '') for i in range(len(headers)) if headers[i]}
             rows.append((idx, row_dict))
         if not headers:
-            raise UserError('No se encontraron los encabezados de Mercado Pago ("Número de operación", "Referencia externa") en el Excel.')
+            raise UserError('No se encontraron encabezados reconocidos de Mercado Pago (Ventas o Facturador Emitidos) en el Excel.')
         return [h for h in headers if h], rows
 
     def _decode_input_file(self):
@@ -91,6 +96,10 @@ class OulalabBoImportWizard(models.TransientModel):
             raise UserError('Debe seleccionar un archivo CSV o XLSX válido.')
         raw_bytes = base64.b64decode(self.csv_file)
         fname = (self.file_name or '').lower()
+
+        if fname.endswith('.gz') or raw_bytes[:2] == b'\x1f\x8b':
+            raw_bytes = gzip.decompress(raw_bytes)
+            fname = fname[:-3] if fname.endswith('.gz') else fname
 
         if fname.endswith('.xlsx') or raw_bytes[:2] == b'PK':
             return self._decode_xlsx_mercadopago(raw_bytes)
@@ -122,6 +131,10 @@ class OulalabBoImportWizard(models.TransientModel):
         hset = {h.strip().lower() for h in headers}
         fname = (self.file_name or '').lower()
 
+        if {'tipo doc', 'rut receptor', 'folio', 'monto total'}.issubset(hset) or 'rcv_venta' in fname:
+            return 'sii_rcv_sales'
+        if {'folio', 'monto neto', 'monto iva'}.issubset(hset) and ({'enviado sii', 'origen'}.intersection(hset) or {'id de pago', 'id de dispositivo'}.intersection(hset)):
+            return 'mp_tax_documents'
         if {'número de operación', 'referencia externa', 'cobro'}.issubset(hset) or 'mercadopago' in fname:
             return 'mercadopago_sales'
         if {'duración (días)', 'máx. prendas'}.issubset(hset) or 'plan' in fname:
@@ -188,6 +201,8 @@ class OulalabBoImportWizard(models.TransientModel):
             'orders': 'sale.order',
             'inventory_reservations': 'sale.order',
             'return_orders': 'sale.order',
+            'sii_rcv_sales': 'account.move',
+            'mp_tax_documents': 'account.move',
         }
         target_model = model_map[resolved_type]
 
@@ -203,7 +218,8 @@ class OulalabBoImportWizard(models.TransientModel):
             line_vals_list = []
             for idx, row in indexed_rows:
                 ext_key = (
-                    row.get('Número de operación')
+                    row.get('Folio')
+                    or row.get('Número de operación')
                     or row.get('Código de reserva')
                     or row.get('Email')
                     or row.get('Email del cliente')
