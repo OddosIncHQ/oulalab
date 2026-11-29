@@ -47,21 +47,21 @@ def _parse_mp_date(raw_str, reference_dt=None):
 class SaleOrder(models.Model):
     _inherit = 'sale.order'
 
-    x_bo_sync_status = fields.Char(string='Estado BO', readonly=True, copy=False)
+    x_bo_sync_status = fields.Char(string='Estado Sincronización BO', readonly=True, copy=False)
     x_bo_return_order_id = fields.Char(string='ID Orden Devolución BO', index=True, copy=False, readonly=True)
     x_bo_return_status = fields.Char(string='Estado Devolución BO', copy=False, readonly=True)
-    x_bo_order_code = fields.Char(string='Código Pedido BO', index=True, copy=False, readonly=True)
+    x_bo_order_code = fields.Char(string='Código Pedido / Suscripción BO', index=True, copy=False, readonly=True)
     x_bo_rental_id = fields.Char(string='ID Alquiler BO', index=True, copy=False, readonly=True)
     x_bo_subscription_id = fields.Char(string='ID Suscripción BO', index=True, copy=False, readonly=True)
-    x_bo_channel = fields.Char(string='Canal BO', copy=False, readonly=True)
-    x_bo_last_sync_at = fields.Datetime(string='Última sincronización BO', copy=False, readonly=True)
+    x_bo_channel = fields.Char(string='Canal Origen BO', copy=False, readonly=True)
+    x_bo_last_sync_at = fields.Datetime(string='Fecha Última Sync BO', copy=False, readonly=True)
     x_bo_last_payment_id = fields.Char(string='Último ID Pago BO', copy=False, readonly=True)
     x_bo_last_payment_status = fields.Char(string='Estado Último Pago BO', copy=False, readonly=True)
     x_bo_last_payment_amount = fields.Float(string='Monto Último Pago BO (CLP)', copy=False, readonly=True)
     x_bo_last_payment_method = fields.Char(string='Método Último Pago BO', copy=False, readonly=True)
     x_bo_last_payment_date = fields.Datetime(string='Fecha Último Pago BO', copy=False, readonly=True)
     x_bo_mp_operation_id = fields.Char(string='N° Operación Mercado Pago', index=True, copy=False, readonly=True)
-    x_bo_mp_external_ref = fields.Char(string='Referencia Externa Mercado Pago', index=True, copy=False, readonly=True)
+    x_bo_mp_external_ref = fields.Char(string='Referencia Externa MP (Sync)', index=True, copy=False, readonly=True)
 
     @api.model
     def _filter_existing_fields(self, vals):
@@ -94,26 +94,28 @@ class SaleOrder(models.Model):
         base_dom = [('name', '=ilike', 'OULAPLAN-%')]
         if bo_sub_id:
             sub = self.search(
-                base_dom + ['|', '|', ('x_bo_subscription_id', '=', bo_sub_id), ('x_bo_order_code', '=', bo_sub_id), ('x_studio_bo_order_code', '=', bo_sub_id)],
+                base_dom + ['|', ('x_bo_order_code', '=', bo_sub_id), ('x_studio_bo_order_code', '=', bo_sub_id)],
                 order='id desc',
                 limit=1,
             )
             if sub:
                 return sub
 
-        if mp_op_id:
-            op_dom = [('x_bo_mp_operation_id', '=', str(mp_op_id).strip())]
-            if 'x_studio_numero_operacion_mercado_pago' in self._fields:
-                op_dom = ['|', ('x_studio_numero_operacion_mercado_pago', '=', str(mp_op_id).strip())] + op_dom
-            sub = self.search(base_dom + op_dom, order='id desc', limit=1)
+        if mp_op_id and 'x_studio_numero_operacion_mercado_pago' in self._fields:
+            sub = self.search(
+                base_dom + [('x_studio_numero_operacion_mercado_pago', '=', str(mp_op_id).strip())],
+                order='id desc',
+                limit=1,
+            )
             if sub:
                 return sub
 
-        if mp_ext_ref:
-            ref_dom = [('x_bo_mp_external_ref', 'ilike', str(mp_ext_ref).strip())]
-            if 'x_studio_referencia_externa_mercado_pago' in self._fields:
-                ref_dom = ['|', ('x_studio_referencia_externa_mercado_pago', 'ilike', str(mp_ext_ref).strip())] + ref_dom
-            sub = self.search(base_dom + ref_dom, order='id desc', limit=1)
+        if mp_ext_ref and 'x_studio_referencia_externa_mercado_pago' in self._fields:
+            sub = self.search(
+                base_dom + [('x_studio_referencia_externa_mercado_pago', 'ilike', str(mp_ext_ref).strip())],
+                order='id desc',
+                limit=1,
+            )
             if sub:
                 return sub
 
@@ -239,12 +241,16 @@ class SaleOrder(models.Model):
                 p_vals['x_studio_tope_de_prendas'] = plan_map.garment_limit
             partner.write(Partner._filter_existing_fields(p_vals))
 
+        now_dt = fields.Datetime.now()
         vals = {
             'x_bo_sync_status': status_raw,
             'x_bo_subscription_id': bo_sub_id or False,
             'x_bo_order_code': bo_sub_id or False,
             'x_bo_channel': 'subscription',
-            'x_bo_last_sync_at': fields.Datetime.now(),
+            'x_bo_last_sync_at': now_dt,
+            'bo_order_ref': bo_sub_id or False,
+            'bo_channel': 'subscription',
+            'bo_last_sync': now_dt,
         }
         if bo_sub_id and 'x_studio_bo_order_code' in self._fields:
             vals['x_studio_bo_order_code'] = bo_sub_id
@@ -357,8 +363,10 @@ class SaleOrder(models.Model):
             )
 
         paid_dt, _ = parse_bo_iso_datetime(paid_at_str)
+        now_dt = fields.Datetime.now()
         vals = {
-            'x_bo_last_sync_at': fields.Datetime.now(),
+            'x_bo_last_sync_at': now_dt,
+            'bo_last_sync': now_dt,
             'x_bo_last_payment_id': pay_id or False,
             'x_bo_last_payment_status': status_raw or False,
             'x_bo_last_payment_amount': amount_clp,
@@ -370,6 +378,7 @@ class SaleOrder(models.Model):
             vals['x_bo_subscription_id'] = sub_uuid
             if not sub.x_bo_order_code:
                 vals['x_bo_order_code'] = sub_uuid
+                vals['bo_order_ref'] = sub_uuid
             if 'x_studio_bo_order_code' in self._fields and not sub.x_studio_bo_order_code:
                 vals['x_studio_bo_order_code'] = sub_uuid
         if ref_raw:
@@ -494,8 +503,10 @@ class SaleOrder(models.Model):
                 f"Op MP {op_num} ({mp_status} | {item_desc} | Ref={ext_ref or 'N/A'}) sin contrato/orden enlazada."
             )
 
+        now_dt = fields.Datetime.now()
         vals = {
-            'x_bo_last_sync_at': fields.Datetime.now(),
+            'x_bo_last_sync_at': now_dt,
+            'bo_last_sync': now_dt,
             'x_bo_last_payment_status': mp_status or False,
             'x_bo_last_payment_method': pay_method or 'mercadopago',
         }
@@ -602,7 +613,9 @@ class SaleOrder(models.Model):
             'x_bo_sync_status': status_raw,
             'x_bo_rental_id': bo_rental_id,
             'x_bo_channel': 'btl' if is_btl_rental else 'subscription',
+            'bo_channel': 'btl' if is_btl_rental else 'subscription',
             'x_bo_last_sync_at': fields.Datetime.now(),
+            'bo_last_sync': fields.Datetime.now(),
         }
         if bo_rental_id and 'x_studio_bo_rental_id' in self._fields:
             vals['x_studio_bo_rental_id'] = bo_rental_id
@@ -776,8 +789,11 @@ class SaleOrder(models.Model):
         vals = {
             'x_bo_sync_status': f"{status_raw}|{pay_status}|{fulfill_status}",
             'x_bo_order_code': order_code,
+            'bo_order_ref': order_code,
             'x_bo_channel': channel or ('btl' if is_btl_order else 'subscription'),
+            'bo_channel': channel or ('btl' if is_btl_order else 'subscription'),
             'x_bo_last_sync_at': fields.Datetime.now(),
+            'bo_last_sync': fields.Datetime.now(),
         }
         if is_btl_order and 'x_studio_ciclo' in self._fields:
             vals['x_studio_ciclo'] = 'BLT'
@@ -894,6 +910,7 @@ class SaleOrder(models.Model):
         if rental_state:
             vals['x_bo_sync_status'] = rental_state
         vals['x_bo_last_sync_at'] = fields.Datetime.now()
+        vals['bo_last_sync'] = fields.Datetime.now()
 
         qty = 1.0
         ProductTmpl = self.env['product.template']
@@ -973,6 +990,7 @@ class SaleOrder(models.Model):
             'x_bo_return_order_id': ret_id,
             'x_bo_return_status': status_raw,
             'x_bo_last_sync_at': fields.Datetime.now(),
+            'bo_last_sync': fields.Datetime.now(),
         }
         if not dry_run:
             order.write(vals)
