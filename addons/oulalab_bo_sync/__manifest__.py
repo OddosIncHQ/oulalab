@@ -1,11 +1,12 @@
 {
     'name': 'OulaLab BackOffice CSV & Webhook Sync',
-    'version': '19.0.16.3.7',
+    'version': '19.0.16.3.9',
     'category': 'Sales/CRM',
-    'summary': 'Sincronización BO OulaLab -> Odoo 19 con Bandeja de Revisión Previa (Staging), Validación de Incongruencias y Aprobación antes de escribir en Odoo',
+    'summary': 'Sincronización BO OulaLab <-> Odoo 19 con Bandeja de Revisión Previa (Staging), Validación de Incongruencias y Exportación de Disponibilidad/Reservas por Ubicación Física',
     'description': '''
-Módulo de integración para Odoo 19 Enterprise donde el BackOffice (BO) de OulaLab envía datos (vía CSV/XLSX o Webhook)
-a una Bandeja de Revisión Previa (Staging) con motor de validaciones e incongruencias antes de registrar cambios en Odoo.
+Módulo de integración para Odoo 19 Enterprise donde el BackOffice (BO) de OulaLab sincroniza datos (vía CSV/XLSX o Webhook)
+con Bandeja de Revisión Previa (Staging), motor de validaciones e incongruencias, conciliación tributaria SII/MP y exportación
+de disponibilidad/reservas de prendas individuales en base a su ubicación física real (Bod Shw Rm vs OPR/Alquileres).
     ''',
     'author': 'OulaLab Tech',
     'website': 'https://www.oulalab.com',
@@ -39,6 +40,7 @@ a una Bandeja de Revisión Previa (Staging) con motor de validaciones e incongru
         'views/account_move_views.xml',
         'wizard/oulalab_bo_import_wizard_views.xml',
         'wizard/oulalab_bo_export_wizard_views.xml',
+        'wizard/oulalab_bo_inventory_export_wizard_views.xml',
         'views/menu_views.xml',
     ],
     'installable': True,
