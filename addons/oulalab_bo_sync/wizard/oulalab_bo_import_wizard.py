@@ -113,16 +113,29 @@ class OulalabBoImportWizard(models.TransientModel):
         else:
             raise UserError('No se pudo decodificar el archivo CSV. Verifique que esté en UTF-8.')
 
-        sample = text[:4096]
-        try:
-            dialect = csv.Sniffer().sniff(sample, delimiters=',;')
-        except csv.Error:
-            dialect = csv.excel
-        reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+        first_line = ''
+        for line in text.splitlines():
+            if line.strip():
+                first_line = line
+                break
+
+        delimiter = ';' if first_line.count(';') > first_line.count(',') else ','
+        reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
         if not reader.fieldnames:
             raise UserError('El archivo CSV no contiene encabezados.')
-        headers = [h.strip() for h in reader.fieldnames if h]
-        rows = [(idx, row) for idx, row in enumerate(reader, start=2)]
+
+        headers = [h.strip() for h in reader.fieldnames if h and h.strip()]
+        rows = []
+        for idx, raw_row in enumerate(reader, start=2):
+            clean_row = {}
+            for k, v in raw_row.items():
+                if not k:
+                    continue
+                clean_k = k.strip()
+                clean_v = v.strip() if isinstance(v, str) else ('' if v is None else str(v).strip())
+                clean_row[clean_k] = clean_v
+            if any(clean_row.values()):
+                rows.append((idx, clean_row))
         return headers, rows
 
     def _detect_entity_type(self, headers):
@@ -256,12 +269,13 @@ class OulalabBoImportWizard(models.TransientModel):
             'file_name': self.file_name or f'{resolved_type}.csv',
             'entity_type': resolved_type,
             'auto_create_partner_from_lead': self.auto_create_partner_from_lead,
-                'only_update_existing': self.only_update_existing,
+            'only_update_existing': self.only_update_existing,
         })
         line_vals_list = []
         for idx, row in indexed_rows:
             ext_key = (
-                row.get('Número de operación')
+                row.get('Folio')
+                or row.get('Número de operación')
                 or row.get('Código de reserva')
                 or row.get('Email')
                 or row.get('Email del cliente')
