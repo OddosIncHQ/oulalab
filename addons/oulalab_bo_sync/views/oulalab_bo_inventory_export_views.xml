@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_oulalab_bo_inventory_export_wizard_form" model="ir.ui.view">
+        <field name="name">oulalab.bo.inventory.export.wizard.form</field>
+        <field name="model">oulalab.bo.inventory.export.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Sincronizar Disponibilidad y Reservas BO">
+                <group>
+                    <field name="update_odoo_fields"/>
+                </group>
+                <group invisible="not csv_data">
+                    <field name="csv_filename" invisible="1"/>
+                    <field name="csv_data" filename="csv_filename"/>
+                    <field name="summary_text" readonly="1"/>
+                </group>
+                <footer>
+                    <button name="action_generate_bo_inventory_csv"
+                            string="Calcular desde Ubicaciones y Generar CSV BO"
+                            type="object"
+                            class="btn-primary"/>
+                    <button string="Cerrar" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_oulalab_bo_inventory_export_wizard" model="ir.actions.act_window">
+        <field name="name">Exportar Disponibilidad / Reservas BO</field>
+        <field name="res_model">oulalab.bo.inventory.export.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+
+    <menuitem id="menu_oulalab_bo_inventory_export"
+              name="Exportar Disponibilidad / Reservas BO"
+              parent="menu_oulalab_bo_sync_root"
+              action="action_oulalab_bo_inventory_export_wizard"
+              sequence="25"/>
+</odoo>
