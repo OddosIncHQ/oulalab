@@ -5,6 +5,8 @@ from markupsafe import Markup
 from odoo import api, fields, models
 
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+UNIT_SUFFIX_RE = re.compile(r'-\d{4,6}$')
+SIZE_TOKENS = {'XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', 'UNQ', 'XSML', 'SML', 'MDM', 'LRG', 'XLRG'}
 
 
 class ProductCategory(models.Model):
@@ -41,7 +43,10 @@ class ProductCategory(models.Model):
                     if cat_uuid not in cur:
                         new_val = f"{cur},{cat_uuid}" if cur else cat_uuid
                         if not dry_run:
-                            cat.with_context(skip_bo_outbound=True).write({'x_studio_id_bo_categoria': new_val, 'x_bo_category_uuid': cat_uuid})
+                            cat.with_context(skip_bo_outbound=True).write({
+                                'x_studio_id_bo_categoria': new_val,
+                                'x_bo_category_uuid': cat_uuid,
+                            })
 
         if existing:
             if not dry_run and vals:
@@ -111,7 +116,6 @@ class ProductTag(models.Model):
         if not name or name == col_uuid or UUID_RE.match(name):
             return 'skipped', self.browse(), f"Fila de colección sin nombre descriptivo ({name or col_uuid})."
 
-        # Si trae Marca/Categorías/Imagen (export The Collection de prendas), sincronizar también sobre product.template
         if brand_name or cats_raw or single_img:
             garment_row = {
                 'Id': col_uuid,
@@ -180,9 +184,15 @@ class ProductTemplate(models.Model):
             for idx, u in enumerate(clean_urls, start=1):
                 is_main = (u == main_url)
                 border = '3px solid #714B67' if is_main else '1px solid #dee2e6'
-                badge = '<div style="background:#714B67;color:#fff;font-size:11px;padding:2px 6px;border-radius:3px;margin-top:4px;font-weight:600;">★ Ficha Odoo (Última)</div>' if is_main else f'<div style="color:#6c757d;font-size:11px;margin-top:4px;">Foto {idx}</div>'
+                badge = (
+                    '<div style="background:#714B67;color:#fff;font-size:11px;padding:2px 6px;'
+                    'border-radius:3px;margin-top:4px;font-weight:600;">★ Ficha Odoo (Última)</div>'
+                    if is_main
+                    else f'<div style="color:#6c757d;font-size:11px;margin-top:4px;">Foto {idx}</div>'
+                )
                 cards.append(
-                    f'<div style="display:inline-block;margin:6px;padding:6px;border:{border};border-radius:6px;text-align:center;vertical-align:top;background:#fff;width:155px;">'
+                    f'<div style="display:inline-block;margin:6px;padding:6px;border:{border};'
+                    f'border-radius:6px;text-align:center;vertical-align:top;background:#fff;width:155px;">'
                     f'<a href="{u}" target="_blank" rel="noopener noreferrer">'
                     f'<img src="{u}" style="width:140px;height:185px;object-fit:cover;border-radius:4px;" loading="lazy"/>'
                     f'</a>{badge}</div>'
@@ -201,6 +211,9 @@ class ProductTemplate(models.Model):
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
                 if resp.getcode() == 200:
+                    ctype = (resp.headers.get('Content-Type') or '').lower()
+                    if ctype and 'text/html' in ctype:
+                        return False
                     raw = resp.read()
                     if raw and len(raw) > 100:
                         return base64.b64encode(raw)
@@ -230,6 +243,220 @@ class ProductTemplate(models.Model):
     def _filter_existing_fields(self, vals):
         return {k: v for k, v in vals.items() if k in self._fields}
 
+    # -------------------------------------------------------------------------
+    # MAPA DE UBICACIONES FÍSICAS (Bod Shw Rm = Disponible | OPR & Alquileres = Reservado)
+    # -------------------------------------------------------------------------
+    @api.model
+    def _get_bo_rental_locations(self):
+        """
+        Retorna:
+        - avail_locs: Ubicaciones internas bajo 'Bod Shw Rm' (The Collection/TCN Garments/Racks, BTL/Garmets BTL, etc.),
+          excluyendo 'Sale Assets' (Liquidaciones) y 'Repuestos'.
+        - reserved_locs: Ubicaciones operativas y de arriendo activo ('Oui/OPR/*' y 'Oui/Alquileres*'):
+          Prep. Orders, Packing Zone, Alquileres (TCN/BTL), PickUp Returns, QC, Int. Sanitize, 5aSec, Reparaciones Internas.
+        """
+        Location = self.env['stock.location']
+        shw_roots = Location.search([
+            ('usage', '=', 'internal'),
+            '|',
+            ('complete_name', '=', 'Oui/Bod Shw Rm'),
+            ('complete_name', 'ilike', 'Bod Shw Rm'),
+        ])
+        excluded_shw = Location.search([
+            ('usage', '=', 'internal'),
+            '|',
+            ('complete_name', 'ilike', 'Bod Shw Rm/Sale Assets'),
+            ('complete_name', 'ilike', 'Bod Shw Rm/Repuestos'),
+        ])
+
+        if shw_roots:
+            avail_dom = [('usage', '=', 'internal'), ('id', 'child_of', shw_roots.ids)]
+            if excluded_shw:
+                avail_dom.append(('id', 'not child_of', excluded_shw.ids))
+            avail_locs = Location.search(avail_dom)
+        else:
+            stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
+            avail_locs = stock_cfg.get_available_locations_tree()
+
+        opr_roots = Location.search([
+            ('usage', '=', 'internal'),
+            '|', '|',
+            ('complete_name', '=ilike', 'Oui/OPR%'),
+            ('complete_name', '=ilike', 'Oui/Alquileres%'),
+            ('complete_name', 'ilike', '/Alquiler%'),
+        ])
+        if opr_roots:
+            reserved_locs = Location.search([
+                ('usage', '=', 'internal'),
+                ('id', 'child_of', opr_roots.ids),
+            ])
+        else:
+            stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
+            reserved_locs = stock_cfg.get_fleet_locations_tree() - avail_locs
+
+        return avail_locs, (reserved_locs - avail_locs)
+
+    @api.model
+    def _get_default_showroom_rack_location(self, is_btl=False):
+        Location = self.env['stock.location']
+        avail_locs, _ = self._get_bo_rental_locations()
+        if is_btl:
+            btl_loc = avail_locs.filtered(lambda l: 'garmets btl' in (l.complete_name or '').lower() or '/btl' in (l.complete_name or '').lower())
+            if btl_loc:
+                return btl_loc[0]
+        else:
+            tcn_racks = avail_locs.filtered(lambda l: 'tcn garments/racks' in (l.complete_name or '').lower() or '/racks' in (l.complete_name or '').lower())
+            if tcn_racks:
+                return tcn_racks[0]
+        return avail_locs[:1] or Location.browse()
+
+    @api.model
+    def _extract_bo_variant_sku_and_size(self, tmpl_or_prod):
+        raw_bo_sku = (
+            getattr(tmpl_or_prod, 'x_bo_sku', False)
+            or getattr(tmpl_or_prod, 'x_studio_sku_bo', False)
+            or ''
+        ).strip()
+        def_code = (tmpl_or_prod.default_code or '').strip()
+
+        base_sku = raw_bo_sku or UNIT_SUFFIX_RE.sub('', def_code).strip()
+        base_sku = UNIT_SUFFIX_RE.sub('', base_sku).strip()
+
+        size_val = (getattr(tmpl_or_prod, 'x_studio_talla', False) or '').strip()
+        if not size_val and base_sku:
+            parts = base_sku.split('-')
+            if len(parts) >= 2 and parts[-1].upper() in SIZE_TOKENS:
+                size_val = parts[-1].upper()
+        return base_sku, size_val
+
+    def _evaluate_unit_bo_availability(self, avail_locs=None, reserved_locs=None):
+        """
+        Evalúa la ubicación actual de UNA prenda física única (cantidad 1 en Odoo, sin usar lotes/series).
+        Retorna: (state, primary_location, detail_label)
+          - 'in_stock': físicamente en 'Bod Shw Rm' (o sububicaciones válidas) y sin reserva activa (free_qty >= 1).
+          - 'reserved': en 'Bod Shw Rm' con reserva activa (ORDER/PICK), o en ubicaciones OPR / Alquileres.
+          - 'excluded': fuera del circuito de arriendo (ej. Sale Assets, dada de baja o stock 0).
+        """
+        self.ensure_one()
+        if avail_locs is None or reserved_locs is None:
+            avail_locs, reserved_locs = self._get_bo_rental_locations()
+
+        prod = self.product_variant_id
+        if not prod or not self.active or not self.rent_ok:
+            return 'excluded', self.env['stock.location'].browse(), 'Inactiva / No arrendable'
+
+        fleet_locs = avail_locs | reserved_locs
+        quants = self.env['stock.quant'].search([
+            ('product_id', '=', prod.id),
+            ('location_id', 'in', fleet_locs.ids),
+            ('quantity', '>', 0),
+        ])
+        if not quants:
+            return 'excluded', self.env['stock.location'].browse(), 'Sin stock en circuito de arriendo'
+
+        # 1. Revisar si la unidad está físicamente en Bod Shw Rm (y libre de reserva de salida)
+        shw_quants = quants.filtered(lambda q: q.location_id in avail_locs)
+        if shw_quants:
+            primary_loc = shw_quants[0].location_id
+            free_qty = sum((q.quantity - q.reserved_quantity) for q in shw_quants)
+            if free_qty >= 1.0:
+                return 'in_stock', primary_loc, f"Disponible ({primary_loc.complete_name})"
+            return 'reserved', primary_loc, f"Reservado en Showroom ({primary_loc.complete_name})"
+
+        # 2. Está en una ubicación operativa (Prep. Orders, Packing, Alquileres, PickUp Returns, QC, Sanitize, 5aSec, Reparaciones)
+        opr_quants = quants.filtered(lambda q: q.location_id in reserved_locs)
+        primary_loc = (opr_quants or quants)[0].location_id
+        loc_full = primary_loc.complete_name or primary_loc.name or 'OPR'
+        if 'alquiler' in loc_full.lower():
+            label = f"En arriendo ({loc_full})"
+        elif 'qc' in loc_full.lower() or 'sanitize' in loc_full.lower() or '5asec' in loc_full.lower() or 'reparaciones' in loc_full.lower():
+            label = f"Post-arriendo / QC ({loc_full})"
+        elif 'pickup' in loc_full.lower():
+            label = f"Retirada en tránsito ({loc_full})"
+        else:
+            label = f"En preparación / despacho ({loc_full})"
+        return 'reserved', primary_loc, label
+
+    @api.model
+    def _compute_bo_variant_inventory_rows(self, update_odoo_status=True, filter_bo_skus=None):
+        """
+        Calcula la tabla consolidada por SKU de variante BO para sincronizar / exportar a BackOffice
+        con las columnas exactas de inventory-import-template.csv:
+            sku, garment_name, variant_title, stocked, reserved, in_stock
+        Dado que múltiples prendas físicas iguales comparten el mismo código de variante BO (hasta talla),
+        stocked, reserved e in_stock suman todas las unidades físicas activas de esa variante.
+        """
+        avail_locs, reserved_locs = self._get_bo_rental_locations()
+        dom = [
+            ('active', '=', True),
+            ('rent_ok', '=', True),
+            ('type', '=', 'consu'),
+        ]
+        if filter_bo_skus:
+            sku_list = [s.strip() for s in filter_bo_skus if s and s.strip()]
+            if sku_list:
+                or_terms = []
+                for s in sku_list:
+                    or_terms.extend([
+                        ('x_bo_sku', '=ilike', s),
+                        ('default_code', '=ilike', s),
+                        ('default_code', '=ilike', f'{s}-%'),
+                    ])
+                dom += (['|'] * (len(or_terms) - 1)) + or_terms
+
+        templates = self.search(dom, order='default_code asc, id asc')
+        grouped = {}
+        updated_units = 0
+
+        for tmpl in templates:
+            variant_sku, variant_title = self._extract_bo_variant_sku_and_size(tmpl)
+            if not variant_sku:
+                continue
+
+            state, primary_loc, status_label = tmpl._evaluate_unit_bo_availability(
+                avail_locs=avail_locs,
+                reserved_locs=reserved_locs,
+            )
+            if state == 'excluded':
+                continue
+
+            if update_odoo_status:
+                upd_vals = {}
+                if tmpl.x_bo_operational_status != status_label:
+                    upd_vals['x_bo_operational_status'] = status_label
+                if 'x_studio_estado_operativo_bo' in tmpl._fields and tmpl.x_studio_estado_operativo_bo != status_label:
+                    upd_vals['x_studio_estado_operativo_bo'] = status_label
+                if primary_loc and 'x_studio_ubicacion_actual_1' in tmpl._fields and tmpl.x_studio_ubicacion_actual_1 != primary_loc:
+                    upd_vals['x_studio_ubicacion_actual_1'] = primary_loc.id
+                if not tmpl.x_bo_sku:
+                    upd_vals['x_bo_sku'] = variant_sku
+                if upd_vals:
+                    tmpl.with_context(skip_bo_outbound=True).write(upd_vals)
+                    updated_units += 1
+
+            garment_clean = (
+                getattr(tmpl, 'x_studio_bo_prenda', False)
+                or getattr(tmpl, 'x_studio_descripcion', False)
+                or re.sub(r'\s+(XXS|XS|S|M|L|XL|XXL|XSML|SML|MDM|LRG|XLRG|T\d+|Talla\s+\S+)\s*$', '', tmpl.name or '', flags=re.I).strip()
+                or tmpl.name
+            )
+
+            bucket = grouped.setdefault(variant_sku, {
+                'sku': variant_sku,
+                'garment_name': garment_clean,
+                'variant_title': variant_title or 'UNQ',
+                'stocked': 0,
+                'reserved': 0,
+                'in_stock': 0,
+            })
+            bucket['stocked'] += 1
+            if state == 'in_stock':
+                bucket['in_stock'] += 1
+            else:
+                bucket['reserved'] += 1
+
+        return list(grouped.values()), updated_units
+
     @api.model
     def _get_candidate_units_for_bo_sku(self, bo_sku=None, garment_name=None):
         Product = self.env['product.product']
@@ -249,17 +476,18 @@ class ProductTemplate(models.Model):
                     if bo_skus:
                         token = bo_skus[0]
                     elif direct[0].default_code:
-                        token = re.sub(r'-\d{5}$', '', direct[0].default_code).strip()
+                        token = UNIT_SUFFIX_RE.sub('', direct[0].default_code).strip()
 
             if token and not UUID_RE.match(token):
+                base_token = UNIT_SUFFIX_RE.sub('', token).strip()
                 domain = [
                     ('active', '=', True),
                     ('rent_ok', '=', True),
                     '|',
-                    ('x_bo_sku', '=ilike', token),
+                    ('x_bo_sku', '=ilike', base_token),
                     '|',
-                    ('default_code', '=ilike', token),
-                    ('default_code', '=ilike', f'{token}-%'),
+                    ('default_code', '=ilike', base_token),
+                    ('default_code', '=ilike', f'{base_token}-%'),
                 ]
                 candidates |= Product.search(domain)
 
@@ -273,6 +501,10 @@ class ProductTemplate(models.Model):
 
     @api.model
     def _select_available_unit_for_bo_sku(self, bo_sku=None, garment_name=None, qty_needed=1.0, preferred_product_ids=None):
+        """
+        Selecciona la unidad física específica (product.product único con su propio default_code y barcode)
+        que esté físicamente libre dentro de 'Oui/Bod Shw Rm' (filtrando subárbol BTL o The Collection según el canal).
+        """
         candidates = self._get_candidate_units_for_bo_sku(
             bo_sku=bo_sku,
             garment_name=garment_name,
@@ -290,36 +522,54 @@ class ProductTemplate(models.Model):
                     f"Unidad ya asignada mantenida: {chosen.default_code or chosen.name} (Barcode: {chosen.barcode or 'N/A'})"
                 )
 
-        stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
-        avail_locs = stock_cfg.get_available_locations_tree()
-        Quant = self.env['stock.quant']
+        avail_locs, reserved_locs = self._get_bo_rental_locations()
+        sku_lower = (bo_sku or '').lower()
+        is_btl = '-btl-' in sku_lower
 
+        if is_btl:
+            channel_locs = avail_locs.filtered(lambda l: 'btl' in (l.complete_name or '').lower())
+        else:
+            channel_locs = avail_locs.filtered(lambda l: 'the collection' in (l.complete_name or '').lower())
+        preferred_locs = channel_locs or avail_locs
+
+        Quant = self.env['stock.quant']
         best_unit = self.env['product.product'].browse()
-        best_avail_qty = 0.0
+        best_loc_name = ''
         checked_details = []
 
-        for unit in candidates:
-            quants = Quant.search([
-                ('product_id', '=', unit.id),
-                ('location_id', 'in', avail_locs.ids),
-            ])
-            avail_qty = sum((q.quantity - q.reserved_quantity) for q in quants)
-            checked_details.append(f"{unit.default_code or unit.id}:disp={avail_qty:g}")
-            if avail_qty >= qty_needed:
-                best_unit = unit
-                best_avail_qty = avail_qty
+        # 1. Buscar primero en la sububicación exacta del canal dentro de Bod Shw Rm (Racks TCN o Garmets BTL)
+        for loc_pool in (preferred_locs, avail_locs):
+            if best_unit or not loc_pool:
                 break
+            for unit in candidates:
+                quants = Quant.search([
+                    ('product_id', '=', unit.id),
+                    ('location_id', 'in', loc_pool.ids),
+                    ('quantity', '>', 0),
+                ])
+                avail_qty = sum((q.quantity - q.reserved_quantity) for q in quants)
+                if loc_pool == preferred_locs:
+                    loc_tag = quants[0].location_id.name if quants else 'Fuera ShwRm'
+                    checked_details.append(f"{unit.default_code or unit.id}:{loc_tag}(disp={avail_qty:g})")
+                if avail_qty >= qty_needed:
+                    best_unit = unit
+                    best_loc_name = quants[0].location_id.complete_name
+                    break
 
         if best_unit:
             return best_unit, True, (
-                f"Unidad disponible seleccionada: {best_unit.default_code or best_unit.name} "
-                f"(Disp: {best_avail_qty:g})"
+                f"Unidad disponible en Bod Shw Rm seleccionada: {best_unit.default_code or best_unit.name} "
+                f"[{best_loc_name}] (Barcode: {best_unit.barcode or 'N/A'})"
             )
 
         fallback_unit = candidates[0]
+        _, cur_loc, cur_label = fallback_unit.product_tmpl_id._evaluate_unit_bo_availability(
+            avail_locs=avail_locs,
+            reserved_locs=reserved_locs,
+        )
         return fallback_unit, False, (
-            f"Sin stock disponible en Racks/BTL para SKU '{bo_sku or garment_name}' "
-            f"[{', '.join(checked_details)}]. Asignado por defecto: {fallback_unit.default_code or fallback_unit.name}"
+            f"Sin unidades libres en Bod Shw Rm para SKU '{bo_sku or garment_name}' "
+            f"[{', '.join(checked_details[:6])}]. Asignado fallback: {fallback_unit.default_code or fallback_unit.name} ({cur_label})"
         )
 
     @api.model
@@ -411,12 +661,15 @@ class ProductTemplate(models.Model):
                     if needs_img:
                         img_b64 = self._download_image_b64_from_url(last_photo_url)
                         if img_b64:
-                            needs_img.with_context(skip_bo_outbound=True).write(
-                                self._filter_existing_fields({**write_vals, 'image_1920': img_b64})
-                            )
-                            rem = existing - needs_img
-                            if rem:
-                                rem.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(write_vals))
+                            try:
+                                needs_img.with_context(skip_bo_outbound=True).write(
+                                    self._filter_existing_fields({**write_vals, 'image_1920': img_b64})
+                                )
+                                rem = existing - needs_img
+                                if rem:
+                                    rem.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(write_vals))
+                            except Exception:
+                                existing.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(write_vals))
                         else:
                             existing.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(write_vals))
                     else:
@@ -429,6 +682,8 @@ class ProductTemplate(models.Model):
             'name': name or garment_uuid,
             'x_studio_descripcion': name or False,
             'type': 'consu',
+            'tracking': 'none',
+            'is_storable': True,
             'sale_ok': True,
             'rent_ok': True,
             **vals,
@@ -438,7 +693,11 @@ class ProductTemplate(models.Model):
                 img_b64 = self._download_image_b64_from_url(last_photo_url)
                 if img_b64:
                     create_vals['image_1920'] = img_b64
-            existing = self.with_context(skip_bo_outbound=True).create(self._filter_existing_fields(create_vals))
+            try:
+                existing = self.with_context(skip_bo_outbound=True).create(self._filter_existing_fields(create_vals))
+            except Exception:
+                create_vals.pop('image_1920', None)
+                existing = self.with_context(skip_bo_outbound=True).create(self._filter_existing_fields(create_vals))
         return 'created', existing, f"Prenda maestra creada ({name} | {len(photos)} foto(s))"
 
     @api.model
@@ -451,18 +710,23 @@ class ProductTemplate(models.Model):
                 candidate = f"{m.group(1)}{seq_num:05d}"
         if not candidate:
             candidate = f"{bo_sku}-{seq_num:05d}".replace('-', '')
-        # Garantizar unicidad absoluta de código de barras en Odoo
-        if Product.with_context(active_test=False).search_count([('barcode', '=', candidate)]):
+        while Product.with_context(active_test=False).search_count([('barcode', '=', candidate)]):
+            seq_num += 1
             candidate = f"{bo_sku.replace('-', '')}{seq_num:05d}"
         return candidate
 
     def _reconcile_bo_unit_count_and_stock(self, bo_sku, target_stocked, target_in_stock, base_vals, garment_name, dry_run=False):
+        """
+        Garantiza que cada unidad de prenda tenga su propio product.template/product.product único
+        con cantidad = 1 sin uso de números de serie/lote (tracking='none'), ubicando las unidades
+        disponibles en 'Oui/Bod Shw Rm' (Racks TCN o Garmets BTL).
+        """
         units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
         tmpls = units.mapped('product_tmpl_id')
-        stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
-        avail_locs = stock_cfg.get_available_locations_tree()
-        fleet_locs = stock_cfg.get_fleet_locations_tree()
-        target_loc = stock_cfg.available_location_ids[:1] or avail_locs[:1]
+        avail_locs, reserved_locs = self._get_bo_rental_locations()
+        fleet_locs = avail_locs | reserved_locs
+        is_btl = '-btl-' in (bo_sku or '').lower()
+        target_loc = self._get_default_showroom_rack_location(is_btl=is_btl)
         Quant = self.env['stock.quant']
 
         created_extra = 0
@@ -470,7 +734,7 @@ class ProductTemplate(models.Model):
             existing_codes = set(tmpls.mapped('default_code'))
             max_seq = 0
             for code in existing_codes:
-                m = re.search(r'-(\d{5})$', code or '')
+                m = re.search(r'-(\d{4,6})$', code or '')
                 if m:
                     max_seq = max(max_seq, int(m.group(1)))
 
@@ -511,22 +775,31 @@ class ProductTemplate(models.Model):
 
         if not dry_run and target_loc and bo_sku:
             units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
-            avail_quants = Quant.search([('product_id', 'in', units.ids), ('location_id', 'in', avail_locs.ids)])
+            avail_quants = Quant.search([
+                ('product_id', 'in', units.ids),
+                ('location_id', 'in', avail_locs.ids),
+                ('quantity', '>', 0),
+            ])
             current_in_stock = int(round(sum(max(0.0, q.quantity - q.reserved_quantity) for q in avail_quants)))
 
+            # Solo inicializar en Bod Shw Rm aquellas unidades nuevas/huérfanas que aún no tienen quant=1 en ninguna ubicación
             if target_in_stock > current_in_stock:
                 missing_avail = target_in_stock - current_in_stock
                 for unit in units:
                     if missing_avail <= 0:
                         break
-                    u_fleet = Quant.search([('product_id', '=', unit.id), ('location_id', 'in', fleet_locs.ids)])
+                    u_fleet = Quant.search([
+                        ('product_id', '=', unit.id),
+                        ('location_id', 'in', fleet_locs.ids),
+                        ('quantity', '>', 0),
+                    ])
                     if sum(max(0.0, q.quantity) for q in u_fleet) < 1.0:
                         Quant.with_context(skip_bo_outbound=True)._update_available_quantity(
                             unit, target_loc, 1.0
                         )
                         if 'x_studio_ubicacion_actual_1' in unit.product_tmpl_id._fields:
                             unit.product_tmpl_id.with_context(skip_bo_outbound=True).write({
-                                'x_studio_ubicacion_actual_1': target_loc.id
+                                'x_studio_ubicacion_actual_1': target_loc.id,
                             })
                         missing_avail -= 1
 
@@ -534,26 +807,33 @@ class ProductTemplate(models.Model):
 
     @api.model
     def upsert_from_bo_inventory(self, row, dry_run=False):
-        sku = (row.get('SKU') or '').strip()
-        garment_name = (row.get('Prenda') or '').strip()
-        variant_size = (row.get('Variante') or '').strip()
+        """
+        Soporta tanto el CSV de exportación BO (SKU, Prenda, Variante, Stock, Disponible)
+        como la plantilla inventory-import-template.csv (sku, garment_name, variant_title, stocked, reserved, in_stock).
+        """
+        sku = (row.get('SKU') or row.get('sku') or '').strip()
+        garment_name = (row.get('Prenda') or row.get('garment_name') or '').strip()
+        variant_size = (row.get('Variante') or row.get('variant_title') or '').strip()
         garment_uuid = (row.get('ID de prenda') or '').strip()
         variant_uuid = (row.get('ID de variante') or '').strip()
         op_status = (row.get('Estado operativo') or '').strip()
 
         def _to_int(val):
+            if val is None or str(val).strip() == '':
+                return 0
             try:
                 return int(float(str(val).strip()))
             except (ValueError, TypeError):
                 return 0
 
-        bo_stock_qty = _to_int(row.get('Stock'))
-        bo_avail_qty = _to_int(row.get('Disponible'))
+        bo_stock_qty = _to_int(row.get('Stock') if row.get('Stock') not in (None, '') else row.get('stocked'))
+        bo_avail_qty = _to_int(row.get('Disponible') if row.get('Disponible') not in (None, '') else row.get('in_stock'))
 
         if not sku and not garment_name:
             return 'skipped', self.browse(), 'Fila de inventario sin SKU ni nombre de prenda.'
 
-        existing_tmpls = self._get_candidate_units_for_bo_sku(bo_sku=sku, garment_name=garment_name).mapped('product_tmpl_id')
+        sku_base = UNIT_SUFFIX_RE.sub('', sku).strip()
+        existing_tmpls = self._get_candidate_units_for_bo_sku(bo_sku=sku_base, garment_name=garment_name).mapped('product_tmpl_id')
         if not existing_tmpls and variant_uuid and 'x_studio_id_bo_variante' in self._fields:
             existing_tmpls |= self.search([('x_studio_id_bo_variante', '=', variant_uuid)])
         if not existing_tmpls and garment_uuid and 'x_studio_id_bo_prenda' in self._fields:
@@ -562,17 +842,19 @@ class ProductTemplate(models.Model):
         is_retired = op_status.lower() in ('retirado', 'baja', 'inactivo', 'archived')
         vals = {
             'rent_ok': not is_retired,
-            'x_bo_operational_status': op_status or False,
-            'x_bo_sku': sku or False,
+            'tracking': 'none',
+            'x_bo_sku': sku_base or False,
         }
+        if op_status:
+            vals['x_bo_operational_status'] = op_status
         if garment_uuid:
             vals['x_studio_id_bo_prenda'] = garment_uuid
         if variant_uuid:
             vals['x_studio_id_bo_variante'] = variant_uuid
-        if variant_size in ('XXL', 'XL', 'L', 'M', 'S', 'XS', 'XXS', 'UNQ'):
-            vals['x_studio_talla'] = variant_size
-        # Si el SKU corresponde a Book The Look (-BTL-), sincronizar preparación (6d) y multa diaria ($30.000)
-        if '-btl-' in sku.lower():
+        if variant_size.upper() in ('XXL', 'XL', 'L', 'M', 'S', 'XS', 'XXS', 'UNQ'):
+            vals['x_studio_talla'] = variant_size.upper()
+
+        if '-btl-' in sku_base.lower():
             cfg = self.env['oulalab.bo.stock.config'].get_active_config()
             if 'preparation_time' in self._fields:
                 vals['preparation_time'] = float(cfg.btl_prep_days * 24)
@@ -580,7 +862,6 @@ class ProductTemplate(models.Model):
                 vals['extra_daily'] = cfg.btl_late_fee_daily
 
         if existing_tmpls:
-            # Heredar URLs de fotos BO si ya fueron importadas en otra ficha con el mismo ID de prenda/variante
             if garment_uuid or variant_uuid:
                 img_dom = [('x_bo_main_image_url', '!=', False)]
                 u_terms = []
@@ -603,27 +884,37 @@ class ProductTemplate(models.Model):
 
             if not dry_run:
                 existing_tmpls.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(vals))
-                for tmpl in existing_tmpls.filtered(lambda t: not t.default_code and sku):
-                    tmpl.with_context(skip_bo_outbound=True).write({'default_code': f'{sku}-00001'})
+                for tmpl in existing_tmpls.filtered(lambda t: not t.default_code and sku_base):
+                    tmpl.with_context(skip_bo_outbound=True).write({'default_code': f'{sku_base}-00001'})
 
             extra_created = self._reconcile_bo_unit_count_and_stock(
-                bo_sku=sku,
+                bo_sku=sku_base,
                 target_stocked=bo_stock_qty,
                 target_in_stock=bo_avail_qty,
                 base_vals=vals,
                 garment_name=garment_name,
                 dry_run=dry_run,
             )
-            msg = f"SKU BO {sku} actualizado en {len(existing_tmpls)} unidad(es)"
+
+            # Calcular estado real en Odoo según ubicación actual (Bod Shw Rm vs OPR/Alquileres) para mostrar congruencia
+            odoo_rows, _ = self._compute_bo_variant_inventory_rows(
+                update_odoo_status=(not dry_run),
+                filter_bo_skus=[sku_base] if sku_base else None,
+            )
+            snap = odoo_rows[0] if odoo_rows else {'stocked': len(existing_tmpls) + extra_created, 'in_stock': 0, 'reserved': 0}
+            msg = (
+                f"SKU BO {sku_base}: Odoo Físico [Stocked={snap['stocked']}, "
+                f"Bod Shw Rm Disp={snap['in_stock']}, Reservado/OPR={snap['reserved']}]"
+            )
             if extra_created:
-                msg += f" + {extra_created} unidad(es) serializada(s) creada(s) desde BO"
+                msg += f" (+{extra_created} unid. creada)"
             return 'updated', existing_tmpls[:1], msg
 
         create_vals = {
-            'name': garment_name or sku,
+            'name': garment_name or sku_base,
             'x_studio_descripcion': garment_name or False,
-            'default_code': f'{sku}-00001' if sku else False,
-            'barcode': f'{sku}-00001'.replace('-', '') if sku else False,
+            'default_code': f'{sku_base}-00001' if sku_base else False,
+            'barcode': f'{sku_base}-00001'.replace('-', '') if sku_base else False,
             'type': 'consu',
             'tracking': 'none',
             'is_storable': True,
@@ -635,7 +926,7 @@ class ProductTemplate(models.Model):
             existing_tmpls = self.with_context(skip_bo_outbound=True).create(self._filter_existing_fields(create_vals))
 
         extra_created = self._reconcile_bo_unit_count_and_stock(
-            bo_sku=sku,
+            bo_sku=sku_base,
             target_stocked=max(1, bo_stock_qty),
             target_in_stock=bo_avail_qty,
             base_vals=vals,
@@ -643,7 +934,7 @@ class ProductTemplate(models.Model):
             dry_run=dry_run,
         )
         total_units = 1 + extra_created
-        return 'created', existing_tmpls, f"SKU BO {sku}: {total_units} unidad(es) física(s) serializada(s) creada(s)"
+        return 'created', existing_tmpls, f"SKU BO {sku_base}: {total_units} unidad(es) individual(es) creada(s) en Bod Shw Rm"
 
     def write(self, vals):
         res = super().write(vals)
@@ -651,7 +942,37 @@ class ProductTemplate(models.Model):
         if watched.intersection(vals.keys()) and not self.env.context.get('skip_bo_outbound'):
             Queue = self.env['oulalab.bo.outbound.queue'].sudo()
             for tmpl in self.filtered(lambda t: t.rent_ok):
-                bo_sku = (tmpl.x_bo_sku or re.sub(r'-\d{5}$', '', (tmpl.default_code or ''))).strip()
+                bo_sku = (tmpl.x_bo_sku or UNIT_SUFFIX_RE.sub('', (tmpl.default_code or ''))).strip()
                 if bo_sku:
                     Queue.enqueue_sku_stock_update(bo_sku, event_type='product.updated')
+        return res
+
+
+class StockQuant(models.Model):
+    _inherit = 'stock.quant'
+
+    def write(self, vals):
+        res = super().write(vals)
+        if ('quantity' in vals or 'reserved_quantity' in vals or 'location_id' in vals) and not self.env.context.get('skip_bo_outbound'):
+            ProductTmpl = self.env['product.template'].sudo()
+            avail_locs, reserved_locs = ProductTmpl._get_bo_rental_locations()
+            Queue = self.env['oulalab.bo.outbound.queue'].sudo()
+            affected_tmpls = self.mapped('product_id.product_tmpl_id').filtered(lambda t: t.active and t.rent_ok)
+            seen_skus = set()
+            for tmpl in affected_tmpls:
+                bo_sku, _ = ProductTmpl._extract_bo_variant_sku_and_size(tmpl)
+                _, primary_loc, status_label = tmpl._evaluate_unit_bo_availability(
+                    avail_locs=avail_locs,
+                    reserved_locs=reserved_locs,
+                )
+                upd = {'x_bo_operational_status': status_label}
+                if 'x_studio_estado_operativo_bo' in tmpl._fields:
+                    upd['x_studio_estado_operativo_bo'] = status_label
+                if primary_loc and 'x_studio_ubicacion_actual_1' in tmpl._fields:
+                    upd['x_studio_ubicacion_actual_1'] = primary_loc.id
+                tmpl.with_context(skip_bo_outbound=True).write(ProductTmpl._filter_existing_fields(upd))
+                if bo_sku and bo_sku not in seen_skus:
+                    seen_skus.add(bo_sku)
+                    if 'oulalab.bo.outbound.queue' in self.env:
+                        Queue.enqueue_sku_stock_update(bo_sku, event_type='inventory.location_changed')
         return res
