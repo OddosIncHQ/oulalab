@@ -131,7 +131,7 @@ class OulalabBoStagingBatch(models.Model):
         created = updated = skipped = errors = 0
         log_lines = []
 
-        for line in approved:
+        for idx_apply, line in enumerate(approved, start=1):
             row = json.loads(line.raw_payload_json or '{}')
             eff_type = line.effective_entity_type or self.entity_type
             try:
@@ -145,7 +145,7 @@ class OulalabBoStagingBatch(models.Model):
                         )
                         if dry_act == 'created' or not dry_rec:
                             action = 'skipped'
-                            rec = self.env['sale.order'].browse()
+                            rec_id = 0
                             msg = f"Omitido por modo 'Solo actualizar existentes': {dry_msg}"
                         else:
                             action, rec, msg = line._execute_upsert_for_entity(
@@ -154,6 +154,7 @@ class OulalabBoStagingBatch(models.Model):
                                 auto_create_partner=False,
                                 dry_run=False,
                             )
+                            rec_id = rec.id if rec else 0
                     else:
                         action, rec, msg = line._execute_upsert_for_entity(
                             eff_type,
@@ -161,7 +162,9 @@ class OulalabBoStagingBatch(models.Model):
                             auto_create_partner=self.auto_create_partner_from_lead,
                             dry_run=False,
                         )
+                        rec_id = rec.id if rec else 0
                     self.env.flush_all()
+
                 if action == 'created':
                     created += 1
                 elif action == 'updated':
@@ -174,7 +177,7 @@ class OulalabBoStagingBatch(models.Model):
                 line.write({
                     'review_decision': 'applied' if action in ('created', 'updated', 'skipped') else 'pending',
                     'applied_res_model': line.target_res_model,
-                    'applied_res_id': rec.id if rec else 0,
+                    'applied_res_id': rec_id,
                     'apply_result_message': msg,
                 })
                 log_lines.append((0, 0, {
@@ -182,7 +185,7 @@ class OulalabBoStagingBatch(models.Model):
                     'external_key': line.external_key,
                     'action': action,
                     'res_model': line.target_res_model,
-                    'res_id': rec.id if rec else 0,
+                    'res_id': rec_id,
                     'message': msg,
                 }))
             except Exception as exc:
@@ -198,8 +201,12 @@ class OulalabBoStagingBatch(models.Model):
                     'action': 'error',
                     'res_model': line.target_res_model,
                     'res_id': 0,
-                    'message': str(exc),
+                    'message': str(exc)[:500],
                 }))
+
+            if idx_apply % 50 == 0:
+                self.env.flush_all()
+                self.env.cr.commit()
 
         log_state = 'done' if errors == 0 else ('partial' if (created + updated) > 0 else 'failed')
         log = self.env['oulalab.bo.sync.log'].create({
@@ -560,28 +567,32 @@ class OulalabBoStagingLine(models.Model):
         for line in self:
             row = json.loads(line.raw_payload_json or '{}')
             eff_type = line.effective_entity_type or line.batch_id.entity_type
+            only_upd = line.batch_id.only_update_existing
+            auto_partner = False if only_upd else line.batch_id.auto_create_partner_from_lead
             try:
                 with self.env.cr.savepoint():
-                    only_upd = line.batch_id.only_update_existing
                     action, rec, dry_msg = line._execute_upsert_for_entity(
                         eff_type,
                         row,
-                        auto_create_partner=(False if only_upd else line.batch_id.auto_create_partner_from_lead),
+                        auto_create_partner=auto_partner,
                         dry_run=True,
                     )
+                    if only_upd and (action == 'created' or not rec):
+                        action = 'skipped'
+                        dry_msg = f"Omitido (Modo Solo Actualizar Existentes en Odoo): {dry_msg}"
+                        blockers, warnings, diffs = [], [dry_msg], [dry_msg]
+                    else:
+                        blockers, warnings, diffs = line._detect_business_inconsistencies(
+                            eff_type, row, action, rec, dry_msg
+                        )
+                    rec_id = rec.id if rec else 0
+                    rec_ref = rec.display_name if rec else 'Nuevo registro'
                     self.env.flush_all()
-                if line.batch_id.only_update_existing and (action == 'created' or not rec):
-                    action = 'skipped'
-                    dry_msg = f"Omitido (Modo Solo Actualizar Existentes en Odoo): {dry_msg}"
-                    blockers, warnings, diffs = [], [dry_msg], [dry_msg]
-                else:
-                    blockers, warnings, diffs = line._detect_business_inconsistencies(
-                        eff_type, row, action, rec, dry_msg
-                    )
             except Exception as exc:
                 self.env.invalidate_all()
                 action = 'error'
-                rec = False
+                rec_id = 0
+                rec_ref = 'Nuevo registro'
                 dry_msg = str(exc)
                 blockers = [str(exc)]
                 warnings = []
@@ -609,8 +620,8 @@ class OulalabBoStagingLine(models.Model):
                 all_notes.append("Sin incongruencias detectadas.")
 
             line.write({
-                'existing_res_id': rec.id if rec else 0,
-                'existing_record_ref': rec.display_name if rec else 'Nuevo registro',
+                'existing_res_id': rec_id,
+                'existing_record_ref': rec_ref,
                 'projected_action': action,
                 'validation_status': v_status,
                 'review_decision': decision,
