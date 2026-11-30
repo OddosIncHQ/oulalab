@@ -121,22 +121,28 @@ class AccountMove(models.Model):
         ], limit=1)
 
         if folio_int > 0:
+            padded_10 = f"{folio_int:010d}"
             dom = [
                 ('move_type', 'in', ('out_invoice', 'out_refund')),
-                '|', '|', '|',
-                ('l10n_latam_document_number', '=', folio_str),
-                ('l10n_latam_document_number', '=', str(folio_int)),
+                '|', '|', '|', '|', '|',
+                ('name', '=ilike', f"{prefix} {padded_10}"),
                 ('name', '=ilike', f"{prefix} {folio_str}"),
                 ('name', '=ilike', f"{prefix} {folio_int}"),
+                ('name', 'ilike', folio_str),
+                ('payment_reference', '=', str(folio_int)),
+                ('ref', 'ilike', str(folio_int)),
             ]
             if doc_type and 'l10n_latam_document_type_id' in self._fields:
                 typed_dom = [('l10n_latam_document_type_id', '=', doc_type.id)] + dom
-                found = self.search(typed_dom, order='id desc', limit=1)
-                if found:
-                    return found
-            found = self.search(dom, order='id desc', limit=1)
-            if found:
-                return found
+                candidates = self.search(typed_dom, order='id desc', limit=25)
+            else:
+                candidates = self.search(dom, order='id desc', limit=25)
+
+            for cand in candidates:
+                cand_doc_num = getattr(cand, 'l10n_latam_document_number', False) or ''
+                cand_digits = re.sub(r'\D', '', str(cand_doc_num or (cand.name or '').split('/')[-1]))
+                if cand_digits and int(cand_digits) == folio_int:
+                    return cand
 
         # Buscar borrador sin folio ('/' o vacío) para mismo cliente, fecha cercana y monto total coincidente
         if partner and inv_date and total_amt > 0:
@@ -208,7 +214,7 @@ class AccountMove(models.Model):
             }
             if 'l10n_cl_dte_status' in existing._fields and not existing.l10n_cl_dte_status:
                 vals['l10n_cl_dte_status'] = 'accepted'
-            if not existing.l10n_latam_document_number and folio_str:
+            if not getattr(existing, 'l10n_latam_document_number', False) and folio_str:
                 vals['l10n_latam_document_number'] = folio_str
 
             if not dry_run:
