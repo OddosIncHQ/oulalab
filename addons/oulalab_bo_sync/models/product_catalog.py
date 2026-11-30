@@ -366,8 +366,19 @@ class ProductTemplate(models.Model):
             )
 
         existing = self.browse()
-        if garment_uuid and 'x_studio_id_bo_prenda' in self._fields:
-            existing = self.search([('x_studio_id_bo_prenda', '=', garment_uuid)])
+        if garment_uuid:
+            uuid_terms = []
+            for fname in ('x_studio_id_bo_prenda', 'x_studio_id_bo_variante', 'bo_garment_id'):
+                if fname in self._fields:
+                    uuid_terms.append((fname, '=', garment_uuid))
+            if uuid_terms:
+                dom = (['|'] * (len(uuid_terms) - 1) + uuid_terms) if len(uuid_terms) > 1 else uuid_terms
+                existing = self.search(dom)
+
+        sku_col = (row.get('SKU') or row.get('sku') or '').strip()
+        if not existing and sku_col:
+            existing = self._get_candidate_units_for_bo_sku(bo_sku=sku_col, garment_name=name).mapped('product_tmpl_id')
+
         if not existing and name:
             domain = ['|', ('name', '=ilike', name), ('name', 'ilike', f' {name} ')]
             if 'x_studio_descripcion' in self._fields:
@@ -396,7 +407,7 @@ class ProductTemplate(models.Model):
             if not dry_run:
                 write_vals = dict(vals)
                 if last_photo_url:
-                    needs_img = existing.filtered(lambda t: not t.image_1920 or t.x_bo_main_image_url != last_photo_url)
+                    needs_img = existing.filtered(lambda t: not t.image_1920)
                     if needs_img:
                         img_b64 = self._download_image_b64_from_url(last_photo_url)
                         if img_b64:
@@ -569,6 +580,27 @@ class ProductTemplate(models.Model):
                 vals['extra_daily'] = cfg.btl_late_fee_daily
 
         if existing_tmpls:
+            # Heredar URLs de fotos BO si ya fueron importadas en otra ficha con el mismo ID de prenda/variante
+            if garment_uuid or variant_uuid:
+                img_dom = [('x_bo_main_image_url', '!=', False)]
+                u_terms = []
+                if garment_uuid and 'x_studio_id_bo_prenda' in self._fields:
+                    u_terms.append(('x_studio_id_bo_prenda', '=', garment_uuid))
+                if variant_uuid and 'x_studio_id_bo_variante' in self._fields:
+                    u_terms.append(('x_studio_id_bo_variante', '=', variant_uuid))
+                if u_terms:
+                    img_dom += (['|'] * (len(u_terms) - 1) + u_terms) if len(u_terms) > 1 else u_terms
+                    donor = self.search(img_dom, limit=1)
+                    if donor:
+                        for idx_i in range(1, 10):
+                            fn = f'x_bo_image_url_{idx_i}'
+                            if donor[fn]:
+                                vals[fn] = donor[fn]
+                        if donor.x_bo_main_image_url:
+                            vals['x_bo_main_image_url'] = donor.x_bo_main_image_url
+                        if donor.x_bo_photo_urls:
+                            vals['x_bo_photo_urls'] = donor.x_bo_photo_urls
+
             if not dry_run:
                 existing_tmpls.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(vals))
                 for tmpl in existing_tmpls.filtered(lambda t: not t.default_code and sku):
