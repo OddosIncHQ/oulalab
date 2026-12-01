@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_oulalab_system_audit_form" model="ir.ui.view">
+        <field name="name">oulalab.system.audit.form</field>
+        <field name="model">oulalab.system.audit</field>
+        <field name="arch" type="xml">
+            <form string="Auditoría Cross-Sistema">
+                <header>
+                    <button name="action_run_audit" type="object" string="Ejecutar Auditoría Completa" class="btn-primary"/>
+                    <button name="action_auto_fix_safe" type="object" string="Auto-Corregir Seguros" class="btn-secondary" invisible="auto_fixable_count == 0"/>
+                    <field name="state" widget="statusbar"/>
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <h1><field name="name"/></h1>
+                    </div>
+                    <group>
+                        <group string="Período y Resumen">
+                            <field name="period_start"/>
+                            <field name="period_end"/>
+                            <field name="audit_date"/>
+                        </group>
+                        <group string="Indicadores de Riesgo">
+                            <field name="total_findings"/>
+                            <field name="critical_count"/>
+                            <field name="high_count"/>
+                            <field name="auto_fixable_count"/>
+                            <field name="total_clp_impact" widget="monetary"/>
+                        </group>
+                    </group>
+                    <group string="Archivos Externos para Cruce (Opcional)">
+                        <group>
+                            <field name="sii_rcv_file" filename="sii_rcv_filename"/>
+                            <field name="sii_rcv_filename" invisible="1"/>
+                            <field name="mp_point_file" filename="mp_point_filename"/>
+                            <field name="mp_point_filename" invisible="1"/>
+                        </group>
+                        <group>
+                            <field name="mp_subs_file" filename="mp_subs_filename"/>
+                            <field name="mp_subs_filename" invisible="1"/>
+                        </group>
+                    </group>
+                    <notebook>
+                        <page string="Hallazgos y Acciones Propuestas">
+                            <field name="line_ids" readonly="1">
+                                <list decoration-danger="severity == 'critical' and state == 'open'"
+                                      decoration-warning="severity == 'high' and state == 'open'"
+                                      decoration-muted="state in ('resolved', 'ignored')">
+                                    <field name="severity" widget="badge"
+                                           decoration-danger="severity == 'critical'"
+                                           decoration-warning="severity == 'high'"
+                                           decoration-info="severity == 'medium'"
+                                           decoration-muted="severity == 'low'"/>
+                                    <field name="category" widget="badge"/>
+                                    <field name="record_ref"/>
+                                    <field name="name"/>
+                                    <field name="recommended_action"/>
+                                    <field name="amount_impact" sum="Impacto Total"/>
+                                    <field name="can_auto_fix"/>
+                                    <field name="state" widget="badge"
+                                           decoration-success="state == 'resolved'"
+                                           decoration-warning="state == 'open'"
+                                           decoration-muted="state == 'ignored'"/>
+                                    <button name="action_open_record" type="object" string="Abrir" icon="fa-external-link" invisible="not res_id"/>
+                                    <button name="action_auto_fix" type="object" string="Corregir" icon="fa-wrench" invisible="not can_auto_fix or state == 'resolved'"/>
+                                    <button name="action_mark_resolved" type="object" string="Listo" icon="fa-check" invisible="state == 'resolved'"/>
+                                </list>
+                            </field>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_oulalab_system_audit_list" model="ir.ui.view">
+        <field name="name">oulalab.system.audit.list</field>
+        <field name="model">oulalab.system.audit</field>
+        <field name="arch" type="xml">
+            <list string="Auditorías Cross-Sistema">
+                <field name="name"/>
+                <field name="audit_date"/>
+                <field name="period_start"/>
+                <field name="period_end"/>
+                <field name="total_findings"/>
+                <field name="critical_count"/>
+                <field name="auto_fixable_count"/>
+                <field name="total_clp_impact"/>
+                <field name="state" widget="badge"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_oulalab_system_audit" model="ir.actions.act_window">
+        <field name="name">Auditoría e Inconsistencias</field>
+        <field name="res_model">oulalab.system.audit</field>
+        <field name="view_mode">list,form</field>
+    </record>
+
+    <menuitem id="menu_oulalab_system_audit"
+              name="Auditoría e Inconsistencias"
+              parent="spreadsheet_dashboard.spreadsheet_dashboard_menu_root"
+              action="action_oulalab_system_audit"
+              sequence="10"/>
+</odoo>
