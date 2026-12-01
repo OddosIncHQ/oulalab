@@ -163,16 +163,16 @@
         <field name="context">{'group_by': ['picking_type_id']}</field>
     </record>
 
-    <!-- 7. Menús dentro de la aplicación Alquiler -->
+        <!-- 7. Menús dentro de la aplicación Alquiler -->
     <menuitem id="menu_rental_orders_tcn"
               name="Órdenes TCN (The Collection)"
-              parent="sale_renting.menu_orders"
+              parent="sale_renting.rental_order_menu"
               action="action_rental_orders_tcn"
               sequence="15"/>
 
     <menuitem id="menu_rental_orders_btl"
               name="Órdenes BTL (Book The Look)"
-              parent="sale_renting.menu_orders"
+              parent="sale_renting.rental_order_menu"
               action="action_rental_orders_btl"
               sequence="16"/>
 
@@ -192,4 +192,5 @@
               parent="menu_rental_daily_ops_root"
               action="action_daily_ops_btl"
               sequence="20"/>
+
 </odoo>
