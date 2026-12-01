@@ -270,10 +270,13 @@ class ProductTemplate(models.Model):
         ])
 
         if shw_roots:
-            avail_dom = [('usage', '=', 'internal'), ('id', 'child_of', shw_roots.ids)]
+            avail_locs = Location.search([
+                ('usage', '=', 'internal'),
+                ('id', 'child_of', shw_roots.ids),
+            ])
             if excluded_shw:
-                avail_dom.append(('id', 'not child_of', excluded_shw.ids))
-            avail_locs = Location.search(avail_dom)
+                excluded_tree = Location.search([('id', 'child_of', excluded_shw.ids)])
+                avail_locs -= excluded_tree
         else:
             stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
             avail_locs = stock_cfg.get_available_locations_tree()
