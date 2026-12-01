@@ -1,6 +1,6 @@
 {
     'name': 'OulaLab BackOffice CSV & Webhook Sync',
-    'version': '19.0.16.5.0',
+    'version': '19.0.16.5.1',
     'category': 'Sales/CRM',
     'summary': 'Sincronización BO OulaLab <-> Odoo 19 con Staging, Disponibilidad Física, Operaciones TCN/BTL, Investor Dashboard y Auditoría Cross-Sistema',
     'description': '''
@@ -9,7 +9,8 @@ con Bandeja de Revisión Previa (Staging), motor de validaciones e incongruencia
 de disponibilidad/reservas de prendas individuales en base a su ubicación física real (Bod Shw Rm vs OPR/Alquileres).
 Protege fechas de suscripción existentes en Odoo, filtra pagos de ajuste/no reales del BO, incorpora vistas operativas
 separadas para TCN y BTL con estados de color, Gantt, Mapa con rutas, agenda diaria, limpieza automática de operaciones
-residuales, Investor Dashboard conectado a Contabilidad y Auditoría Cross-Sistema (Odoo / BO / SII / Mercado Pago).
+residuales, bloqueo de facturación en arriendos cubiertos por suscripción, productos de tarifas/multas, autocompletado de
+metadatos de catálogo, Investor Dashboard conectado a Contabilidad y Auditoría Cross-Sistema (Odoo / BO / SII / Mercado Pago).
     ''',
     'author': 'OulaLab Tech',
     'website': 'https://www.oulalab.com',
@@ -34,6 +35,7 @@ residuales, Investor Dashboard conectado a Contabilidad y Auditoría Cross-Siste
         'security/ir.model.access.csv',
         'data/oulalab_bo_mapping_data.xml',
         'data/ir_cron_data.xml',
+        'data/rental_fee_products_data.xml',
         'views/oulalab_bo_mapping_views.xml',
         'views/oulalab_bo_outbound_views.xml',
         'views/oulalab_bo_staging_views.xml',
