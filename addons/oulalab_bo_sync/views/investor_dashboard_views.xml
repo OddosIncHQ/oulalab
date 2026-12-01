@@ -15,13 +15,27 @@
                         </group>
                         <group>
                             <field name="report_date"/>
+                            <field name="company_id" groups="base.group_multi_company"/>
                         </group>
                     </group>
                     <notebook>
                         <page string="Investor Dashboard">
                             <field name="dashboard_html" nolabel="1"/>
                         </page>
-                        <page string="Targets y Parámetros P&amp;L">
+                        <page string="Mapeo Contable P&amp;L">
+                            <group>
+                                <field name="use_accounting_pl"/>
+                            </group>
+                            <group string="Cuentas Contables por Línea de P&amp;L" invisible="not use_accounting_pl">
+                                <field name="pl_sub_revenue_account_ids" widget="many2many_tags"/>
+                                <field name="pl_inventory_cost_account_ids" widget="many2many_tags"/>
+                                <field name="pl_garment_sales_account_ids" widget="many2many_tags"/>
+                                <field name="pl_software_dev_account_ids" widget="many2many_tags"/>
+                                <field name="pl_logistics_ops_account_ids" widget="many2many_tags"/>
+                                <field name="pl_opex_account_ids" widget="many2many_tags"/>
+                            </group>
+                        </page>
+                        <page string="Targets y Respaldo Manual">
                             <group>
                                 <group string="Metas (Targets)">
                                     <field name="target_active_subs"/>
@@ -37,7 +51,7 @@
                                     <field name="cli_per_garment"/>
                                 </group>
                             </group>
-                            <group string="P&amp;L — Mes en Reporte vs. Año Estimado">
+                            <group string="Respaldo Manual P&amp;L (si una línea no tiene cuentas asignadas)">
                                 <group string="Mes en Reporte">
                                     <field name="pl_inventory_cost_month"/>
                                     <field name="pl_garment_sales_month"/>
