@@ -256,12 +256,9 @@ class SaleOrder(models.Model):
             vals['x_studio_bo_order_code'] = bo_sub_id
         if plan_map and plan_map.subscription_plan_id and 'plan_id' in self._fields:
             vals['plan_id'] = plan_map.subscription_plan_id.id
-        if next_dt and 'next_invoice_date' in self._fields:
-            vals['next_invoice_date'] = next_dt.date()
 
         if existing:
-            if not existing.start_date and start_dt and 'start_date' in self._fields:
-                vals['start_date'] = start_dt.date()
+            # Odoo es la fuente de verdad para fechas: NO sobrescribir start_date, next_invoice_date ni end_date
             plan_changed_msg = ''
             if not dry_run:
                 existing.write(self._filter_existing_fields(vals))
@@ -289,7 +286,7 @@ class SaleOrder(models.Model):
                     existing.subscription_state = '3_progress'
                     existing.message_post(body=Markup(f"<b>Suscripción Activada desde BO ({status_raw}).</b>"))
             return 'updated', existing, (
-                f"Contrato {existing.name} consolidado ({client_name} | Plan: {plan_code} | Estado: {status_raw} | Próx. factura: {next_dt.date() if next_dt else 'N/A'}{plan_changed_msg})"
+                f"Contrato {existing.name} consolidado sin alterar fechas Odoo ({client_name} | Plan: {plan_code} | Estado: {status_raw}{plan_changed_msg})"
             )
 
         line_vals = {
@@ -307,6 +304,8 @@ class SaleOrder(models.Model):
         }
         if start_dt and 'start_date' in self._fields:
             create_vals['start_date'] = start_dt.date()
+        if next_dt and 'next_invoice_date' in self._fields:
+            create_vals['next_invoice_date'] = next_dt.date()
         if not dry_run:
             existing = self.create(self._filter_existing_fields(create_vals))
             if existing.state in ('draft', 'sent') and not is_cancelled:
@@ -318,14 +317,13 @@ class SaleOrder(models.Model):
         return 'created', existing, f"Nuevo contrato creado ({existing.name if existing else 'OULAPLAN'} - {client_name})"
 
     # -------------------------------------------------------------------------
-    # 2. PAGOS BO (payments-*.csv -> Concilia sobre el contrato OULAPLAN único)
+    # 2. PAGOS BO (payments-*.csv -> Solo referencia informativa; conciliación real vía MP / Cartola)
     # -------------------------------------------------------------------------
     @api.model
     def upsert_from_bo_payment(self, row, dry_run=False):
         pay_id = _pick(row, ['ID'])
         status_raw = _pick(row, ['Estado']).lower()
         client_name = _pick(row, ['Cliente'])
-        plan_code = _pick(row, ['Plan de arriendo', 'Plan'])
         amount_raw = _pick(row, ['Monto (CLP)', 'Monto'])
         method_raw = _pick(row, ['Método'])
         ref_raw = _pick(row, ['Referencia'])
@@ -338,6 +336,19 @@ class SaleOrder(models.Model):
             amount_clp = float(amount_raw)
         except ValueError:
             amount_clp = 0.0
+
+        # Filtrar registros no reales, ajustes manuales, cortesías o pruebas del BO
+        method_ref_lower = f"{method_raw} {ref_raw}".lower()
+        non_real_tokens = (
+            'ajuste', 'adjustment', 'manual', 'cortesia', 'cortesía',
+            'free', 'gratis', 'test', 'prueba', 'migracion', 'migración',
+            'admin', 'efectivo',
+        )
+        if amount_clp <= 0 or any(tok in method_ref_lower for tok in non_real_tokens):
+            return 'skipped', self.browse(), (
+                f"Pago BO omitido por ser ajuste/no real ({pay_id} | {client_name} | "
+                f"Método: {method_raw or 'N/A'} | Monto: {amount_clp:,.0f} CLP)."
+            )
 
         sub_uuid = ''
         mp_op_id = ''
@@ -381,37 +392,27 @@ class SaleOrder(models.Model):
                 vals['bo_order_ref'] = sub_uuid
             if 'x_studio_bo_order_code' in self._fields and not sub.x_studio_bo_order_code:
                 vals['x_studio_bo_order_code'] = sub_uuid
-        if ref_raw:
+        # No sobrescribir referencias/operaciones ya conciliadas desde Mercado Pago o Cartola Bancaria
+        if ref_raw and not sub.x_bo_mp_external_ref:
             vals['x_bo_mp_external_ref'] = ref_raw
-            if 'x_studio_referencia_externa_mercado_pago' in self._fields:
+            if 'x_studio_referencia_externa_mercado_pago' in self._fields and not sub.x_studio_referencia_externa_mercado_pago:
                 vals['x_studio_referencia_externa_mercado_pago'] = ref_raw
-        if mp_op_id:
+        if mp_op_id and not sub.x_bo_mp_operation_id:
             vals['x_bo_mp_operation_id'] = mp_op_id
-            if 'x_studio_numero_operacion_mercado_pago' in self._fields:
+            if 'x_studio_numero_operacion_mercado_pago' in self._fields and not sub.x_studio_numero_operacion_mercado_pago:
                 vals['x_studio_numero_operacion_mercado_pago'] = mp_op_id
-        if status_raw == 'paid' and not sub.x_bo_sync_status:
-            vals['x_bo_sync_status'] = 'active'
 
         if not dry_run:
             if vals:
                 sub.write(self._filter_existing_fields(vals))
-            if status_raw == 'paid' and amount_clp > 0 and sub.order_line:
-                first_line = sub.order_line[0]
-                if first_line.price_unit == 0.0:
-                    first_line.write({'price_unit': round(amount_clp / 1.19, 2)})
-                if plan_code:
-                    pmap = self.env['oulalab.bo.plan.map'].search([('bo_plan_code', '=ilike', plan_code)], limit=1)
-                    if pmap and pmap.monthly_price == 0.0:
-                        pmap.write({'monthly_price': amount_clp})
-
             sub.message_post(
                 body=Markup(
-                    f"<b>Cobro Mensual BO ({pay_id})</b><br/>"
-                    f"Estado: <b>{status_raw}</b> | Monto Bruto: <b>{amount_clp:,.0f} CLP</b> | "
-                    f"Método: {method_raw} | Ref: <code>{ref_raw}</code> | Fecha pago: {paid_at_str or 'Pendiente'}"
+                    f"<b>Referencia de Pago BO ({pay_id}) — Solo informativo (conciliación contable vía MP/Cartola)</b><br/>"
+                    f"Estado BO: <b>{status_raw}</b> | Monto Ref: <b>{amount_clp:,.0f} CLP</b> | "
+                    f"Método: {method_raw} | Ref: <code>{ref_raw}</code> | Fecha: {paid_at_str or 'Pendiente'}"
                 )
             )
-        return 'updated', sub, f"Pago BO ({status_raw} - {amount_clp:,.0f} CLP) consolidado en {sub.name}"
+        return 'updated', sub, f"Referencia pago BO ({status_raw} - {amount_clp:,.0f} CLP) registrada en {sub.name} (sin alterar precios ni conciliación MP)"
 
     # -------------------------------------------------------------------------
     # 3. CONCILIACIÓN VENTAS Y SUSCRIPTORES MERCADO PAGO (.xlsx / .csv)
@@ -1117,4 +1118,3 @@ class SaleOrderLine(models.Model):
         copy=False,
         readonly=True,
     )
-
