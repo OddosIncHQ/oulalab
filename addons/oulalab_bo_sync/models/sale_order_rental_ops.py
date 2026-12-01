@@ -1,3 +1,4 @@
+from markupsafe import Markup
 from odoo import api, fields, models
 
 
@@ -91,9 +92,7 @@ class SaleOrderRentalOps(models.Model):
                         return pk
                 return False
 
-            # Evaluar etapa actual desde el final del circuito hacia atrás o por traslados abiertos
             if not open_pickings and done_pickings:
-                # Todos los traslados terminados -> verificar si volvió a Bod Shw Rm
                 if _has_loc(done_pickings, ('bod shw rm', 'racks', 'garmets btl'), dest=True):
                     status = 'returned'
                     next_task = 'Completado en Showroom'
@@ -101,14 +100,12 @@ class SaleOrderRentalOps(models.Model):
                     status = 'active_rent'
                     next_task = 'En poder del cliente'
             else:
-                # Revisar si hay prendas en Reparación o Lavandería/Sanitización
                 if _has_loc(open_pickings, ('reparaciones',), dest=False) or _has_loc(open_pickings, ('reparaciones',), dest=True):
                     status = 'repair'
                     next_task = 'Seguimiento Reparación'
                 elif _has_loc(open_pickings, ('5asec', 'sanitize', 'lavado'), dest=False) or _has_loc(open_pickings, ('5asec', 'sanitize', 'lavado'), dest=True):
                     status = 'laundry'
                     next_task = 'Seguimiento Lavandería / Sanitización'
-                # Flujo de salida (antes de llegar a Alquileres)
                 elif _has_loc(open_pickings, ('prep. orders',), dest=True):
                     status = 'picking'
                     next_task = 'Recolectar en Showroom'
@@ -118,7 +115,6 @@ class SaleOrderRentalOps(models.Model):
                 elif _has_loc(open_pickings, ('alquileres',), dest=True):
                     status = 'ready_dispatch'
                     next_task = 'Despachar pedido'
-                # Flujo de retorno (ya entregado al cliente)
                 else:
                     pickup_pk = _has_loc(open_pickings, ('pickup returns',), dest=True)
                     qc_pk = _has_loc(open_pickings, ('/qc',), dest=True)
@@ -151,3 +147,104 @@ class SaleOrderRentalOps(models.Model):
 
             order.x_rental_op_status = status
             order.x_rental_today_task = next_task
+
+    def _sync_rental_delivered_quantities(self):
+        """Sincroniza qty_delivered ('Entregado') cuando el despacho a Alquileres está validado o ya tiene Devuelto > 0."""
+        for order in self.filtered(lambda o: o.is_rental_order and o.state == 'sale'):
+            done_outbound = order.picking_ids.filtered(
+                lambda p: p.state == 'done'
+                and 'alquileres' in (p.location_dest_id.complete_name or '').lower()
+            )
+            delivered_prod_ids = set(done_outbound.mapped('move_ids.product_id').ids)
+
+            for line in order.order_line.filtered(lambda l: l.is_rental and l.product_id):
+                if line.qty_delivered < line.product_uom_qty and (
+                    line.qty_returned > 0 or line.product_id.id in delivered_prod_ids
+                ):
+                    line.with_context(skip_bo_outbound=True).write({
+                        'qty_delivered': max(line.qty_returned, line.product_uom_qty),
+                    })
+
+    @api.model
+    def cron_cleanup_stale_rental_operations(self):
+        """
+        1. Cancela traslados abiertos en órdenes ya canceladas o devueltas cuyas prendas
+           ya están físicamente de vuelta en Bod Shw Rm o asignadas a una orden posterior.
+        2. Sincroniza qty_delivered ('Entregado') en todas las órdenes de alquiler activas/devueltas.
+        """
+        ProductTmpl = self.env['product.template']
+        avail_locs, _ = ProductTmpl._get_bo_rental_locations()
+        Quant = self.env['stock.quant']
+        SaleOrderLine = self.env['sale.order.line']
+
+        # A. Cancelar traslados abiertos en órdenes canceladas
+        cancelled_orders = self.search([
+            ('is_rental_order', '=', True),
+            ('state', '=', 'cancel'),
+        ])
+        for order in cancelled_orders:
+            stale_pks = order.picking_ids.filtered(lambda p: p.state not in ('done', 'cancel'))
+            if stale_pks:
+                stale_pks.action_cancel()
+
+        # B. Cancelar traslados residuales en órdenes marcadas como Devuelto
+        returned_orders = self.search([
+            ('is_rental_order', '=', True),
+            ('state', '=', 'sale'),
+            ('rental_status', '=', 'returned'),
+        ])
+        for order in returned_orders:
+            open_pks = order.picking_ids.filtered(lambda p: p.state not in ('done', 'cancel'))
+            if not open_pks:
+                continue
+
+            all_back_or_reused = True
+            for line in order.order_line.filtered(lambda l: l.product_id and l.product_id.type == 'consu'):
+                prod = line.product_id
+                in_showroom = bool(Quant.search_count([
+                    ('product_id', '=', prod.id),
+                    ('location_id', 'in', avail_locs.ids),
+                    ('quantity', '>', 0),
+                ]))
+                in_newer_order = bool(SaleOrderLine.search_count([
+                    ('product_id', '=', prod.id),
+                    ('order_id.is_rental_order', '=', True),
+                    ('order_id.state', '=', 'sale'),
+                    ('order_id.id', '>', order.id),
+                ]))
+                if not in_showroom and not in_newer_order:
+                    all_back_or_reused = False
+                    break
+
+            if all_back_or_reused:
+                open_pks.action_cancel()
+                order.message_post(
+                    body=Markup(
+                        "<b>Limpieza automática:</b> Traslados residuales cancelados porque la orden ya figura "
+                        "<b>Devuelta</b> y sus prendas están en Showroom (Bod Shw Rm) o en un arriendo posterior."
+                    )
+                )
+
+        # C. Sincronizar campo Entregado (qty_delivered) en órdenes de alquiler
+        rental_orders = self.search([
+            ('is_rental_order', '=', True),
+            ('state', '=', 'sale'),
+        ])
+        rental_orders._sync_rental_delivered_quantities()
+
+
+class StockPickingRentalOps(models.Model):
+    _inherit = 'stock.picking'
+
+    def button_validate(self):
+        res = super().button_validate()
+        # Al validar un despacho hacia Alquileres, sincronizar inmediatamente 'Entregado' en la RO-*
+        rental_orders = self.filtered(
+            lambda p: p.state == 'done'
+            and p.sale_id
+            and p.sale_id.is_rental_order
+            and 'alquileres' in (p.location_dest_id.complete_name or '').lower()
+        ).mapped('sale_id')
+        if rental_orders:
+            rental_orders._sync_rental_delivered_quantities()
+        return res
