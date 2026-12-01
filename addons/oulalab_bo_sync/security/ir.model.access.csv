@@ -29,3 +29,5 @@ access_oulalab_bo_staging_line_user,oulalab.bo.staging.line.user,model_oulalab_b
 access_oulalab_bo_staging_line_manager,oulalab.bo.staging.line.manager,model_oulalab_bo_staging_line,sales_team.group_sale_manager,1,1,1,1
 access_bo_backfill_wizard,access_bo_backfill_wizard,model_bo_backfill_wizard,base.group_user,1,1,1,1
 access_oulalab_investor_dashboard,oulalab.investor.dashboard,model_oulalab_investor_dashboard,base.group_user,1,1,1,1
+access_oulalab_system_audit,oulalab.system.audit,model_oulalab_system_audit,base.group_user,1,1,1,1
+access_oulalab_system_audit_line,oulalab.system.audit.line,model_oulalab_system_audit_line,base.group_user,1,1,1,1
