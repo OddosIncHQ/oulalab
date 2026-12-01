@@ -11,3 +11,4 @@ from . import account_move
 from . import bo_sync_models
 from . import bo_backfill_service
 from . import sale_order_rental_ops
+from . import investor_dashboard
