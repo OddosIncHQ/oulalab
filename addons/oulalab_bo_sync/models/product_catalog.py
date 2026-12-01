@@ -6,7 +6,11 @@ from odoo import api, fields, models
 
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 UNIT_SUFFIX_RE = re.compile(r'-\d{4,6}$')
-SIZE_TOKENS = {'XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', 'UNQ', 'XSML', 'SML', 'MDM', 'LRG', 'XLRG'}
+SIZE_TOKENS = {
+    'XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL',
+    'UNQ', 'TU', 'U', 'OS', 'XSML', 'SML', 'MDM', 'LRG', 'XLRG',
+    '34', '36', '38', '40', '42', '44',
+}
 
 
 class ProductCategory(models.Model):
@@ -239,6 +243,47 @@ class ProductTemplate(models.Model):
                     'x_bo_main_image_url': target_url,
                 })
 
+    def action_autofill_rental_metadata(self):
+        """
+        Completa automáticamente campos vacíos derivables desde default_code / x_studio_medusa_sku
+        y consolida bo_garment_id con x_studio_id_bo_prenda para evitar doble mantenimiento.
+        """
+        company = self.env.company
+        targets = self or self.search([('active', '=', True), ('rent_ok', '=', True), ('type', '=', 'consu')])
+        for tmpl in targets.filtered(lambda p: p.rent_ok and p.type == 'consu'):
+            vals = {}
+            code = (tmpl.default_code or '').strip()
+            medusa_sku = (getattr(tmpl, 'x_studio_medusa_sku', '') or '').strip()
+            derived_sku = UNIT_SUFFIX_RE.sub('', code).strip().upper() if code else ''
+
+            # 1. Completar x_bo_sku y x_studio_medusa_sku
+            if not tmpl.x_bo_sku and (medusa_sku or derived_sku):
+                vals['x_bo_sku'] = (medusa_sku or derived_sku).upper()
+            if 'x_studio_medusa_sku' in tmpl._fields and not medusa_sku and derived_sku:
+                vals['x_studio_medusa_sku'] = derived_sku
+
+            # 2. Derivar talla y código de estilo desde SKU base (ej. PV26-ADO-DRS-ORGANIC-L)
+            sku_ref = (vals.get('x_bo_sku') or tmpl.x_bo_sku or derived_sku).upper()
+            if sku_ref and '-' in sku_ref:
+                parts = sku_ref.split('-')
+                possible_size = parts[-1]
+                if possible_size in SIZE_TOKENS:
+                    if 'x_studio_talla' in tmpl._fields and not tmpl.x_studio_talla:
+                        vals['x_studio_talla'] = possible_size
+                    if 'x_studio_codigo_estilo' in tmpl._fields and not tmpl.x_studio_codigo_estilo:
+                        vals['x_studio_codigo_estilo'] = '-'.join(parts[:-1])
+
+            # 3. Compañía y consolidación de bo_garment_id
+            if not tmpl.company_id:
+                vals['company_id'] = company.id
+            bo_prenda = getattr(tmpl, 'x_studio_id_bo_prenda', False)
+            if bo_prenda and 'bo_garment_id' in tmpl._fields and tmpl.bo_garment_id != bo_prenda:
+                vals['bo_garment_id'] = bo_prenda
+
+            if vals:
+                tmpl.with_context(skip_bo_outbound=True).write(self._filter_existing_fields(vals))
+        return True
+
     @api.model
     def _filter_existing_fields(self, vals):
         return {k: v for k, v in vals.items() if k in self._fields}
@@ -317,6 +362,7 @@ class ProductTemplate(models.Model):
     def _extract_bo_variant_sku_and_size(self, tmpl_or_prod):
         raw_bo_sku = (
             getattr(tmpl_or_prod, 'x_bo_sku', False)
+            or getattr(tmpl_or_prod, 'x_studio_medusa_sku', False)
             or getattr(tmpl_or_prod, 'x_studio_sku_bo', False)
             or ''
         ).strip()
@@ -336,9 +382,9 @@ class ProductTemplate(models.Model):
         """
         Evalúa la ubicación actual de UNA prenda física única (cantidad 1 en Odoo, sin usar lotes/series).
         Retorna: (state, primary_location, detail_label)
-          - 'in_stock': físicamente en 'Bod Shw Rm' (o sububicaciones válidas) y sin reserva activa (free_qty >= 1).
-          - 'reserved': en 'Bod Shw Rm' con reserva activa (ORDER/PICK), o en ubicaciones OPR / Alquileres.
-          - 'excluded': fuera del circuito de arriendo (ej. Sale Assets, dada de baja o stock 0).
+        - 'in_stock': físicamente en 'Bod Shw Rm' (o sububicaciones válidas) y sin reserva activa (free_qty >= 1).
+        - 'reserved': en 'Bod Shw Rm' con reserva activa (ORDER/PICK), o en ubicaciones OPR / Alquileres.
+        - 'excluded': fuera del circuito de arriendo (ej. Sale Assets, dada de baja o stock 0).
         """
         self.ensure_one()
         if avail_locs is None or reserved_locs is None:
@@ -587,12 +633,14 @@ class ProductTemplate(models.Model):
 
         photo_slots = {}
         photos = []
-        for i in range(1, 10):
+        for i in range(1, 11):
             u = (row.get(f'foto_{i}') or '').strip()
-            photo_slots[f'x_bo_image_url_{i}'] = u or False
+            if i <= 9:
+                photo_slots[f'x_bo_image_url_{i}'] = u or False
             if u:
                 photos.append(u)
-        last_photo_url = photos[-1] if photos else ''
+        prod_photos = [u for u in photos if 'dev-development' not in u.lower()]
+        last_photo_url = prod_photos[-1] if prod_photos else (photos[-1] if photos else '')
 
         cat_uuids = [c.strip() for c in cats_raw.split(',') if c.strip()]
         primary_categ = self.env['product.category'].browse()
@@ -621,7 +669,7 @@ class ProductTemplate(models.Model):
         existing = self.browse()
         if garment_uuid:
             uuid_terms = []
-            for fname in ('x_studio_id_bo_prenda', 'x_studio_id_bo_variante', 'bo_garment_id'):
+            for fname in ('x_studio_id_bo_prenda', 'bo_garment_id'):
                 if fname in self._fields:
                     uuid_terms.append((fname, '=', garment_uuid))
             if uuid_terms:
@@ -643,6 +691,7 @@ class ProductTemplate(models.Model):
         }
         if garment_uuid:
             vals['x_studio_id_bo_prenda'] = garment_uuid
+            vals['bo_garment_id'] = garment_uuid
         if brand_name:
             vals['x_studio_marca'] = brand_name
         if brand_partner:
@@ -811,8 +860,9 @@ class ProductTemplate(models.Model):
     @api.model
     def upsert_from_bo_inventory(self, row, dry_run=False):
         """
-        Soporta tanto el CSV de exportación BO (SKU, Prenda, Variante, Stock, Disponible)
+        Soporta tanto el CSV de exportación BO (SKU, Prenda, Variante, Stock, Disponible, Unidades sobrevendidas)
         como la plantilla inventory-import-template.csv (sku, garment_name, variant_title, stocked, reserved, in_stock).
+        Corrige automáticamente los UUIDs de prenda y variante cuando estaban invertidos o duplicados en Odoo.
         """
         sku = (row.get('SKU') or row.get('sku') or '').strip()
         garment_name = (row.get('Prenda') or row.get('garment_name') or '').strip()
@@ -831,11 +881,12 @@ class ProductTemplate(models.Model):
 
         bo_stock_qty = _to_int(row.get('Stock') if row.get('Stock') not in (None, '') else row.get('stocked'))
         bo_avail_qty = _to_int(row.get('Disponible') if row.get('Disponible') not in (None, '') else row.get('in_stock'))
+        oversold_qty = _to_int(row.get('Unidades sobrevendidas'))
 
         if not sku and not garment_name:
             return 'skipped', self.browse(), 'Fila de inventario sin SKU ni nombre de prenda.'
 
-        sku_base = UNIT_SUFFIX_RE.sub('', sku).strip()
+        sku_base = UNIT_SUFFIX_RE.sub('', sku).strip().upper()
         existing_tmpls = self._get_candidate_units_for_bo_sku(bo_sku=sku_base, garment_name=garment_name).mapped('product_tmpl_id')
         if not existing_tmpls and variant_uuid and 'x_studio_id_bo_variante' in self._fields:
             existing_tmpls |= self.search([('x_studio_id_bo_variante', '=', variant_uuid)])
@@ -848,13 +899,20 @@ class ProductTemplate(models.Model):
             'tracking': 'none',
             'x_bo_sku': sku_base or False,
         }
+        if sku_base:
+            vals['x_studio_medusa_sku'] = sku_base
+            if '-' in sku_base:
+                parts = sku_base.split('-')
+                if parts[-1] in SIZE_TOKENS:
+                    vals['x_studio_codigo_estilo'] = '-'.join(parts[:-1])
         if op_status:
             vals['x_bo_operational_status'] = op_status
         if garment_uuid:
             vals['x_studio_id_bo_prenda'] = garment_uuid
+            vals['bo_garment_id'] = garment_uuid
         if variant_uuid:
             vals['x_studio_id_bo_variante'] = variant_uuid
-        if variant_size.upper() in ('XXL', 'XL', 'L', 'M', 'S', 'XS', 'XXS', 'UNQ'):
+        if variant_size.upper() in SIZE_TOKENS:
             vals['x_studio_talla'] = variant_size.upper()
 
         if '-btl-' in sku_base.lower():
@@ -911,6 +969,8 @@ class ProductTemplate(models.Model):
             )
             if extra_created:
                 msg += f" (+{extra_created} unid. creada)"
+            if oversold_qty > 0:
+                msg += f" | ⚠️ SOBREVENDIDO BO: {oversold_qty} unid."
             return 'updated', existing_tmpls[:1], msg
 
         create_vals = {
@@ -937,7 +997,8 @@ class ProductTemplate(models.Model):
             dry_run=dry_run,
         )
         total_units = 1 + extra_created
-        return 'created', existing_tmpls, f"SKU BO {sku_base}: {total_units} unidad(es) individual(es) creada(s) en Bod Shw Rm"
+        oversold_suffix = f" | ⚠️ SOBREVENDIDO BO: {oversold_qty} unid." if oversold_qty > 0 else ""
+        return 'created', existing_tmpls, f"SKU BO {sku_base}: {total_units} unidad(es) individual(es) creada(s) en Bod Shw Rm{oversold_suffix}"
 
     def write(self, vals):
         res = super().write(vals)
