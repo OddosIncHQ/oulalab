@@ -3,8 +3,6 @@ import csv
 import gzip
 import io
 from collections import defaultdict
-from datetime import date
-from dateutil.relativedelta import relativedelta
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
@@ -151,7 +149,6 @@ class OulalabSystemAudit(models.Model):
             ('state', '!=', 'cancel'),
         ])
 
-        # Cargar archivos opcionales (SII RCV y MP Point)
         sii_rows = _decode_uploaded_csv(self.sii_rcv_file, self.sii_rcv_filename)
         sii_by_folio = {}
         for r in sii_rows:
@@ -166,11 +163,12 @@ class OulalabSystemAudit(models.Model):
             if f_int:
                 mp_point_by_folio[f_int] = r
 
-        # A. Detectar boletas duplicadas en Odoo (mismo ref + payment_reference + partner + monto)
         by_key = defaultdict(list)
         odoo_by_folio = {}
         for mv in moves:
-            f_int = _to_int_folio(mv.l10n_latam_document_number if 'l10n_latam_document_number' in mv._fields else mv.name)
+            f_int = _to_int_folio(
+                mv.l10n_latam_document_number if 'l10n_latam_document_number' in mv._fields else mv.name
+            )
             if f_int:
                 odoo_by_folio[f_int] = mv
 
@@ -188,7 +186,6 @@ class OulalabSystemAudit(models.Model):
                 key = (mv.partner_id.id, mv.ref.strip(), mv.payment_reference.strip(), round(mv.amount_total))
                 by_key[key].append((f_int, mv))
 
-            # B. Boletas en diarios MP sin conciliar
             jname = (mv.journal_id.name or '').lower()
             if 'mp' in jname and mv.state == 'posted' and mv.payment_state == 'not_paid':
                 mp_info = mp_point_by_folio.get(f_int)
@@ -204,7 +201,6 @@ class OulalabSystemAudit(models.Model):
                     'account.move', mv.id, mv.name, mv.amount_total,
                 )
 
-            # C. Trazabilidad MP vacía en diarios MP c/r y MP s/r
             if 'mp' in jname and 'x_studio_numero_de_operacion' in mv._fields and not mv.x_studio_numero_de_operacion:
                 mp_op = ''
                 if f_int in mp_point_by_folio:
@@ -213,7 +209,7 @@ class OulalabSystemAudit(models.Model):
                     sub = self.env['sale.order'].search([
                         '|', ('name', '=', mv.ref), ('x_bo_order_code', '=', mv.ref)
                     ], limit=1)
-                    if sub and sub.x_bo_mp_operation_id:
+                    if sub and getattr(sub, 'x_bo_mp_operation_id', False):
                         mp_op = sub.x_bo_mp_operation_id
                 add(
                     'mp_billing', 'low' if not mp_op else 'medium', 'MISSING_MP_OP_ID',
@@ -225,8 +221,7 @@ class OulalabSystemAudit(models.Model):
                     fix_payload=mp_op,
                 )
 
-        # Reportar duplicados confirmados
-        for key, items in by_key.items():
+        for _, items in by_key.items():
             if len(items) > 1:
                 items.sort(key=lambda x: x[0])
                 orig_f, _ = items[0]
@@ -245,7 +240,6 @@ class OulalabSystemAudit(models.Model):
                         'account.move', dup_mv.id, dup_mv.name, dup_mv.amount_total,
                     )
 
-        # D. Cruce directo contra RCV SII (si se cargó el archivo)
         if sii_by_folio:
             for f_int, row in sii_by_folio.items():
                 if f_int not in odoo_by_folio:
@@ -310,13 +304,12 @@ class OulalabSystemAudit(models.Model):
                         'sale.order', sub.id, sub.name, sub.recurring_monthly or sub.amount_untaxed,
                     )
 
-        # Detectar contratos activos en Odoo que no tienen preapproval activo en MP
         for sub in active_odoo_subs:
             tokens = {
-                sub.x_bo_order_code or '',
-                sub.x_bo_subscription_id or '',
-                sub.x_bo_mp_operation_id or '',
-                sub.x_bo_mp_external_ref or '',
+                getattr(sub, 'x_bo_order_code', '') or '',
+                getattr(sub, 'x_bo_subscription_id', '') or '',
+                getattr(sub, 'x_bo_mp_operation_id', '') or '',
+                getattr(sub, 'x_bo_mp_external_ref', '') or '',
                 getattr(sub, 'x_studio_bo_order_code', '') or '',
                 getattr(sub, 'x_studio_referencia_externa_mercado_pago', '') or '',
             }
@@ -347,7 +340,6 @@ class OulalabSystemAudit(models.Model):
         for order in rental_orders:
             open_pks = order.picking_ids.filtered(lambda p: p.state not in ('done', 'cancel'))
 
-            # A. Operaciones residuales en órdenes canceladas o devueltas
             if open_pks and (order.state == 'cancel' or order.rental_status == 'returned'):
                 all_safe = (order.state == 'cancel')
                 if not all_safe:
@@ -368,7 +360,6 @@ class OulalabSystemAudit(models.Model):
                     can_auto_fix=all_safe,
                 )
 
-            # B. Campo Entregado (qty_delivered) desfasado vs Devuelto / Despacho validado
             if order.state == 'sale':
                 done_out = order.picking_ids.filtered(
                     lambda p: p.state == 'done'
@@ -390,18 +381,17 @@ class OulalabSystemAudit(models.Model):
                         can_auto_fix=True,
                     )
 
-            # C. Conflictos de vínculo pedido-arriendo reportados desde BO
             if 'bo_sync_status' in order._fields and order.bo_sync_status == 'manual_review':
                 add(
                     'bo_sync', 'high', 'BO_ORDER_CONFLICT',
                     f"Conflicto pedido–arriendo BO en {order.name}",
-                    f"El pedido BO {order.x_bo_order_code or 'N/A'} tiene estado de vínculo 'conflict' con su arriendo asociado ({order.x_bo_rental_id or 'N/A'}).",
+                    f"El pedido BO {getattr(order, 'x_bo_order_code', '') or 'N/A'} tiene estado de vínculo 'conflict' con su arriendo asociado ({getattr(order, 'x_bo_rental_id', '') or 'N/A'}).",
                     "Revisar en BackOffice cuál estado prevalece (arriendo vs. pedido) y regularizar en Odoo.",
                     'sale.order', order.id, order.name,
                 )
 
     # -------------------------------------------------------------------------
-    # 4. AUDITORÍA DE INVENTARIO FÍSICO (Regla: 1 prenda = 1 unidad física)
+    # 4. AUDITORÍA DE INVENTARIO FÍSICO Y CATÁLOGO BO (1 prenda = 1 unidad física)
     # -------------------------------------------------------------------------
     def _audit_inventory_health(self, add):
         ProductTmpl = self.env['product.template']
@@ -414,13 +404,36 @@ class OulalabSystemAudit(models.Model):
             prod = tmpl.product_variant_id
             if not prod:
                 continue
+
+            if not tmpl.default_code:
+                add(
+                    'inventory', 'medium', 'PROD_NO_DEFAULT_CODE',
+                    f"Prenda activa sin referencia interna ({tmpl.name})",
+                    f"El producto '{tmpl.name}' (stock={tmpl.qty_available:g}) no tiene Referencia Interna (default_code).",
+                    "Asignar código unitario (-00001) o archivar si es un borrador huérfano.",
+                    'product.template', tmpl.id, tmpl.name,
+                )
+            elif (
+                tmpl.qty_available >= 1
+                and not getattr(tmpl, 'x_studio_id_bo_variante', False)
+                and not getattr(tmpl, 'x_studio_id_bo_prenda', False)
+                and (tmpl.default_code or '').upper() != 'OULABAGRENT'
+            ):
+                add(
+                    'bo_sync', 'medium', 'PROD_MISSING_IN_BO',
+                    f"Prenda con stock en Odoo ausente en BO ({tmpl.default_code})",
+                    f"{tmpl.name} ({tmpl.default_code}) tiene stock físico {tmpl.qty_available:g} en Odoo pero no tiene ID de prenda/variante vinculado en el BackOffice.",
+                    "Evaluar publicación en BO (o sincronizar inventory-*.csv si ya existe con otro SKU).",
+                    'product.template', tmpl.id, tmpl.default_code,
+                )
+
             quants = Quant.search([
                 ('product_id', '=', prod.id),
                 ('location_id', 'in', fleet_locs.ids),
                 ('quantity', '>', 0),
             ])
             total_qty = sum(quants.mapped('quantity'))
-            if total_qty > 1.0:
+            if total_qty > 1.0 and (tmpl.default_code or '').upper() != 'OULABAGRENT':
                 add(
                     'inventory', 'high', 'INV_QTY_GT_ONE',
                     f"Prenda unitaria con stock > 1 ({tmpl.default_code or tmpl.name})",
