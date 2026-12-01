@@ -62,14 +62,13 @@
         </field>
     </record>
 
-    <!-- 4. Filtros rápidos en Búsqueda de Alquileres -->
+    <!-- 4. Filtros rápidos en Búsqueda de Alquileres (compatible Odoo 19 RNG) -->
     <record id="view_rental_order_search_oulalab_ops" model="ir.ui.view">
         <field name="name">rental.order.search.oulalab.ops</field>
         <field name="model">sale.order</field>
         <field name="inherit_id" ref="sale_renting.rental_order_view_search"/>
         <field name="arch" type="xml">
-            <xpath expr="//search" position="inside">
-                <separator/>
+            <xpath expr="//filter[1]" position="before">
                 <filter string="The Collection (TCN)" name="filter_tcn" domain="[('x_rental_business_line', '=', 'tcn')]"/>
                 <filter string="Book The Look (BTL)" name="filter_btl" domain="[('x_rental_business_line', '=', 'btl')]"/>
                 <separator/>
@@ -77,29 +76,50 @@
                 <filter string="Proceso de Retiro" name="filter_op_pickup" domain="[('x_rental_op_status', '=', 'pickup_process')]"/>
                 <filter string="En Preparación / Despacho" name="filter_op_prep" domain="[('x_rental_op_status', 'in', ('picking', 'packing', 'ready_dispatch'))]"/>
                 <filter string="En QC / Lavandería / Reparación" name="filter_op_post" domain="[('x_rental_op_status', 'in', ('qc', 'laundry', 'repair'))]"/>
-                <group expand="0" string="Agrupar por">
-                    <filter string="Línea de Negocio" name="group_business_line" context="{'group_by': 'x_rental_business_line'}"/>
-                    <filter string="Estado Operativo" name="group_op_status" context="{'group_by': 'x_rental_op_status'}"/>
-                </group>
+                <separator/>
+            </xpath>
+            <xpath expr="//group" position="inside">
+                <filter string="Línea de Negocio" name="group_business_line" context="{'group_by': 'x_rental_business_line'}"/>
+                <filter string="Estado Operativo" name="group_op_status" context="{'group_by': 'x_rental_op_status'}"/>
             </xpath>
         </field>
     </record>
 
-    <!-- 5. Acciones separadas: Órdenes TCN y Órdenes BTL -->
+    <!-- 5. Acciones separadas: Órdenes TCN y Órdenes BTL (usando vistas de Alquiler + Studio) -->
     <record id="action_rental_orders_tcn" model="ir.actions.act_window">
         <field name="name">Órdenes The Collection (TCN)</field>
         <field name="res_model">sale.order</field>
         <field name="view_mode">list,kanban,gantt,map,calendar,form</field>
+        <field name="search_view_id" ref="sale_renting.rental_order_view_search"/>
         <field name="domain">[('is_rental_order', '=', True), ('x_rental_business_line', '=', 'tcn')]</field>
         <field name="context">{'default_is_rental_order': True, 'search_default_filter_tcn': 1}</field>
+        <field name="view_ids" eval="[
+            (5, 0, 0),
+            (0, 0, {'view_mode': 'list', 'view_id': ref('sale_renting.rental_order_view_tree')}),
+            (0, 0, {'view_mode': 'kanban', 'view_id': ref('sale_renting.rental_order_view_kanban')}),
+            (0, 0, {'view_mode': 'gantt', 'view_id': ref('view_rental_order_gantt_oulalab')}),
+            (0, 0, {'view_mode': 'map', 'view_id': ref('view_rental_order_map_oulalab')}),
+            (0, 0, {'view_mode': 'calendar', 'view_id': ref('sale_renting.rental_order_view_calendar')}),
+            (0, 0, {'view_mode': 'form', 'view_id': ref('sale_renting.rental_order_primary_form_view')}),
+        ]"/>
     </record>
 
     <record id="action_rental_orders_btl" model="ir.actions.act_window">
         <field name="name">Órdenes Book The Look (BTL)</field>
         <field name="res_model">sale.order</field>
         <field name="view_mode">list,kanban,gantt,map,calendar,form</field>
+        <field name="search_view_id" ref="sale_renting.rental_order_view_search"/>
         <field name="domain">[('is_rental_order', '=', True), ('x_rental_business_line', '=', 'btl')]</field>
         <field name="context">{'default_is_rental_order': True, 'search_default_filter_btl': 1}</field>
+        <field name="view_ids" eval="[
+            (5, 0, 0),
+            (0, 0, {'view_mode': 'list', 'view_id': ref('sale_renting.rental_order_view_tree')}),
+            (0, 0, {'view_mode': 'kanban', 'view_id': ref('sale_renting.rental_order_view_kanban')}),
+            (0, 0, {'view_mode': 'gantt', 'view_id': ref('view_rental_order_gantt_oulalab')}),
+            (0, 0, {'view_mode': 'map', 'view_id': ref('view_rental_order_map_oulalab')}),
+            (0, 0, {'view_mode': 'calendar', 'view_id': ref('sale_renting.rental_order_view_calendar')}),
+            (0, 0, {'view_mode': 'form', 'view_id': ref('sale_renting.rental_order_primary_form_view')}),
+        ]"/>
     </record>
 
     <!-- 6. Acciones de Operaciones Diarias (stock.picking) para TCN y BTL con Mapa y Ruta -->
