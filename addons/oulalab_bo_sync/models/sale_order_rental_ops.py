@@ -66,7 +66,7 @@ class SaleOrderRentalOps(models.Model):
             else:
                 order.x_rental_business_line = 'tcn'
 
-            # 2. Estado operativo real basado en traslados de inventario
+            # 2. Estados terminales / borrador
             if order.state == 'cancel' or order.rental_status == 'cancel':
                 order.x_rental_op_status = 'cancel'
                 order.x_rental_today_task = 'Cancelado'
@@ -79,10 +79,6 @@ class SaleOrderRentalOps(models.Model):
 
             active_pickings = order.picking_ids.filtered(lambda p: p.state != 'cancel')
             open_pickings = active_pickings.filtered(lambda p: p.state not in ('done', 'cancel'))
-            done_pickings = active_pickings.filtered(lambda p: p.state == 'done')
-
-            status = 'active_rent'
-            next_task = ''
 
             def _has_loc(pks, keywords, dest=True):
                 for pk in pks:
@@ -92,58 +88,80 @@ class SaleOrderRentalOps(models.Model):
                         return pk
                 return False
 
-            if not open_pickings and done_pickings:
-                if _has_loc(done_pickings, ('bod shw rm', 'racks', 'garmets btl'), dest=True):
-                    status = 'returned'
-                    next_task = 'Completado en Showroom'
-                else:
-                    status = 'active_rent'
-                    next_task = 'En poder del cliente'
-            else:
+            # 3. Órdenes ya DEVUELTAS por la clienta: nunca pueden figurar como Arriendo Activo
+            if order.rental_status == 'returned':
                 if _has_loc(open_pickings, ('reparaciones',), dest=False) or _has_loc(open_pickings, ('reparaciones',), dest=True):
-                    status = 'repair'
-                    next_task = 'Seguimiento Reparación'
+                    order.x_rental_op_status = 'repair'
+                    order.x_rental_today_task = 'Seguimiento Reparación'
                 elif _has_loc(open_pickings, ('5asec', 'sanitize', 'lavado'), dest=False) or _has_loc(open_pickings, ('5asec', 'sanitize', 'lavado'), dest=True):
-                    status = 'laundry'
-                    next_task = 'Seguimiento Lavandería / Sanitización'
-                elif _has_loc(open_pickings, ('prep. orders',), dest=True):
-                    status = 'picking'
-                    next_task = 'Recolectar en Showroom'
-                elif _has_loc(open_pickings, ('packing zone',), dest=True):
-                    status = 'packing'
-                    next_task = 'Empacar Oulabag'
-                elif _has_loc(open_pickings, ('alquileres',), dest=True):
-                    status = 'ready_dispatch'
-                    next_task = 'Despachar pedido'
+                    order.x_rental_op_status = 'laundry'
+                    order.x_rental_today_task = 'Seguimiento Lavandería / Sanitización'
+                elif _has_loc(open_pickings, ('/qc', 'bod shw rm', 'racks', 'garmets btl'), dest=True):
+                    order.x_rental_op_status = 'qc'
+                    order.x_rental_today_task = 'Control de Calidad -> Disponible'
                 else:
-                    pickup_pk = _has_loc(open_pickings, ('pickup returns',), dest=True)
-                    qc_pk = _has_loc(open_pickings, ('/qc',), dest=True)
-                    restock_pk = _has_loc(open_pickings, ('bod shw rm', 'racks', 'garmets btl'), dest=True)
+                    order.x_rental_op_status = 'returned'
+                    order.x_rental_today_task = 'Completado en Showroom'
+                continue
 
-                    if pickup_pk:
-                        ret_date = (
-                            pickup_pk.scheduled_date.date()
-                            if pickup_pk.scheduled_date
-                            else (order.rental_return_date.date() if order.rental_return_date else False)
-                        )
-                        if ret_date and ret_date <= today:
-                            status = 'pickup_process'
-                            next_task = 'Retirar hoy / Atrasado' if ret_date < today else 'Retirar hoy'
-                        elif order.x_bo_return_order_id:
-                            status = 'pickup_process'
-                            next_task = 'Retiro solicitado en BO'
-                        else:
-                            status = 'active_rent'
-                            next_task = f"Retiro prog. {ret_date.strftime('%d/%m')}" if ret_date else 'Arriendo activo'
-                    elif qc_pk:
+            # 4. Órdenes RESERVADAS (aún no entregadas a la clienta)
+            if order.rental_status == 'pickup':
+                if _has_loc(open_pickings, ('packing zone',), dest=True):
+                    order.x_rental_op_status = 'packing'
+                    order.x_rental_today_task = 'Empacar Oulabag'
+                elif _has_loc(open_pickings, ('alquileres',), dest=True):
+                    order.x_rental_op_status = 'ready_dispatch'
+                    order.x_rental_today_task = 'Despachar pedido'
+                else:
+                    order.x_rental_op_status = 'picking'
+                    order.x_rental_today_task = 'Recolectar en Showroom'
+                continue
+
+            # 5. Órdenes RECOLECTADAS (en poder de la clienta o en proceso de salida/retorno)
+            status = 'active_rent'
+            next_task = 'En poder del cliente'
+
+            if _has_loc(open_pickings, ('reparaciones',), dest=False) or _has_loc(open_pickings, ('reparaciones',), dest=True):
+                status = 'repair'
+                next_task = 'Seguimiento Reparación'
+            elif _has_loc(open_pickings, ('5asec', 'sanitize', 'lavado'), dest=False) or _has_loc(open_pickings, ('5asec', 'sanitize', 'lavado'), dest=True):
+                status = 'laundry'
+                next_task = 'Seguimiento Lavandería / Sanitización'
+            elif _has_loc(open_pickings, ('prep. orders',), dest=True):
+                status = 'picking'
+                next_task = 'Recolectar en Showroom'
+            elif _has_loc(open_pickings, ('packing zone',), dest=True):
+                status = 'packing'
+                next_task = 'Empacar Oulabag'
+            elif _has_loc(open_pickings, ('alquileres',), dest=True):
+                status = 'ready_dispatch'
+                next_task = 'Despachar pedido'
+            else:
+                pickup_pk = _has_loc(open_pickings, ('pickup returns',), dest=True)
+                qc_pk = _has_loc(open_pickings, ('/qc',), dest=True)
+                restock_pk = _has_loc(open_pickings, ('bod shw rm', 'racks', 'garmets btl'), dest=True)
+
+                if pickup_pk:
+                    ret_date = (
+                        pickup_pk.scheduled_date.date()
+                        if pickup_pk.scheduled_date
+                        else (order.rental_return_date.date() if order.rental_return_date else False)
+                    )
+                    if ret_date and ret_date <= today:
                         status = 'pickup_process'
-                        next_task = 'Ingresar a Calidad (QC)'
-                    elif restock_pk:
-                        status = 'qc'
-                        next_task = 'Control de Calidad -> Disponible'
-                    elif order.rental_status == 'returned':
-                        status = 'returned'
-                        next_task = 'Devuelto'
+                        next_task = 'Retirar hoy / Atrasado' if ret_date < today else 'Retirar hoy'
+                    elif order.x_bo_return_order_id:
+                        status = 'pickup_process'
+                        next_task = 'Retiro solicitado en BO'
+                    else:
+                        status = 'active_rent'
+                        next_task = f"Retiro prog. {ret_date.strftime('%d/%m')}" if ret_date else 'Arriendo activo'
+                elif qc_pk:
+                    status = 'pickup_process'
+                    next_task = 'Ingresar a Calidad (QC)'
+                elif restock_pk:
+                    status = 'qc'
+                    next_task = 'Control de Calidad -> Disponible'
 
             order.x_rental_op_status = status
             order.x_rental_today_task = next_task
@@ -171,6 +189,7 @@ class SaleOrderRentalOps(models.Model):
         1. Cancela traslados abiertos en órdenes ya canceladas o devueltas cuyas prendas
            ya están físicamente de vuelta en Bod Shw Rm o asignadas a una orden posterior.
         2. Sincroniza qty_delivered ('Entregado') en todas las órdenes de alquiler activas/devueltas.
+        3. Recalcula el estado operativo (x_rental_op_status) en todas las órdenes de alquiler.
         """
         ProductTmpl = self.env['product.template']
         avail_locs, _ = ProductTmpl._get_bo_rental_locations()
@@ -231,6 +250,9 @@ class SaleOrderRentalOps(models.Model):
             ('state', '=', 'sale'),
         ])
         rental_orders._sync_rental_delivered_quantities()
+
+        # D. Recalcular estado operativo en todas las órdenes de alquiler
+        self.search([('is_rental_order', '=', True)])._compute_x_rental_ops()
 
 
 class StockPickingRentalOps(models.Model):
