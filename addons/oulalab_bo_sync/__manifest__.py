@@ -40,7 +40,6 @@ de disponibilidad/reservas de prendas individuales en base a su ubicación físi
         'views/account_move_views.xml',
         'wizard/oulalab_bo_import_wizard_views.xml',
         'wizard/oulalab_bo_export_wizard_views.xml',
-        'wizard/oulalab_bo_inventory_export_wizard_views.xml',
         'views/menu_views.xml',
     ],
     'installable': True,
