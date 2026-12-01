@@ -20,5 +20,15 @@
             <field name="interval_type">days</field>
             <field name="active">True</field>
         </record>
+
+        <record id="ir_cron_oulalab_daily_system_audit" model="ir.cron">
+            <field name="name">OulaLab: Auditoría Diaria de Inconsistencias Cross-Sistema</field>
+            <field name="model_id" ref="model_oulalab_system_audit"/>
+            <field name="state">code</field>
+            <field name="code">model.cron_run_daily_system_audit()</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">days</field>
+            <field name="active">True</field>
+        </record>
     </data>
 </odoo>
