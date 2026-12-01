@@ -13,7 +13,7 @@ class OulalabInvestorDashboard(models.Model):
     report_date = fields.Date(string='Fecha de Corte', default=fields.Date.context_today, required=True)
     company_id = fields.Many2one('res.company', string='Compañía', default=lambda self: self.env.company, required=True)
 
-    # --- Targets editables (valores iniciales tomados de Investor dashboard_v6) ---
+    # --- Targets editables ---
     target_active_subs = fields.Integer(string='Target Suscripciones Activas (E1)', default=78)
     target_arpu = fields.Float(string='Target ARPU (CLP)', default=119791.0)
     target_tcd = fields.Float(string='Target TCD (conv. diaria)', default=2.1)
@@ -22,9 +22,42 @@ class OulalabInvestorDashboard(models.Model):
     target_ltv_cac = fields.Float(string='Target LTV/CAC', default=3.0)
     projection_months = fields.Integer(string='Meses Proyección (Proy. Dic)', default=6)
 
-    # --- Parámetros financieros / P&L (editables si aún no están 100% en cuentas contables) ---
+    # --- Parámetros Unit Economics ---
     cac_manual = fields.Float(string='CAC (CLP)', default=411971.0)
     cli_per_garment = fields.Float(string='Costo Logístico Inventario (CLI) p/ prenda', default=19788.97)
+
+    # --- Conexión Contable P&L (account.move.line) ---
+    use_accounting_pl = fields.Boolean(
+        string='Calcular P&L desde Contabilidad (Asientos Publicados)',
+        default=True,
+        help='Si está activo, calcula cada línea del P&L usando las cuentas contables mapeadas abajo. Si una línea no tiene cuentas asignadas, usa el valor manual.',
+    )
+    pl_sub_revenue_account_ids = fields.Many2many(
+        'account.account', 'oulalab_inv_pl_sub_rev_rel', 'dash_id', 'account_id',
+        string='Cuentas: Ingresos Suscripciones (Opcional)',
+    )
+    pl_inventory_cost_account_ids = fields.Many2many(
+        'account.account', 'oulalab_inv_pl_inv_cost_rel', 'dash_id', 'account_id',
+        string='Cuentas: Costo Inventario',
+    )
+    pl_garment_sales_account_ids = fields.Many2many(
+        'account.account', 'oulalab_inv_pl_garm_sale_rel', 'dash_id', 'account_id',
+        string='Cuentas: Ingreso Venta Prendas',
+    )
+    pl_software_dev_account_ids = fields.Many2many(
+        'account.account', 'oulalab_inv_pl_soft_dev_rel', 'dash_id', 'account_id',
+        string='Cuentas: Desarrollo Software',
+    )
+    pl_logistics_ops_account_ids = fields.Many2many(
+        'account.account', 'oulalab_inv_pl_log_ops_rel', 'dash_id', 'account_id',
+        string='Cuentas: Gasto Logístico y Operaciones',
+    )
+    pl_opex_account_ids = fields.Many2many(
+        'account.account', 'oulalab_inv_pl_opex_rel', 'dash_id', 'account_id',
+        string='Cuentas: Gasto Operacional',
+    )
+
+    # --- Respaldo manual P&L ---
     pl_inventory_cost_month = fields.Float(string='P&L Costo Inventario (Mes)', default=-13681408.0)
     pl_inventory_cost_year = fields.Float(string='P&L Costo Inventario (Año Est.)', default=-13681408.0)
     pl_garment_sales_month = fields.Float(string='P&L Ingreso Venta Prendas (Mes)', default=15600000.0)
@@ -49,10 +82,43 @@ class OulalabInvestorDashboard(models.Model):
         self._compute_dashboard_metrics()
         return True
 
+    def _get_pl_from_accounts(self, accounts, month_start, next_month, year_start, ref_date, fallback_month, fallback_year):
+        """
+        Retorna (valor_mes, valor_anio_est) desde account.move.line (parent_state='posted').
+        Usa -balance (credit - debit) para que ingresos sean positivos y costos/gastos negativos.
+        """
+        self.ensure_one()
+        if not self.use_accounting_pl or not accounts:
+            return fallback_month, fallback_year
+
+        MoveLine = self.env['account.move.line']
+        base_dom = [
+            ('company_id', '=', self.company_id.id),
+            ('parent_state', '=', 'posted'),
+            ('account_id', 'in', accounts.ids),
+        ]
+        month_lines = MoveLine.search(base_dom + [
+            ('date', '>=', month_start),
+            ('date', '<', next_month),
+        ])
+        ytd_lines = MoveLine.search(base_dom + [
+            ('date', '>=', year_start),
+            ('date', '<=', ref_date),
+        ])
+        val_month = -sum(month_lines.mapped('balance'))
+        val_ytd = -sum(ytd_lines.mapped('balance'))
+        months_elapsed = max(1, ref_date.month)
+        val_year_est = (val_ytd / float(months_elapsed)) * 12.0
+        return val_month, val_year_est
+
     @api.depends(
-        'report_date', 'target_active_subs', 'target_arpu', 'target_tcd',
+        'report_date', 'company_id', 'target_active_subs', 'target_arpu', 'target_tcd',
         'target_churn_rate', 'target_revenue_churn', 'target_ltv_cac',
         'projection_months', 'cac_manual', 'cli_per_garment',
+        'use_accounting_pl',
+        'pl_sub_revenue_account_ids', 'pl_inventory_cost_account_ids',
+        'pl_garment_sales_account_ids', 'pl_software_dev_account_ids',
+        'pl_logistics_ops_account_ids', 'pl_opex_account_ids',
         'pl_inventory_cost_month', 'pl_inventory_cost_year',
         'pl_garment_sales_month', 'pl_garment_sales_year',
         'pl_software_dev_month', 'pl_software_dev_year',
@@ -68,9 +134,10 @@ class OulalabInvestorDashboard(models.Model):
             ref_date = rec.report_date or date.today()
             month_start = ref_date.replace(day=1)
             next_month = month_start + relativedelta(months=1)
+            year_start = ref_date.replace(month=1, day=1)
             days_elapsed = max(1, (ref_date - month_start).days + 1)
 
-            # 1. Suscripciones activas (OULAPLAN-* en progreso)
+            # 1. Suscripciones activas
             active_subs = SaleOrder.search([
                 ('is_subscription', '=', True),
                 ('subscription_state', '=', '3_progress'),
@@ -79,7 +146,6 @@ class OulalabInvestorDashboard(models.Model):
             activas = len(active_subs)
             mrr_total = sum(active_subs.mapped('recurring_monthly')) or sum(active_subs.mapped('amount_untaxed'))
 
-            # Nuevas suscripciones del mes (para TCD)
             new_subs_month = SaleOrder.search_count([
                 ('is_subscription', '=', True),
                 ('state', '=', 'sale'),
@@ -88,7 +154,6 @@ class OulalabInvestorDashboard(models.Model):
             ])
             tcd = new_subs_month / float(days_elapsed)
 
-            # Canceladas del mes (para Churn)
             churned_subs = SaleOrder.search([
                 ('is_subscription', '=', True),
                 ('subscription_state', '=', '6_churn'),
@@ -100,7 +165,6 @@ class OulalabInvestorDashboard(models.Model):
             churn_rate = (churn_count / float(churn_base)) if churn_base else 0.0
             rev_churn_clp = sum(churned_subs.mapped('recurring_monthly')) or sum(churned_subs.mapped('amount_untaxed'))
 
-            # CRM en seguimiento y DCC (Días Calle Captación)
             open_leads = CrmLead.search([
                 ('active', '=', True),
                 ('type', 'in', ('lead', 'opportunity')),
@@ -109,13 +173,12 @@ class OulalabInvestorDashboard(models.Model):
             leads_count = len(open_leads)
             dcc = (leads_count / tcd) if tcd > 0 else 0.0
 
-            # ARPU, CAC, LTV, LTV/CAC
             arpu = (mrr_total / float(activas)) if activas else 0.0
             cac = rec.cac_manual or 0.0
             ltv = (arpu / churn_rate) if churn_rate > 0 else (arpu * 12.0)
             ltv_cac = (ltv / cac) if cac > 0 else 0.0
 
-            # 2. Revenue por Plan (Premium vs Luxury vs Otros)
+            # 2. Revenue por Plan
             prem_subs = active_subs.filtered(lambda s: 'luxury' not in ' '.join(s.order_line.mapped('name')).lower())
             lux_subs = active_subs - prem_subs
 
@@ -138,15 +201,37 @@ class OulalabInvestorDashboard(models.Model):
             cpp = (sum(valid_costs) / len(valid_costs)) if valid_costs else 0.0
             pps = (total_prendas / float(activas)) if activas else 0.0
 
-            # 4. P&L
-            ing_sub_mes = mrr_total
-            ing_sub_anio = mrr_total * proj_mult
-            mb_mes = ing_sub_mes + rec.pl_inventory_cost_month + rec.pl_garment_sales_month
-            mb_anio = ing_sub_anio + rec.pl_inventory_cost_year + rec.pl_garment_sales_year
-            ebitda_mes = mb_mes + rec.pl_software_dev_month + rec.pl_logistics_ops_month + rec.pl_opex_month
-            ebitda_anio = mb_anio + rec.pl_software_dev_year + rec.pl_logistics_ops_year + rec.pl_opex_year
+            # 4. P&L (Contabilidad en vivo o respaldo manual)
+            ing_sub_mes, ing_sub_anio = rec._get_pl_from_accounts(
+                rec.pl_sub_revenue_account_ids, month_start, next_month, year_start, ref_date,
+                mrr_total, mrr_total * proj_mult,
+            )
+            inv_cost_mes, inv_cost_anio = rec._get_pl_from_accounts(
+                rec.pl_inventory_cost_account_ids, month_start, next_month, year_start, ref_date,
+                rec.pl_inventory_cost_month, rec.pl_inventory_cost_year,
+            )
+            garm_sale_mes, garm_sale_anio = rec._get_pl_from_accounts(
+                rec.pl_garment_sales_account_ids, month_start, next_month, year_start, ref_date,
+                rec.pl_garment_sales_month, rec.pl_garment_sales_year,
+            )
+            soft_dev_mes, soft_dev_anio = rec._get_pl_from_accounts(
+                rec.pl_software_dev_account_ids, month_start, next_month, year_start, ref_date,
+                rec.pl_software_dev_month, rec.pl_software_dev_year,
+            )
+            log_ops_mes, log_ops_anio = rec._get_pl_from_accounts(
+                rec.pl_logistics_ops_account_ids, month_start, next_month, year_start, ref_date,
+                rec.pl_logistics_ops_month, rec.pl_logistics_ops_year,
+            )
+            opex_mes, opex_anio = rec._get_pl_from_accounts(
+                rec.pl_opex_account_ids, month_start, next_month, year_start, ref_date,
+                rec.pl_opex_month, rec.pl_opex_year,
+            )
 
-            # Asignar campos escalares
+            mb_mes = ing_sub_mes + inv_cost_mes + garm_sale_mes
+            mb_anio = ing_sub_anio + inv_cost_anio + garm_sale_anio
+            ebitda_mes = mb_mes + soft_dev_mes + log_ops_mes + opex_mes
+            ebitda_anio = mb_anio + soft_dev_anio + log_ops_anio + opex_anio
+
             rec.active_subs_count = activas
             rec.leads_in_progress = leads_count
             rec.arpu_actual = arpu
@@ -154,7 +239,6 @@ class OulalabInvestorDashboard(models.Model):
             rec.churn_rate_actual = churn_rate * 100.0
             rec.total_garments = total_prendas
 
-            # Helpers de formato
             def _clp(v):
                 return f"${v:,.0f}".replace(',', '.')
 
@@ -173,13 +257,14 @@ class OulalabInvestorDashboard(models.Model):
             diff_subs = activas - rec.target_active_subs
             diff_subs_pct = (diff_subs / float(rec.target_active_subs)) if rec.target_active_subs else 0.0
             target_churn_dec = (rec.target_churn_rate or 0.0) / 100.0
+            pl_source_tag = 'Contabilidad (Asientos Publicados)' if rec.use_accounting_pl else 'Valores Manuales'
 
             html = f"""
             <div style="font-family: Inter, -apple-system, sans-serif; color: #212529;">
                 <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom">
                     <div>
                         <h2 class="mb-0" style="color:#714B67;font-weight:700;">Oulalab — Investor Dashboard</h2>
-                        <small class="text-muted">Corte al {ref_date.strftime('%d/%m/%Y')} · Datos en vivo desde Odoo 19</small>
+                        <small class="text-muted">Corte al {ref_date.strftime('%d/%m/%Y')} · Fuente P&amp;L: {pl_source_tag}</small>
                     </div>
                 </div>
 
@@ -288,12 +373,12 @@ class OulalabInvestorDashboard(models.Model):
                             </thead>
                             <tbody>
                                 <tr><td>Ingresos suscripciones</td><td class="text-end">{_clp(ing_sub_mes)}</td><td class="text-end">{_clp(ing_sub_anio)}</td></tr>
-                                <tr><td>Costo Inventario</td><td class="text-end text-danger">{_clp(rec.pl_inventory_cost_month)}</td><td class="text-end text-danger">{_clp(rec.pl_inventory_cost_year)}</td></tr>
-                                <tr><td>Ingreso venta prendas</td><td class="text-end">{_clp(rec.pl_garment_sales_month)}</td><td class="text-end">{_clp(rec.pl_garment_sales_year)}</td></tr>
+                                <tr><td>Costo Inventario</td><td class="text-end text-danger">{_clp(inv_cost_mes)}</td><td class="text-end text-danger">{_clp(inv_cost_anio)}</td></tr>
+                                <tr><td>Ingreso venta prendas</td><td class="text-end">{_clp(garm_sale_mes)}</td><td class="text-end">{_clp(garm_sale_anio)}</td></tr>
                                 <tr class="table-secondary fw-bold"><td>Margen Bruto</td><td class="text-end">{_clp(mb_mes)}</td><td class="text-end">{_clp(mb_anio)}</td></tr>
-                                <tr><td>Desarrollo Software</td><td class="text-end text-danger">{_clp(rec.pl_software_dev_month)}</td><td class="text-end text-danger">{_clp(rec.pl_software_dev_year)}</td></tr>
-                                <tr><td>Gasto logístico y operaciones</td><td class="text-end text-danger">{_clp(rec.pl_logistics_ops_month)}</td><td class="text-end text-danger">{_clp(rec.pl_logistics_ops_year)}</td></tr>
-                                <tr><td>Gasto operacional</td><td class="text-end text-danger">{_clp(rec.pl_opex_month)}</td><td class="text-end text-danger">{_clp(rec.pl_opex_year)}</td></tr>
+                                <tr><td>Desarrollo Software</td><td class="text-end text-danger">{_clp(soft_dev_mes)}</td><td class="text-end text-danger">{_clp(soft_dev_anio)}</td></tr>
+                                <tr><td>Gasto logístico y operaciones</td><td class="text-end text-danger">{_clp(log_ops_mes)}</td><td class="text-end text-danger">{_clp(log_ops_anio)}</td></tr>
+                                <tr><td>Gasto operacional</td><td class="text-end text-danger">{_clp(opex_mes)}</td><td class="text-end text-danger">{_clp(opex_anio)}</td></tr>
                                 <tr class="table-dark fw-bold"><td>Última línea</td><td class="text-end">{_clp(ebitda_mes)}</td><td class="text-end">{_clp(ebitda_anio)}</td></tr>
                             </tbody>
                         </table>
