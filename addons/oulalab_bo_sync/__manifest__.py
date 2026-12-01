@@ -1,6 +1,6 @@
 {
     'name': 'OulaLab BackOffice CSV & Webhook Sync',
-    'version': '19.0.16.4.1',
+    'version': '19.0.16.4.2',
     'category': 'Sales/CRM',
     'summary': 'Sincronización BO OulaLab <-> Odoo 19 con Bandeja de Revisión Previa (Staging), Validación de Incongruencias y Exportación de Disponibilidad/Reservas por Ubicación Física',
     'description': '''
