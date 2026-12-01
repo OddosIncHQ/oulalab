@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_oulalab_investor_dashboard_form" model="ir.ui.view">
+        <field name="name">oulalab.investor.dashboard.form</field>
+        <field name="model">oulalab.investor.dashboard</field>
+        <field name="arch" type="xml">
+            <form string="Investor Dashboard">
+                <header>
+                    <button name="action_refresh_dashboard" type="object" string="Recalcular en Vivo" class="btn-primary"/>
+                </header>
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="name"/>
+                        </group>
+                        <group>
+                            <field name="report_date"/>
+                        </group>
+                    </group>
+                    <notebook>
+                        <page string="Investor Dashboard">
+                            <field name="dashboard_html" nolabel="1"/>
+                        </page>
+                        <page string="Targets y Parámetros P&amp;L">
+                            <group>
+                                <group string="Metas (Targets)">
+                                    <field name="target_active_subs"/>
+                                    <field name="target_arpu"/>
+                                    <field name="target_tcd"/>
+                                    <field name="target_churn_rate"/>
+                                    <field name="target_revenue_churn"/>
+                                    <field name="target_ltv_cac"/>
+                                    <field name="projection_months"/>
+                                </group>
+                                <group string="Parámetros Unit Economics">
+                                    <field name="cac_manual"/>
+                                    <field name="cli_per_garment"/>
+                                </group>
+                            </group>
+                            <group string="P&amp;L — Mes en Reporte vs. Año Estimado">
+                                <group string="Mes en Reporte">
+                                    <field name="pl_inventory_cost_month"/>
+                                    <field name="pl_garment_sales_month"/>
+                                    <field name="pl_software_dev_month"/>
+                                    <field name="pl_logistics_ops_month"/>
+                                    <field name="pl_opex_month"/>
+                                </group>
+                                <group string="Año (Estimado)">
+                                    <field name="pl_inventory_cost_year"/>
+                                    <field name="pl_garment_sales_year"/>
+                                    <field name="pl_software_dev_year"/>
+                                    <field name="pl_logistics_ops_year"/>
+                                    <field name="pl_opex_year"/>
+                                </group>
+                            </group>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_oulalab_investor_dashboard_list" model="ir.ui.view">
+        <field name="name">oulalab.investor.dashboard.list</field>
+        <field name="model">oulalab.investor.dashboard</field>
+        <field name="arch" type="xml">
+            <list string="Investor Dashboards">
+                <field name="name"/>
+                <field name="report_date"/>
+                <field name="active_subs_count"/>
+                <field name="arpu_actual"/>
+                <field name="churn_rate_actual"/>
+                <field name="total_garments"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_oulalab_investor_dashboard" model="ir.actions.act_window">
+        <field name="name">Investor Dashboard</field>
+        <field name="res_model">oulalab.investor.dashboard</field>
+        <field name="view_mode">list,form</field>
+    </record>
+
+    <menuitem id="menu_oulalab_investor_dashboard"
+              name="Investor Dashboard"
+              parent="spreadsheet_dashboard.spreadsheet_dashboard_menu_root"
+              action="action_oulalab_investor_dashboard"
+              sequence="5"/>
+</odoo>
