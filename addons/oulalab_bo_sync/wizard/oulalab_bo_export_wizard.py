@@ -5,6 +5,8 @@ import re
 from odoo import fields, models
 from odoo.exceptions import UserError
 
+UNIT_SUFFIX_RE = re.compile(r'-\d{4,6}$')
+
 
 def _slugify(text):
     if not text:
@@ -40,16 +42,14 @@ class OulalabBoExportWizard(models.TransientModel):
 
     def _get_grouped_bo_products(self):
         Product = self.env['product.product']
+        ProductTmpl = self.env['product.template']
         domain = [('active', '=', True), ('rent_ok', '=', True), ('default_code', '!=', False)]
 
         all_units = Product.search(domain, order='default_code asc, id asc')
         grouped = {}
         for unit in all_units:
             tmpl = unit.product_tmpl_id
-            bo_sku = (
-                (tmpl.x_bo_sku if 'x_bo_sku' in tmpl._fields else '')
-                or re.sub(r'-\d{5}$', '', (unit.default_code or ''))
-            ).strip()
+            bo_sku, _ = ProductTmpl._extract_bo_variant_sku_and_size(tmpl)
             if not bo_sku:
                 continue
             grouped.setdefault(bo_sku, self.env['product.product'].browse())
@@ -57,18 +57,20 @@ class OulalabBoExportWizard(models.TransientModel):
         return grouped
 
     def _build_inventory_import_csv(self):
-        stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
-        avail_locs = stock_cfg.get_available_locations_tree()
-        fleet_locs = stock_cfg.get_fleet_locations_tree()
-        Quant = self.env['stock.quant']
+        ProductTmpl = self.env['product.template']
         MoveLine = self.env['stock.move.line']
+        avail_locs, reserved_locs = ProductTmpl._get_bo_rental_locations()
 
         grouped = self._get_grouped_bo_products()
         output = io.StringIO()
-        writer = csv.writer(output)
+        writer = csv.writer(output, lineterminator='\n')
         writer.writerow(['sku', 'garment_name', 'variant_title', 'stocked', 'reserved', 'in_stock'])
 
         exported_rows = 0
+        total_stocked = 0
+        total_reserved = 0
+        total_in_stock = 0
+
         for bo_sku in sorted(grouped.keys()):
             units = grouped[bo_sku]
             tmpls = units.mapped('product_tmpl_id')
@@ -82,44 +84,66 @@ class OulalabBoExportWizard(models.TransientModel):
                 if not tmpl_changed and not move_changed:
                     continue
 
-            fleet_quants = Quant.search([
-                ('product_id', 'in', units.ids),
-                ('location_id', 'in', fleet_locs.ids),
-            ])
-            avail_quants = Quant.search([
-                ('product_id', 'in', units.ids),
-                ('location_id', 'in', avail_locs.ids),
-            ])
+            in_stock_qty = 0
+            reserved_qty = 0
 
-            stocked_qty = int(round(sum(max(0.0, q.quantity) for q in fleet_quants)))
-            in_stock_qty = int(round(sum(max(0.0, q.quantity - q.reserved_quantity) for q in avail_quants)))
-            if in_stock_qty > stocked_qty:
-                stocked_qty = in_stock_qty
-            reserved_qty = max(0, stocked_qty - in_stock_qty)
+            for tmpl in tmpls:
+                unit_state, primary_loc, status_label = tmpl._evaluate_unit_bo_availability(
+                    avail_locs=avail_locs,
+                    reserved_locs=reserved_locs,
+                )
+                if unit_state == 'in_stock':
+                    in_stock_qty += 1
+                elif unit_state == 'reserved':
+                    reserved_qty += 1
 
+                if unit_state in ('in_stock', 'reserved'):
+                    upd_vals = {}
+                    if 'x_bo_operational_status' in tmpl._fields and tmpl.x_bo_operational_status != status_label:
+                        upd_vals['x_bo_operational_status'] = status_label
+                    if 'x_studio_estado_operativo_bo' in tmpl._fields and tmpl.x_studio_estado_operativo_bo != status_label:
+                        upd_vals['x_studio_estado_operativo_bo'] = status_label
+                    if primary_loc and 'x_studio_ubicacion_actual_1' in tmpl._fields and tmpl.x_studio_ubicacion_actual_1 != primary_loc:
+                        upd_vals['x_studio_ubicacion_actual_1'] = primary_loc.id
+                    if upd_vals:
+                        tmpl.with_context(skip_bo_outbound=True).write(upd_vals)
+
+            stocked_qty = in_stock_qty + reserved_qty
             if not self.include_zero_stock and stocked_qty == 0:
                 continue
 
             rep = tmpls[0]
+            _, parsed_size = ProductTmpl._extract_bo_variant_sku_and_size(rep)
             garment_name = (
-                (rep.x_studio_descripcion if 'x_studio_descripcion' in rep._fields else '')
+                (rep.x_studio_bo_prenda if 'x_studio_bo_prenda' in rep._fields else '')
+                or (rep.x_studio_descripcion if 'x_studio_descripcion' in rep._fields else '')
+                or re.sub(r'\s+(XXS|XS|S|M|L|XL|XXL|XSML|SML|MDM|LRG|XLRG|T\d+|Talla\s+\S+)\s*$', '', rep.name or '', flags=re.I).strip()
                 or rep.name
                 or bo_sku
             ).strip()
             variant_title = (
-                (rep.x_studio_talla if 'x_studio_talla' in rep._fields else '')
+                parsed_size
                 or (bo_sku.split('-')[-1] if '-' in bo_sku else 'UNQ')
             ).strip()
 
             writer.writerow([bo_sku, garment_name, variant_title, stocked_qty, reserved_qty, in_stock_qty])
             exported_rows += 1
+            total_stocked += stocked_qty
+            total_reserved += reserved_qty
+            total_in_stock += in_stock_qty
 
-        return output.getvalue(), exported_rows
+        stats = {
+            'rows': exported_rows,
+            'stocked': total_stocked,
+            'reserved': total_reserved,
+            'in_stock': total_in_stock,
+        }
+        return output.getvalue(), stats
 
     def _build_product_bulk_import_csv(self):
         grouped = self._get_grouped_bo_products()
         output = io.StringIO()
-        writer = csv.writer(output)
+        writer = csv.writer(output, lineterminator='\n')
         writer.writerow([
             'sku', 'name', 'brand', 'color', 'season', 'occasion',
             'sizeGuide', 'category', 'subcategory', 'tags', 'details',
@@ -203,18 +227,26 @@ class OulalabBoExportWizard(models.TransientModel):
         self.ensure_one()
         today_str = fields.Date.context_today(self).strftime('%Y-%m-%d')
         if self.export_type == 'inventory_import':
-            csv_text, count = self._build_inventory_import_csv()
+            csv_text, stats = self._build_inventory_import_csv()
             fname = f"inventory-import-{today_str}.csv"
+            summary = (
+                f"Planilla generada: {fname}\n"
+                f"SKUs consolidados: {stats['rows']} | "
+                f"Stocked: {stats['stocked']} | "
+                f"Disponibles (Bod Shw Rm): {stats['in_stock']} | "
+                f"Reservados (OPR/Alquileres): {stats['reserved']}"
+            )
         elif self.export_type == 'product_bulk_import':
             csv_text, count = self._build_product_bulk_import_csv()
             fname = f"product-bulk-import-{today_str}.csv"
+            summary = f"Planilla generada con éxito: {fname} ({count} SKUs consolidados listos para importar en bo.oulalab.com)."
         else:
             raise UserError('Tipo de exportación no soportado.')
 
         self.write({
             'csv_data': base64.b64encode(csv_text.encode('utf-8-sig')),
             'file_name': fname,
-            'summary_text': f"Planilla generada con éxito: {fname} ({count} SKUs consolidados listos para importar en bo.oulalab.com).",
+            'summary_text': summary,
         })
 
         return {
