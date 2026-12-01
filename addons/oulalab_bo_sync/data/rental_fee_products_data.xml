@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data noupdate="1">
+        <record id="product_rental_fee_late" model="product.template">
+            <field name="name">Multa por Atraso en Devolución</field>
+            <field name="default_code">FEE-LATE</field>
+            <field name="type">service</field>
+            <field name="sale_ok" eval="True"/>
+            <field name="purchase_ok" eval="False"/>
+            <field name="rent_ok" eval="False"/>
+            <field name="invoice_policy">order</field>
+            <field name="list_price">0.0</field>
+            <field name="description_sale">Cargo por atraso en la devolución de prendas arrendadas.</field>
+        </record>
+
+        <record id="product_rental_fee_repair" model="product.template">
+            <field name="name">Cargo por Arreglo / Deterioro de Prenda</field>
+            <field name="default_code">FEE-REPAIR</field>
+            <field name="type">service</field>
+            <field name="sale_ok" eval="True"/>
+            <field name="purchase_ok" eval="False"/>
+            <field name="rent_ok" eval="False"/>
+            <field name="invoice_policy">order</field>
+            <field name="list_price">0.0</field>
+            <field name="description_sale">Cargo por reparación o deterioro menor de prenda en arriendo.</field>
+        </record>
+
+        <record id="product_rental_fee_laundry" model="product.template">
+            <field name="name">Cargo por Lavandería Especial / Desmanchado</field>
+            <field name="default_code">FEE-LAUNDRY</field>
+            <field name="type">service</field>
+            <field name="sale_ok" eval="True"/>
+            <field name="purchase_ok" eval="False"/>
+            <field name="rent_ok" eval="False"/>
+            <field name="invoice_policy">order</field>
+            <field name="list_price">0.0</field>
+            <field name="description_sale">Cargo por tratamiento de manchas o tintorería especial fuera de uso normal.</field>
+        </record>
+
+        <record id="product_rental_fee_replace" model="product.template">
+            <field name="name">Cargo por Reposición / Pérdida de Prenda</field>
+            <field name="default_code">FEE-REPLACE</field>
+            <field name="type">service</field>
+            <field name="sale_ok" eval="True"/>
+            <field name="purchase_ok" eval="False"/>
+            <field name="rent_ok" eval="False"/>
+            <field name="invoice_policy">order</field>
+            <field name="list_price">0.0</field>
+            <field name="description_sale">Cargo por reposición total, daño irreparable o pérdida de prenda arrendada.</field>
+        </record>
+    </data>
+</odoo>
