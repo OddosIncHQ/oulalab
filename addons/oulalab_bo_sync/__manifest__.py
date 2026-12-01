@@ -1,13 +1,14 @@
 {
     'name': 'OulaLab BackOffice CSV & Webhook Sync',
-    'version': '19.0.16.4.4',
+    'version': '19.0.16.4.5',
     'category': 'Sales/CRM',
-    'summary': 'Sincronización BO OulaLab <-> Odoo 19 con Bandeja de Revisión Previa (Staging), Validación de Incongruencias y Exportación de Disponibilidad/Reservas por Ubicación Física',
+    'summary': 'Sincronización BO OulaLab <-> Odoo 19 con Bandeja de Revisión Previa (Staging), Validación de Incongruencias, Exportación de Disponibilidad/Reservas y Operaciones Diarias TCN/BTL',
     'description': '''
 Módulo de integración para Odoo 19 Enterprise donde el BackOffice (BO) de OulaLab sincroniza datos (vía CSV/XLSX o Webhook)
 con Bandeja de Revisión Previa (Staging), motor de validaciones e incongruencias, conciliación tributaria SII/MP y exportación
 de disponibilidad/reservas de prendas individuales en base a su ubicación física real (Bod Shw Rm vs OPR/Alquileres).
-Protege fechas de suscripción existentes en Odoo y filtra pagos de ajuste/no reales del BO.
+Protege fechas de suscripción existentes en Odoo, filtra pagos de ajuste/no reales del BO e incorpora vistas operativas
+separadas para TCN y BTL con estados de color, Gantt, Mapa con rutas y agenda diaria.
     ''',
     'author': 'OulaLab Tech',
     'website': 'https://www.oulalab.com',
@@ -24,6 +25,8 @@ Protege fechas de suscripción existentes en Odoo y filtra pagos de ajuste/no re
         'sale_subscription',
         'sale_renting',
         'sale_renting_crm',
+        'web_gantt',
+        'web_map',
     ],
     'data': [
         'security/ir.model.access.csv',
@@ -39,6 +42,7 @@ Protege fechas de suscripción existentes en Odoo y filtra pagos de ajuste/no re
         'views/product_template_views.xml',
         'views/sale_order_views.xml',
         'views/account_move_views.xml',
+        'views/rental_operations_views.xml',
         'wizard/oulalab_bo_import_wizard_views.xml',
         'wizard/oulalab_bo_export_wizard_views.xml',
         'views/menu_views.xml',
