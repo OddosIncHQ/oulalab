@@ -10,5 +10,15 @@
             <field name="interval_type">minutes</field>
             <field name="active">True</field>
         </record>
+
+        <record id="ir_cron_oulalab_cleanup_stale_rental_ops" model="ir.cron">
+            <field name="name">OulaLab: Limpiar Operaciones Residuales y Sincronizar Entregados</field>
+            <field name="model_id" ref="sale.model_sale_order"/>
+            <field name="state">code</field>
+            <field name="code">model.cron_cleanup_stale_rental_operations()</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">days</field>
+            <field name="active">True</field>
+        </record>
     </data>
 </odoo>
