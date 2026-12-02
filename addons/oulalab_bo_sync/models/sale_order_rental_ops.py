@@ -9,6 +9,7 @@ class SaleOrderRentalOps(models.Model):
         [
             ('tcn', 'The Collection (TCN)'),
             ('btl', 'Book The Look (BTL)'),
+            ('other', 'Otra Línea'),
         ],
         string='Línea de Negocio',
         compute='_compute_x_rental_ops',
@@ -57,14 +58,23 @@ class SaleOrderRentalOps(models.Model):
     def _compute_x_rental_ops(self):
         today = fields.Date.context_today(self)
         for order in self:
-            # 1. Clasificación de línea de negocio (TCN vs BTL)
-            ciclo = (getattr(order, 'x_studio_ciclo', '') or '').upper()
-            channel = (order.x_bo_channel or order.bo_channel or '').lower()
-            name_up = (order.name or '').upper()
-            if 'BTL' in name_up or ciclo == 'BLT' or 'btl' in channel:
+            # 1. Clasificación estricta de línea de negocio (sin asumir TCN por descarte)
+            ciclo = (getattr(order, 'x_studio_ciclo', '') or '').strip().upper()
+            channel = (order.x_bo_channel or order.bo_channel or '').strip().lower()
+            name_up = (order.name or '').strip().upper()
+            has_sub = bool(getattr(order, 'x_studio_suscripcion_id', False))
+
+            if name_up.startswith('BTL-') or ciclo == 'BLT' or 'btl' in channel:
                 order.x_rental_business_line = 'btl'
-            else:
+            elif (
+                has_sub
+                or 'subscription' in channel
+                or ciclo in ('ORDEN INICIAL', 'SWAP')
+                or name_up.startswith('RO-')
+            ):
                 order.x_rental_business_line = 'tcn'
+            else:
+                order.x_rental_business_line = 'other'
 
             # 2. Estados terminales / borrador
             if order.state == 'cancel' or order.rental_status == 'cancel':
@@ -166,6 +176,60 @@ class SaleOrderRentalOps(models.Model):
             order.x_rental_op_status = status
             order.x_rental_today_task = next_task
 
+    # -------------------------------------------------------------------------
+    # BLOQUEO DE FACTURACIÓN Y BORRADORES EN ÓRDENES CUBIERTAS POR SUSCRIPCIÓN
+    # -------------------------------------------------------------------------
+    def _is_subscription_covered_rental(self):
+        """
+        True solo para órdenes de alquiler cubiertas por suscripción (OULAPLAN-*).
+        Excluye los contratos OULAPLAN-* (is_subscription=True), BTL y cualquier línea nueva ('other').
+        """
+        self.ensure_one()
+        if not self.is_rental_order or self.is_subscription:
+            return False
+        has_sub = bool(getattr(self, 'x_studio_suscripcion_id', False))
+        ciclo = (getattr(self, 'x_studio_ciclo', '') or '').strip().upper()
+        is_tcn_cycle = self.x_rental_business_line == 'tcn' and ciclo in ('ORDEN INICIAL', 'SWAP')
+        return has_sub or is_tcn_cycle
+
+    @api.depends('order_line.invoice_status', 'x_rental_business_line')
+    def _compute_invoice_status(self):
+        super()._compute_invoice_status()
+        for order in self:
+            if order._is_subscription_covered_rental():
+                extra_to_invoice = order.order_line.filtered(
+                    lambda l: not l.display_type
+                    and not l.is_rental
+                    and l.price_unit > 0
+                    and l.invoice_status == 'to invoice'
+                )
+                if not extra_to_invoice and order.invoice_status == 'to invoice':
+                    order.invoice_status = 'no'
+
+    def _get_invoiceable_lines(self, final=False):
+        """Excluye líneas de arriendo cubiertas por suscripción para que nunca sean facturables."""
+        lines = super()._get_invoiceable_lines(final=final)
+        return lines.filtered(
+            lambda l: not (l.order_id._is_subscription_covered_rental() and l.is_rental)
+        )
+
+    def _create_invoices(self, grouped=False, final=False, date=None):
+        """
+        Impide la creación de borradores de factura en órdenes cubiertas por suscripción,
+        salvo que tengan un cargo extra real (ej. compra de prenda o multa con precio > 0).
+        """
+        allowed_orders = self.filtered(
+            lambda o: not o._is_subscription_covered_rental()
+            or bool(o.order_line.filtered(
+                lambda l: not l.display_type and not l.is_rental and l.price_unit > 0
+            ))
+        )
+        if not allowed_orders:
+            return self.env['account.move']
+        return super(SaleOrderRentalOps, allowed_orders)._create_invoices(
+            grouped=grouped, final=final, date=date
+        )
+
     def _sync_rental_delivered_quantities(self):
         """Sincroniza qty_delivered ('Entregado') cuando el despacho a Alquileres está validado o ya tiene Devuelto > 0."""
         for order in self.filtered(lambda o: o.is_rental_order and o.state == 'sale'):
@@ -189,7 +253,7 @@ class SaleOrderRentalOps(models.Model):
         1. Cancela traslados abiertos en órdenes ya canceladas o devueltas cuyas prendas
            ya están físicamente de vuelta en Bod Shw Rm o asignadas a una orden posterior.
         2. Sincroniza qty_delivered ('Entregado') en todas las órdenes de alquiler activas/devueltas.
-        3. Recalcula el estado operativo (x_rental_op_status) en todas las órdenes de alquiler.
+        3. Recalcula el estado operativo (x_rental_op_status) y el estado de facturación en todas las órdenes.
         """
         ProductTmpl = self.env['product.template']
         avail_locs, _ = ProductTmpl._get_bo_rental_locations()
@@ -251,8 +315,38 @@ class SaleOrderRentalOps(models.Model):
         ])
         rental_orders._sync_rental_delivered_quantities()
 
-        # D. Recalcular estado operativo en todas las órdenes de alquiler
-        self.search([('is_rental_order', '=', True)])._compute_x_rental_ops()
+        # D. Recalcular estado operativo y estado de facturación en todas las órdenes de alquiler
+        all_rentals = self.search([('is_rental_order', '=', True)])
+        all_rentals._compute_x_rental_ops()
+        all_rentals.order_line._compute_qty_to_invoice()
+        all_rentals.order_line._compute_invoice_status()
+        all_rentals._compute_invoice_status()
+
+
+class SaleOrderLineRentalOps(models.Model):
+    _inherit = 'sale.order.line'
+
+    def _is_covered_subscription_rental_line(self):
+        self.ensure_one()
+        return bool(
+            self.order_id
+            and self.order_id._is_subscription_covered_rental()
+            and self.is_rental
+        )
+
+    @api.depends('order_id.x_rental_business_line')
+    def _compute_qty_to_invoice(self):
+        super()._compute_qty_to_invoice()
+        for line in self:
+            if line._is_covered_subscription_rental_line():
+                line.qty_to_invoice = 0.0
+
+    @api.depends('order_id.x_rental_business_line')
+    def _compute_invoice_status(self):
+        super()._compute_invoice_status()
+        for line in self:
+            if line._is_covered_subscription_rental_line() and line.invoice_status == 'to invoice':
+                line.invoice_status = 'no'
 
 
 class StockPickingRentalOps(models.Model):
