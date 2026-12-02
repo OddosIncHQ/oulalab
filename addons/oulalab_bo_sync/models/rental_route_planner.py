@@ -15,25 +15,52 @@ def _haversine_km(lat1, lon1, lat2, lon2):
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
+def _satisfies_precedence(seq):
+    pos = {s['stop_key']: idx for idx, s in enumerate(seq)}
+    for s in seq:
+        after_key = s.get('must_precede_key')
+        if after_key and after_key in pos and pos[s['stop_key']] > pos[after_key]:
+            return False
+    return True
+
+
 def _solve_tsp_roundtrip(hub, stops):
-    """Ordena las paradas con Vecino Más Cercano + mejora 2-opt (ida y vuelta al Hub)."""
+    """Ordena paradas (ida y vuelta al Hub) con Vecino Más Cercano + 2-opt respetando precedencias."""
     if len(stops) <= 1:
         return stops
+
+    blocked_by = {}
+    for s in stops:
+        if s.get('must_precede_key'):
+            blocked_by.setdefault(s['must_precede_key'], set()).add(s['stop_key'])
+
     unvisited = list(stops)
+    visited_keys = set()
     route = []
     curr_lat, curr_lng = hub['lat'], hub['lng']
+
     while unvisited:
+        eligible = [
+            i for i, s in enumerate(unvisited)
+            if blocked_by.get(s['stop_key'], set()).issubset(visited_keys)
+        ]
+        if not eligible:
+            eligible = list(range(len(unvisited)))
         best_i = min(
-            range(len(unvisited)),
+            eligible,
             key=lambda i: _haversine_km(curr_lat, curr_lng, unvisited[i]['lat'], unvisited[i]['lng']),
         )
         nxt = unvisited.pop(best_i)
         route.append(nxt)
+        visited_keys.add(nxt['stop_key'])
         curr_lat, curr_lng = nxt['lat'], nxt['lng']
 
     def _total_dist(seq):
         pts = [hub] + seq + [hub]
-        return sum(_haversine_km(pts[i]['lat'], pts[i]['lng'], pts[i + 1]['lat'], pts[i + 1]['lng']) for i in range(len(pts) - 1))
+        return sum(
+            _haversine_km(pts[i]['lat'], pts[i]['lng'], pts[i + 1]['lat'], pts[i + 1]['lng'])
+            for i in range(len(pts) - 1)
+        )
 
     improved = True
     while improved:
@@ -42,6 +69,8 @@ def _solve_tsp_roundtrip(hub, stops):
         for i in range(len(route) - 1):
             for j in range(i + 1, len(route)):
                 cand = route[:i] + route[i:j + 1][::-1] + route[j + 1:]
+                if not _satisfies_precedence(cand):
+                    continue
                 d = _total_dist(cand)
                 if d + 1e-6 < best_d:
                     route = cand
@@ -194,83 +223,86 @@ class SaleOrderRoutePlanner(models.Model):
     @api.model
     def compute_optimal_rental_route(self, hub, stops):
         """
-        Calcula la ruta óptima (ida y vuelta desde/hacia el Hub) para los checkboxes seleccionados.
-        - Hasta 11 paradas + Hub: usa Mapbox Optimization API v1 (tiempos reales de conducción).
-        - Entre 12 y 23 paradas + Hub: ordena con TSP 2-opt y traza geometría vial con Mapbox Directions API.
-        - Siempre entrega el enlace listo para abrir en Google Maps en el orden óptimo.
+        Calcula la ruta óptima (ida y vuelta al Hub) considerando tráfico en vivo (mapbox/driving-traffic).
+        Soporta paradas combinadas ('both') o separadas ('pickup' / 'delivery') con restricción de precedencia.
         """
         if not hub or not hub.get('lat') or not hub.get('lng'):
             return {'error': 'La Oficina Central / Bodega no tiene coordenadas geolocalizadas.'}
         if not stops:
-            return {'error': 'Selecciona al menos una clienta con coordenadas válidas.'}
+            return {'error': 'Selecciona al menos una parada con coordenadas válidas.'}
 
         icp = self.env['ir.config_parameter'].sudo()
         token = icp.get_param('web_map.token_map_box') or ''
 
+        has_precedence = any(s.get('must_precede_key') for s in stops)
         ordered_stops = _solve_tsp_roundtrip(hub, stops)
         geometry = None
         distance_km = 0.0
         duration_min = 0.0
         engine = 'local'
 
-        if token and len(stops) <= 11:
-            # Mapbox Optimization API v1 (máximo 12 coordenadas contando el Hub)
+        # 1. Mapbox Optimization API con tráfico (solo si <= 11 paradas y sin restricciones de precedencia)
+        if token and len(stops) <= 11 and not has_precedence:
             all_pts = [hub] + stops
             coord_str = ';'.join(f"{p['lng']},{p['lat']}" for p in all_pts)
-            url = (
-                f"https://api.mapbox.com/optimized-trips/v1/mapbox/driving/{coord_str}"
-                f"?source=first&roundtrip=true&geometries=geojson&overview=full&access_token={token}"
-            )
-            try:
-                with urllib.request.urlopen(url, timeout=15) as resp:
-                    data = json.loads(resp.read().decode('utf-8'))
-                if data.get('code') == 'Ok' and data.get('trips'):
-                    trip = data['trips'][0]
-                    geometry = trip.get('geometry')
-                    distance_km = round((trip.get('distance') or 0.0) / 1000.0, 1)
-                    duration_min = round((trip.get('duration') or 0.0) / 60.0)
-                    waypoints = data.get('waypoints', [])
-                    # Reconstruir orden de paradas según waypoint_index (saltando índice 0 = Hub)
-                    indexed = []
-                    for orig_idx, wp in enumerate(waypoints):
-                        if orig_idx == 0:
-                            continue
-                        indexed.append((wp.get('waypoint_index', orig_idx), stops[orig_idx - 1]))
-                    indexed.sort(key=lambda x: x[0])
-                    ordered_stops = [item[1] for item in indexed]
-                    engine = 'mapbox_optimization'
-            except Exception:
-                pass
+            for profile in ('driving-traffic', 'driving'):
+                url = (
+                    f"https://api.mapbox.com/optimized-trips/v1/mapbox/{profile}/{coord_str}"
+                    f"?source=first&roundtrip=true&geometries=geojson&overview=full&access_token={token}"
+                )
+                try:
+                    with urllib.request.urlopen(url, timeout=15) as resp:
+                        data = json.loads(resp.read().decode('utf-8'))
+                    if data.get('code') == 'Ok' and data.get('trips'):
+                        trip = data['trips'][0]
+                        geometry = trip.get('geometry')
+                        distance_km = round((trip.get('distance') or 0.0) / 1000.0, 1)
+                        duration_min = round((trip.get('duration') or 0.0) / 60.0)
+                        waypoints = data.get('waypoints', [])
+                        indexed = [
+                            (wp.get('waypoint_index', orig_idx), stops[orig_idx - 1])
+                            for orig_idx, wp in enumerate(waypoints) if orig_idx > 0
+                        ]
+                        indexed.sort(key=lambda x: x[0])
+                        ordered_stops = [item[1] for item in indexed]
+                        engine = f'mapbox_optimization_{profile}'
+                        break
+                except Exception:
+                    continue
 
+        # 2. Mapbox Directions API con tráfico (para 12-23 paradas o cuando hay precedencia Retiro/Entrega)
         if not geometry and token and len(ordered_stops) <= 23:
-            # Mapbox Directions API (hasta 25 coordenadas: Hub + 23 paradas + Hub)
             all_pts = [hub] + ordered_stops + [hub]
             coord_str = ';'.join(f"{p['lng']},{p['lat']}" for p in all_pts)
-            url = (
-                f"https://api.mapbox.com/directions/v5/mapbox/driving/{coord_str}"
-                f"?geometries=geojson&overview=full&access_token={token}"
-            )
-            try:
-                with urllib.request.urlopen(url, timeout=15) as resp:
-                    data = json.loads(resp.read().decode('utf-8'))
-                if data.get('code') == 'Ok' and data.get('routes'):
-                    route = data['routes'][0]
-                    geometry = route.get('geometry')
-                    distance_km = round((route.get('distance') or 0.0) / 1000.0, 1)
-                    duration_min = round((route.get('duration') or 0.0) / 60.0)
-                    engine = 'mapbox_directions'
-            except Exception:
-                pass
+            for profile in ('driving-traffic', 'driving'):
+                url = (
+                    f"https://api.mapbox.com/directions/v5/mapbox/{profile}/{coord_str}"
+                    f"?geometries=geojson&overview=full&access_token={token}"
+                )
+                try:
+                    with urllib.request.urlopen(url, timeout=15) as resp:
+                        data = json.loads(resp.read().decode('utf-8'))
+                    if data.get('code') == 'Ok' and data.get('routes'):
+                        route = data['routes'][0]
+                        geometry = route.get('geometry')
+                        distance_km = round((route.get('distance') or 0.0) / 1000.0, 1)
+                        duration_min = round((route.get('duration') or 0.0) / 60.0)
+                        engine = f'mapbox_directions_{profile}'
+                        break
+                except Exception:
+                    continue
 
         if not geometry:
-            # Respaldo sin token: línea recta entre puntos ordenados
             pts = [hub] + ordered_stops + [hub]
             geometry = {
                 'type': 'LineString',
                 'coordinates': [[p['lng'], p['lat']] for p in pts],
             }
             distance_km = round(
-                sum(_haversine_km(pts[i]['lat'], pts[i]['lng'], pts[i + 1]['lat'], pts[i + 1]['lng']) for i in range(len(pts) - 1)),
+                sum(
+                    _haversine_km(pts[i]['lat'], pts[i]['lng'], pts[i + 1]['lat'], pts[i + 1]['lng'])
+                    for i in range(len(pts) - 1)
+                ),
                 1,
             )
             duration_min = round(distance_km * 2.5)
@@ -286,7 +318,7 @@ class SaleOrderRoutePlanner(models.Model):
         )
 
         return {
-            'ordered_partner_ids': [s['partner_id'] for s in ordered_stops],
+            'ordered_stop_keys': [s['stop_key'] for s in ordered_stops],
             'geometry': geometry,
             'distance_km': distance_km,
             'duration_min': duration_min,
