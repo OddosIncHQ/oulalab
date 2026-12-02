@@ -7,7 +7,7 @@
                 <div class="d-flex align-items-center gap-2">
                     <h4 class="mb-0 fw-bold" style="color:#714B67;">Planificador de Rutas — Entregas y Retiros</h4>
                     <span class="badge text-bg-secondary">
-                        <t t-esc="state.selectedIds.size"/> seleccionadas
+                        <t t-esc="selectedStopsCount"/> parada(s)
                     </span>
                 </div>
                 <div class="d-flex flex-wrap align-items-center gap-2">
@@ -24,22 +24,20 @@
                 </div>
             </div>
 
-            <!-- Cuerpo dividido: Sidebar izquierdo + Mapa derecho -->
+            <!-- Cuerpo dividido -->
             <div class="d-flex flex-grow-1 overflow-hidden" style="min-height:0;">
-                <!-- Panel Izquierdo -->
-                <div class="d-flex flex-column border-end bg-white" style="width:390px;min-width:340px;">
-                    <!-- Botones de Ruta -->
+                <div class="d-flex flex-column border-end bg-white" style="width:400px;min-width:340px;">
                     <div class="p-2 border-bottom d-flex flex-column gap-2 bg-light">
                         <div class="d-flex gap-2">
                             <button class="btn btn-primary btn-sm flex-grow-1"
-                                    t-att-disabled="state.routing or state.selectedIds.size === 0"
+                                    t-att-disabled="state.routing or selectedStopsCount === 0"
                                     t-on-click="onOptimizeRoute">
                                 <i class="fa fa-road me-1"/>
                                 <t t-if="state.routing">Calculando...</t>
-                                <t t-else="">Trazar Ruta Óptima (Mapbox)</t>
+                                <t t-else="">Ruta Óptima (Tráfico Mapbox)</t>
                             </button>
                             <button class="btn btn-outline-primary btn-sm"
-                                    t-att-disabled="state.selectedIds.size === 0"
+                                    t-att-disabled="selectedStopsCount === 0"
                                     t-on-click="onOpenGoogleMaps"
                                     title="Abrir ruta óptima en Google Maps">
                                 <i class="fa fa-map-marker me-1"/> Google Maps
@@ -47,15 +45,14 @@
                         </div>
                         <div t-if="state.routeSummary" class="alert alert-success py-1 px-2 mb-0 d-flex justify-content-between align-items-center small">
                             <span>
-                                <b><t t-esc="state.routeSummary.distance_km"/> km</b> · ~<b><t t-esc="state.routeSummary.duration_min"/> min</b> (ida y vuelta)
+                                <b><t t-esc="state.routeSummary.distance_km"/> km</b> · ~<b><t t-esc="state.routeSummary.duration_min"/> min</b> (con tráfico)
                             </span>
                             <button class="btn btn-link btn-sm p-0 text-decoration-none" t-on-click="clearSelection">Limpiar</button>
                         </div>
                     </div>
 
-                    <!-- Listado con Checkboxes -->
                     <div class="flex-grow-1 overflow-auto">
-                        <!-- Hub Fijo (Siempre visible y Checked = True) -->
+                        <!-- Hub Fijo -->
                         <div t-if="state.hub" class="p-2 border-bottom d-flex align-items-start gap-2" style="background:#f6f0f5;">
                             <input type="checkbox" class="form-check-input mt-1" checked="checked" disabled="disabled"/>
                             <div class="flex-grow-1">
@@ -72,25 +69,29 @@
                             </div>
                         </div>
 
-                        <!-- Clientas Activas (Checkbox inicial = False) -->
+                        <!-- Clientas Activas -->
                         <div t-if="state.loading" class="p-3 text-center text-muted">Cargando clientas...</div>
                         <div t-elif="state.clients.length === 0" class="p-3 text-center text-muted">
                             No hay clientas activas para este filtro.
                         </div>
                         <t t-foreach="state.clients" t-as="client" t-key="client.partner_id">
+                            <t t-set="sel" t-value="getClientSel(client)"/>
                             <div class="p-2 border-bottom d-flex align-items-start gap-2"
-                                 t-att-style="state.selectedIds.has(client.partner_id) ? 'background:#eef6ff;' : ''">
+                                 t-att-style="sel.selected ? 'background:#eef6ff;' : ''">
                                 <input type="checkbox"
                                        class="form-check-input mt-1"
-                                       t-att-checked="state.selectedIds.has(client.partner_id)"
+                                       t-att-checked="sel.selected"
                                        t-on-change="() => this.toggleClient(client)"/>
                                 <div class="flex-grow-1" style="min-width:0;">
-                                    <div class="d-flex justify-content-between align-items-center">
+                                    <div class="d-flex justify-content-between align-items-center gap-1">
                                         <span class="fw-bold text-truncate" t-esc="client.name"/>
-                                        <span t-if="stopSequenceMap[client.partner_id]"
-                                              class="badge rounded-pill text-bg-primary">
-                                            #<t t-esc="stopSequenceMap[client.partner_id]"/>
-                                        </span>
+                                        <div class="d-flex gap-1">
+                                            <t t-foreach="getSequenceBadgesForPartner(client.partner_id)" t-as="b" t-key="b.num">
+                                                <span class="badge rounded-pill text-bg-primary">
+                                                    #<t t-esc="b.num"/> <t t-esc="b.tag"/>
+                                                </span>
+                                            </t>
+                                        </div>
                                     </div>
                                     <small class="text-muted d-block text-truncate" t-esc="client.address"/>
 
@@ -102,7 +103,42 @@
                                         </button>
                                     </div>
 
-                                    <!-- Órdenes de Entrega -->
+                                    <!-- Control Mismo Viaje / Separar Retiro y Entrega -->
+                                    <div t-if="hasBothOps(client) and sel.selected" class="mt-1 p-1 rounded border bg-white small">
+                                        <label class="form-check d-flex align-items-center gap-1 mb-0">
+                                            <input type="checkbox" class="form-check-input m-0"
+                                                   t-att-checked="sel.sameTrip"
+                                                   t-on-change="() => this.toggleSameTrip(client)"/>
+                                            <span class="fw-semibold">Mismo viaje (Retiro + Entrega)</span>
+                                        </label>
+
+                                        <div t-if="!sel.sameTrip" class="mt-1 ps-2 border-start">
+                                            <div class="d-flex gap-3">
+                                                <label class="form-check d-flex align-items-center gap-1 mb-0">
+                                                    <input type="checkbox" class="form-check-input m-0"
+                                                           t-att-checked="sel.pickup"
+                                                           t-on-change="() => this.toggleSubOp(client, 'pickup')"/>
+                                                    <span>Retiro</span>
+                                                </label>
+                                                <label class="form-check d-flex align-items-center gap-1 mb-0">
+                                                    <input type="checkbox" class="form-check-input m-0"
+                                                           t-att-checked="sel.delivery"
+                                                           t-on-change="() => this.toggleSubOp(client, 'delivery')"/>
+                                                    <span>Entrega</span>
+                                                </label>
+                                            </div>
+                                            <div t-if="sel.pickup and sel.delivery" class="mt-1">
+                                                <select class="form-select form-select-sm py-0"
+                                                        t-att-value="sel.orderPolicy"
+                                                        t-on-change="(ev) => this.onOrderPolicyChange(client, ev)">
+                                                    <option value="pickup_first">Prioridad: Retiro antes que Entrega (Política)</option>
+                                                    <option value="delivery_first">Excepción: Entrega antes que Retiro</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Órdenes de Entrega y Retiro -->
                                     <div class="mt-1 d-flex flex-column gap-1">
                                         <t t-foreach="client.deliveries" t-as="o" t-key="o.id">
                                             <a href="#" class="badge text-bg-primary text-decoration-none text-start text-truncate"
@@ -110,14 +146,12 @@
                                                 🚚 Entrega: <t t-esc="o.name"/> · <t t-esc="o.status_label"/>
                                             </a>
                                         </t>
-                                        <!-- Órdenes de Retiro -->
                                         <t t-foreach="client.pickups" t-as="o" t-key="o.id">
                                             <a href="#" class="badge text-bg-danger text-decoration-none text-start text-truncate"
                                                t-on-click.prevent="() => this.openOrder(o.id)">
                                                 📦 Retiro: <t t-esc="o.name"/> · <t t-esc="o.task or o.status_label"/>
                                             </a>
                                         </t>
-                                        <!-- Otros arriendos activos -->
                                         <t t-foreach="client.other_active" t-as="o" t-key="o.id">
                                             <a href="#" class="badge text-bg-secondary text-decoration-none text-start text-truncate"
                                                t-on-click.prevent="() => this.openOrder(o.id)">
@@ -131,7 +165,7 @@
                     </div>
                 </div>
 
-                <!-- Mapa Mapbox / Leaflet -->
+                <!-- Mapa -->
                 <div class="flex-grow-1 position-relative">
                     <div t-ref="mapContainer" class="w-100 h-100"/>
                 </div>
