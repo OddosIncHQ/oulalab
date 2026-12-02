@@ -1,22 +1,24 @@
 {
     'name': 'OulaLab BackOffice CSV & Webhook Sync',
-    'version': '19.0.16.5.1',
+    'version': '19.0.16.5.2',
     'category': 'Sales/CRM',
-    'summary': 'Sincronización BO OulaLab <-> Odoo 19 con Staging, Disponibilidad Física, Operaciones TCN/BTL, Investor Dashboard y Auditoría Cross-Sistema',
+    'summary': 'Sincronización BO OulaLab <-> Odoo 19 con Staging, Operaciones TCN/BTL, Mapa de Rutas, Investor Dashboard y Auditoría Cross-Sistema',
     'description': '''
 Módulo de integración para Odoo 19 Enterprise donde el BackOffice (BO) de OulaLab sincroniza datos (vía CSV/XLSX o Webhook)
 con Bandeja de Revisión Previa (Staging), motor de validaciones e incongruencias, conciliación tributaria SII/MP y exportación
 de disponibilidad/reservas de prendas individuales en base a su ubicación física real (Bod Shw Rm vs OPR/Alquileres).
 Protege fechas de suscripción existentes en Odoo, filtra pagos de ajuste/no reales del BO, incorpora vistas operativas
-separadas para TCN y BTL con estados de color, Gantt, Mapa con rutas, agenda diaria, limpieza automática de operaciones
-residuales, bloqueo de facturación en arriendos cubiertos por suscripción, productos de tarifas/multas, autocompletado de
-metadatos de catálogo, Investor Dashboard conectado a Contabilidad y Auditoría Cross-Sistema (Odoo / BO / SII / Mercado Pago).
+separadas para TCN y BTL con estados de color, Gantt, Mapa interactivo con rutas óptimas (Mapbox/Google Maps) y Hub fijo,
+agenda diaria, limpieza automática de operaciones residuales, bloqueo de facturación en arriendos cubiertos por suscripción,
+productos de tarifas/multas, autocompletado de metadatos de catálogo, Investor Dashboard conectado a Contabilidad y
+Auditoría Cross-Sistema (Odoo / BO / SII / Mercado Pago).
     ''',
     'author': 'OulaLab Tech',
     'website': 'https://www.oulalab.com',
     'license': 'LGPL-3',
     'depends': [
         'base',
+        'base_geolocalize',
         'crm',
         'calendar',
         'appointment',
@@ -47,12 +49,19 @@ metadatos de catálogo, Investor Dashboard conectado a Contabilidad y Auditoría
         'views/sale_order_views.xml',
         'views/account_move_views.xml',
         'views/rental_operations_views.xml',
+        'views/rental_route_planner_views.xml',
         'views/investor_dashboard_views.xml',
         'views/audit_inconsistency_views.xml',
         'wizard/oulalab_bo_import_wizard_views.xml',
         'wizard/oulalab_bo_export_wizard_views.xml',
         'views/menu_views.xml',
     ],
+    'assets': {
+        'web.assets_backend': [
+            'oulalab_bo_sync/static/src/route_planner/route_planner.js',
+            'oulalab_bo_sync/static/src/route_planner/route_planner.xml',
+        ],
+    },
     'installable': True,
     'application': True,
 }
