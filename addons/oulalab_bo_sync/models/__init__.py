@@ -13,3 +13,4 @@ from . import bo_backfill_service
 from . import sale_order_rental_ops
 from . import investor_dashboard
 from . import audit_inconsistency
+from . import rental_route_planner
