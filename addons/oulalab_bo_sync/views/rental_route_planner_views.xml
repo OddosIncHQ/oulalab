@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="action_oulalab_rental_route_planner" model="ir.actions.client">
+        <field name="name">Planificador de Rutas (Entregas y Retiros)</field>
+        <field name="tag">oulalab_rental_route_planner</field>
+    </record>
+
+    <menuitem id="menu_oulalab_rental_route_planner"
+              name="Mapa de Rutas (Clientas)"
+              parent="sale_renting.rental_menu_root"
+              action="action_oulalab_rental_route_planner"
+              sequence="25"/>
+</odoo>
