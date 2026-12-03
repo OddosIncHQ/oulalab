@@ -14,3 +14,4 @@ from . import sale_order_rental_ops
 from . import investor_dashboard
 from . import audit_inconsistency
 from . import rental_route_planner
+from . import barcode_operator
