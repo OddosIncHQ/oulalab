@@ -329,13 +329,15 @@ class OulalabBarcodeOperator(models.AbstractModel):
             for mv in pk.move_ids.filtered(lambda m: m.state != 'cancel'):
                 qty_req = mv.product_uom_qty
                 qty_done = sum(mv.move_line_ids.mapped('quantity'))
+                curr_loc = getattr(mv.product_id.product_tmpl_id, 'x_studio_ubicacion_actual_1', False)
+                loc_label = curr_loc.complete_name if curr_loc else mv.location_id.complete_name
                 lines.append({
                     'move_id': mv.id,
                     'product_id': mv.product_id.id,
                     'sku': mv.product_id.default_code or '',
                     'barcode': mv.product_id.barcode or '',
                     'name': mv.product_id.name,
-                    'location': mv.location_id.name,
+                    'location': loc_label,
                     'qty_req': qty_req,
                     'qty_done': qty_done,
                     'done': qty_done >= qty_req,
