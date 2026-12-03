@@ -22,11 +22,11 @@
                 </div>
                 <button t-if="state.screen !== 'home' and hasCamera" class="btn btn-sm btn-warning fw-bold"
                         t-on-click="onScanCamera">
-                    <i class="fa fa-qrcode me-1"/> Cámara
+                    <i class="fa fa-qrcode me-1"/> Prenda
                 </button>
             </div>
 
-            <!-- PANTALLA PRINCIPAL (BOTONES GRANDES PARA OPERARIO) -->
+            <!-- PANTALLA PRINCIPAL -->
             <div t-if="state.screen === 'home'" class="p-3 d-flex flex-column gap-2 mx-auto w-100" style="max-width:560px;">
                 <button class="btn btn-lg text-white d-flex justify-content-between align-items-center py-3 shadow-sm"
                         style="background:#714B67;" t-on-click="() => this.openScreen('picking')">
@@ -59,7 +59,7 @@
                         style="background:#4b6584;" t-on-click="() => this.openScreen('internal_rack')">
                     <span class="text-start">
                         <i class="fa fa-exchange me-2"/><b>Transferencia Interna (Racks)</b>
-                        <small class="d-block opacity-75">Mover prendas de Rack X a Rack Y</small>
+                        <small class="d-block opacity-75">Escanear Origen/Destino y confirmar movimiento</small>
                     </span>
                     <i class="fa fa-chevron-right"/>
                 </button>
@@ -68,7 +68,7 @@
                         style="background:#017e84;" t-on-click="() => this.openScreen('inventory')">
                     <span class="text-start">
                         <i class="fa fa-barcode me-2"/><b>Realizar Inventario</b>
-                        <small class="d-block opacity-75">Deja qty = 1 sin serie en 1 ubicación</small>
+                        <small class="d-block opacity-75">Escanear lote y confirmar qty = 1 sin serie</small>
                     </span>
                     <i class="fa fa-chevron-right"/>
                 </button>
@@ -99,48 +99,191 @@
                 </button>
             </div>
 
-            <!-- PANTALLA: INVENTARIO RÁPIDO -->
+            <!-- PANTALLA: INVENTARIO RÁPIDO CON CONFIRMACIÓN -->
             <div t-if="state.screen === 'inventory'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
                 <div class="card shadow-sm">
                     <div class="card-body d-flex flex-column gap-2">
                         <label class="form-label fw-bold mb-0">1. Rack / Ubicación física actual</label>
-                        <select class="form-select" t-model="state.selectedLocationId">
-                            <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
-                                <option t-att-value="rk.id" t-esc="rk.name"/>
-                            </t>
-                        </select>
-                        <label class="form-label fw-bold mb-0 mt-2">2. Escanea QR de prenda (o etiqueta de Rack)</label>
+                        <div class="input-group">
+                            <select class="form-select" t-model="state.selectedLocationId">
+                                <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
+                                    <option t-att-value="rk.id" t-esc="rk.name"/>
+                                </t>
+                            </select>
+                            <button t-if="hasCamera" class="btn btn-outline-secondary"
+                                    t-on-click="() => this.onScanLocationCamera('selectedLocationId')"
+                                    title="Escanear código de barras del Rack">
+                                <i class="fa fa-qrcode"/>
+                            </button>
+                        </div>
+                        <label class="form-label fw-bold mb-0 mt-2">2. Escanea QR de prendas (o etiqueta de Rack)</label>
                         <div class="input-group">
                             <input t-ref="scanInput" type="text" class="form-control form-control-lg"
                                    placeholder="Escanear QR / SKU..."
                                    t-model="state.scanValue"
                                    t-on-keydown="onScanKeydown"/>
-                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">OK</button>
+                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">Agregar</button>
                         </div>
-                        <small class="text-muted">Cada escaneo ajusta series duplicadas a 0 y deja 1 unidad sin serie en el Rack elegido.</small>
+                    </div>
+                </div>
+
+                <!-- Cola de prendas escaneadas pendientes de confirmar -->
+                <div t-if="state.inventoryQueue.length" class="d-flex flex-column gap-2">
+                    <div class="list-group shadow-sm">
+                        <t t-foreach="state.inventoryQueue" t-as="item" t-key="item.product_id">
+                            <div class="list-group-item d-flex justify-content-between align-items-start gap-2">
+                                <div>
+                                    <div class="fw-bold" t-esc="item.sku or item.name"/>
+                                    <small class="d-block" t-esc="item.name"/>
+                                    <small class="text-muted d-block">
+                                        <b>Actual:</b> <t t-esc="item.current_location_name"/>
+                                    </small>
+                                    <small t-if="item.warning" class="text-danger fw-semibold d-block" t-esc="item.warning"/>
+                                </div>
+                                <button class="btn btn-sm btn-outline-danger" t-on-click="() => this.removeInventoryItem(item.product_id)">
+                                    <i class="fa fa-times"/>
+                                </button>
+                            </div>
+                        </t>
+                    </div>
+                    <button class="btn btn-success btn-lg fw-bold"
+                            t-att-disabled="state.loading"
+                            t-on-click="onConfirmInventory">
+                        <i class="fa fa-check me-1"/> Validar / Confirmar Inventario (<t t-esc="state.inventoryQueue.length"/>)
+                    </button>
+                </div>
+            </div>
+
+            <!-- PANTALLA: TRANSFERENCIA INTERNA (ORIGEN -> DESTINO) -->
+            <div t-if="state.screen === 'internal_rack'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
+                <div class="card shadow-sm">
+                    <div class="card-body d-flex flex-column gap-2">
+                        <label class="form-label fw-bold mb-0">1. Rack Origen (Opcional: valida ubicación actual)</label>
+                        <div class="input-group">
+                            <select class="form-select" t-model="state.sourceLocationId">
+                                <option value="">Automático (usar ubicación actual de Odoo)</option>
+                                <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
+                                    <option t-att-value="rk.id" t-esc="rk.name"/>
+                                </t>
+                            </select>
+                            <button t-if="hasCamera" class="btn btn-outline-secondary"
+                                    t-on-click="() => this.onScanLocationCamera('sourceLocationId')"
+                                    title="Escanear Rack Origen">
+                                <i class="fa fa-qrcode"/>
+                            </button>
+                        </div>
+
+                        <label class="form-label fw-bold mb-0 mt-1">2. Rack Destino</label>
+                        <div class="input-group">
+                            <select class="form-select" t-model="state.selectedLocationId">
+                                <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
+                                    <option t-att-value="rk.id" t-esc="rk.name"/>
+                                </t>
+                            </select>
+                            <button t-if="hasCamera" class="btn btn-outline-secondary"
+                                    t-on-click="() => this.onScanLocationCamera('selectedLocationId')"
+                                    title="Escanear Rack Destino">
+                                <i class="fa fa-qrcode"/>
+                            </button>
+                        </div>
+
+                        <label class="form-label fw-bold mb-0 mt-2">3. Escanea QR de la prenda</label>
+                        <div class="input-group">
+                            <input t-ref="scanInput" type="text" class="form-control form-control-lg"
+                                   placeholder="Escanear QR / SKU..."
+                                   t-model="state.scanValue"
+                                   t-on-keydown="onScanKeydown"/>
+                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">Revisar</button>
+                        </div>
                     </div>
                 </div>
             </div>
 
-            <!-- PANTALLA: TRANSFERENCIA INTERNA (RACK X -> RACK Y) -->
-            <div t-if="state.screen === 'internal_rack'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
+            <!-- PANTALLA: CONTROL 5ASEC -->
+            <div t-if="state.screen === '5asec'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
+                <div class="btn-group w-100">
+                    <button class="btn" t-att-class="state.fiveAsecMode === 'to_5asec' ? 'btn-warning fw-bold' : 'btn-outline-secondary'"
+                            t-on-click="() => { this.state.fiveAsecMode = 'to_5asec'; this.state.pendingMove = null; this.focusScanInput(); }">
+                        Enviar a 5asec
+                    </button>
+                    <button class="btn" t-att-class="state.fiveAsecMode === 'from_5asec' ? 'btn-success fw-bold' : 'btn-outline-secondary'"
+                            t-on-click="() => { this.state.fiveAsecMode = 'from_5asec'; this.state.pendingMove = null; this.focusScanInput(); }">
+                        Retorno de 5asec a Rack
+                    </button>
+                </div>
                 <div class="card shadow-sm">
                     <div class="card-body d-flex flex-column gap-2">
-                        <label class="form-label fw-bold mb-0">1. Rack / Ubicación Destino</label>
-                        <select class="form-select" t-model="state.selectedLocationId">
-                            <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
-                                <option t-att-value="rk.id" t-esc="rk.name"/>
-                            </t>
-                        </select>
-                        <label class="form-label fw-bold mb-0 mt-2">2. Escanea QR de prenda (o etiqueta de nuevo Rack destino)</label>
+                        <div t-if="state.fiveAsecMode === 'from_5asec'">
+                            <label class="form-label fw-bold mb-1">Rack destino</label>
+                            <div class="input-group">
+                                <select class="form-select" t-model="state.selectedLocationId">
+                                    <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
+                                        <option t-att-value="rk.id" t-esc="rk.name"/>
+                                    </t>
+                                </select>
+                                <button t-if="hasCamera" class="btn btn-outline-secondary"
+                                        t-on-click="() => this.onScanLocationCamera('selectedLocationId')"
+                                        title="Escanear Rack Destino">
+                                    <i class="fa fa-qrcode"/>
+                                </button>
+                            </div>
+                        </div>
+                        <label class="form-label fw-bold mb-0 mt-1">Escanea QR de la prenda</label>
                         <div class="input-group">
                             <input t-ref="scanInput" type="text" class="form-control form-control-lg"
                                    placeholder="Escanear QR / SKU..."
                                    t-model="state.scanValue"
                                    t-on-keydown="onScanKeydown"/>
-                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">Mover</button>
+                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">Revisar</button>
                         </div>
-                        <small class="text-muted">Detecta automáticamente el Rack actual de la prenda y la traslada al Rack destino seleccionado.</small>
+                    </div>
+                </div>
+            </div>
+
+            <!-- PANTALLA: ENVIAR A REPARACIÓN -->
+            <div t-if="state.screen === 'repair'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
+                <div class="card shadow-sm">
+                    <div class="card-body d-flex flex-column gap-2">
+                        <label class="form-label fw-bold mb-0">Motivo / Detalle del daño (opcional)</label>
+                        <input type="text" class="form-control" placeholder="Ej. Cierre roto, basta suelta..."
+                               t-model="state.repairNote"/>
+                        <label class="form-label fw-bold mb-0 mt-2">Escanea QR de la prenda a reparar</label>
+                        <div class="input-group">
+                            <input t-ref="scanInput" type="text" class="form-control form-control-lg"
+                                   placeholder="Escanear QR / SKU..."
+                                   t-model="state.scanValue"
+                                   t-on-keydown="onScanKeydown"/>
+                            <button class="btn btn-danger" t-on-click="onSubmitManualScan">Revisar</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- TARJETA VISUAL DE CONFIRMACIÓN (UBICACIÓN ACTUAL -> DESTINO) -->
+            <div t-if="state.pendingMove" class="px-3 pb-3 mx-auto w-100" style="max-width:600px;">
+                <div class="card border-primary shadow">
+                    <div class="card-header bg-primary text-white fw-bold py-2">
+                        Confirmar Movimiento de Prenda
+                    </div>
+                    <div class="card-body d-flex flex-column gap-2">
+                        <div>
+                            <div class="fw-bold fs-6" t-esc="state.pendingMove.sku or state.pendingMove.name"/>
+                            <div class="small text-muted" t-esc="state.pendingMove.name"/>
+                        </div>
+                        <div class="p-2 rounded bg-light border small">
+                            <div><i class="fa fa-map-marker text-danger me-1"/><b>Ubicación Actual:</b> <t t-esc="state.pendingMove.current_location_name"/></div>
+                            <div class="mt-1"><i class="fa fa-arrow-right text-success me-1"/><b>Ubicación Destino:</b> <t t-esc="state.pendingMove.target_location_name"/></div>
+                        </div>
+                        <div class="d-flex gap-2 mt-1">
+                            <button class="btn btn-success flex-grow-1 fw-bold"
+                                    t-att-disabled="state.loading"
+                                    t-on-click="onConfirmPendingMove">
+                                <i class="fa fa-check me-1"/> Confirmar Traslado
+                            </button>
+                            <button class="btn btn-outline-secondary" t-on-click="cancelPendingMove">
+                                Cancelar
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -178,7 +321,6 @@
                     </t>
                 </div>
 
-                <!-- Detalle de orden en escaneo -->
                 <div t-else="" class="d-flex flex-column gap-2">
                     <div class="d-flex justify-content-between align-items-center">
                         <button class="btn btn-sm btn-outline-secondary" t-on-click="() => { this.state.activePickingId = null; }">
@@ -216,59 +358,6 @@
                             t-on-click="onValidatePicking">
                         <i class="fa fa-check me-1"/> Validar Completo (<t t-esc="activePicking.done_count"/>/<t t-esc="activePicking.total_count"/>)
                     </button>
-                </div>
-            </div>
-
-            <!-- PANTALLA: CONTROL 5ASEC -->
-            <div t-if="state.screen === '5asec'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
-                <div class="btn-group w-100">
-                    <button class="btn" t-att-class="state.fiveAsecMode === 'to_5asec' ? 'btn-warning fw-bold' : 'btn-outline-secondary'"
-                            t-on-click="() => { this.state.fiveAsecMode = 'to_5asec'; this.focusScanInput(); }">
-                        Enviar a 5asec
-                    </button>
-                    <button class="btn" t-att-class="state.fiveAsecMode === 'from_5asec' ? 'btn-success fw-bold' : 'btn-outline-secondary'"
-                            t-on-click="() => { this.state.fiveAsecMode = 'from_5asec'; this.focusScanInput(); }">
-                        Retorno de 5asec a Rack
-                    </button>
-                </div>
-                <div class="card shadow-sm">
-                    <div class="card-body d-flex flex-column gap-2">
-                        <div t-if="state.fiveAsecMode === 'from_5asec'">
-                            <label class="form-label fw-bold mb-1">Rack destino</label>
-                            <select class="form-select" t-model="state.selectedLocationId">
-                                <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
-                                    <option t-att-value="rk.id" t-esc="rk.name"/>
-                                </t>
-                            </select>
-                        </div>
-                        <label class="form-label fw-bold mb-0 mt-1">Escanea QR de la prenda</label>
-                        <div class="input-group">
-                            <input t-ref="scanInput" type="text" class="form-control form-control-lg"
-                                   placeholder="Escanear QR / SKU..."
-                                   t-model="state.scanValue"
-                                   t-on-keydown="onScanKeydown"/>
-                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">OK</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- PANTALLA: ENVIAR A REPARACIÓN -->
-            <div t-if="state.screen === 'repair'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
-                <div class="card shadow-sm">
-                    <div class="card-body d-flex flex-column gap-2">
-                        <label class="form-label fw-bold mb-0">Motivo / Detalle del daño (opcional)</label>
-                        <input type="text" class="form-control" placeholder="Ej. Cierre roto, basta suelta..."
-                               t-model="state.repairNote"/>
-                        <label class="form-label fw-bold mb-0 mt-2">Escanea QR de la prenda a reparar</label>
-                        <div class="input-group">
-                            <input t-ref="scanInput" type="text" class="form-control form-control-lg"
-                                   placeholder="Escanear QR / SKU..."
-                                   t-model="state.scanValue"
-                                   t-on-keydown="onScanKeydown"/>
-                            <button class="btn btn-danger" t-on-click="onSubmitManualScan">Enviar</button>
-                        </div>
-                    </div>
                 </div>
             </div>
 
