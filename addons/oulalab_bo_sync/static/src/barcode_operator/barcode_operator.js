@@ -19,21 +19,22 @@ export class OulalabBarcodeOperator extends Component {
         );
 
         this.state = useState({
-            screen: "home", // home | inventory | picking | 5asec | repair
+            // home | inventory | picking | delivery | return | internal_rack | 5asec | repair
+            screen: "home",
             loading: false,
-            counts: { picking_tcn: 0, picking_btl: 0, in_5asec: 0, in_repair: 0 },
+            counts: { picking: 0, delivery: 0, returns: 0, in_5asec: 0, in_repair: 0 },
             racks: [],
             loc5asecName: "",
             locRepairName: "",
 
-            // Inventario y 5asec
+            // Inventario, 5asec y Transferencia Interna
             selectedLocationId: "",
             fiveAsecMode: "to_5asec", // to_5asec | from_5asec
             repairNote: "",
             scanValue: "",
             recentScans: [],
 
-            // Picking TCN/BTL
+            // Picking / Entregas / Devoluciones
             pickingFilter: "all", // all | tcn | btl
             pickings: [],
             activePickingId: null,
@@ -42,6 +43,10 @@ export class OulalabBarcodeOperator extends Component {
         onMounted(async () => {
             await this.loadDashboard();
         });
+    }
+
+    get isOrderScreen() {
+        return ["picking", "delivery", "return"].includes(this.state.screen);
     }
 
     async loadDashboard() {
@@ -72,7 +77,8 @@ export class OulalabBarcodeOperator extends Component {
         this.state.screen = screen;
         this.state.scanValue = "";
         this.state.activePickingId = null;
-        if (screen === "picking") {
+        this.state.pickingFilter = "all";
+        if (["picking", "delivery", "return"].includes(screen)) {
             await this.loadPickings();
         } else if (screen === "home") {
             await this.loadDashboard();
@@ -87,7 +93,7 @@ export class OulalabBarcodeOperator extends Component {
             this.state.pickings = await this.orm.call(
                 "oulalab.barcode.operator",
                 "get_pending_picking_orders",
-                [this.state.pickingFilter]
+                [this.state.pickingFilter, this.state.screen]
             );
         } finally {
             this.state.loading = false;
@@ -166,13 +172,24 @@ export class OulalabBarcodeOperator extends Component {
                 this.state.selectedLocationId = String(res.location_id);
             }
             this.pushLog(res.ok, res.message);
-        } else if (this.state.screen === "picking" && this.state.activePickingId) {
+        } else if (this.isOrderScreen && this.state.activePickingId) {
             const res = await this.orm.call("oulalab.barcode.operator", "operator_picking_scan", [
                 this.state.activePickingId,
                 code,
             ]);
             if (res.ok) {
                 await this.loadPickings();
+            }
+            this.pushLog(res.ok, res.message);
+        } else if (this.state.screen === "internal_rack") {
+            const res = await this.orm.call("oulalab.barcode.operator", "operator_move_garment", [
+                code,
+                "internal_rack",
+                this.state.selectedLocationId ? Number(this.state.selectedLocationId) : false,
+                "",
+            ]);
+            if (res.ok && res.type === "location") {
+                this.state.selectedLocationId = String(res.location_id);
             }
             this.pushLog(res.ok, res.message);
         } else if (this.state.screen === "5asec") {
