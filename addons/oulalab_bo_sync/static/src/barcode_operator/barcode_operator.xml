@@ -13,6 +13,9 @@
                         <t t-if="state.screen === 'home'">Operaciones QR OulaLab</t>
                         <t t-elif="state.screen === 'inventory'">Inventario Unitario (Qty = 1)</t>
                         <t t-elif="state.screen === 'picking'">Armar Pedidos TCN / BTL</t>
+                        <t t-elif="state.screen === 'delivery'">Entrega a Clientes</t>
+                        <t t-elif="state.screen === 'return'">Devoluciones de Clientes</t>
+                        <t t-elif="state.screen === 'internal_rack'">Transferencia Interna (Rack → Rack)</t>
                         <t t-elif="state.screen === '5asec'">Control Lavado 5asec</t>
                         <t t-elif="state.screen === 'repair'">Enviar a Reparación</t>
                     </h5>
@@ -23,17 +26,42 @@
                 </button>
             </div>
 
-            <!-- PANTALLA PRINCIPAL (4 BOTONES GRANDES PARA OPERARIO) -->
-            <div t-if="state.screen === 'home'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:560px;">
+            <!-- PANTALLA PRINCIPAL (BOTONES GRANDES PARA OPERARIO) -->
+            <div t-if="state.screen === 'home'" class="p-3 d-flex flex-column gap-2 mx-auto w-100" style="max-width:560px;">
                 <button class="btn btn-lg text-white d-flex justify-content-between align-items-center py-3 shadow-sm"
                         style="background:#714B67;" t-on-click="() => this.openScreen('picking')">
                     <span class="text-start">
                         <i class="fa fa-shopping-bag me-2"/><b>Armar Pedidos TCN / BTL</b>
-                        <small class="d-block opacity-75">Escanear QR hasta completar pedido</small>
+                        <small class="d-block opacity-75">Escanear QR hasta completar recolección</small>
                     </span>
-                    <span class="badge text-bg-light fs-6">
-                        <t t-esc="state.counts.picking_tcn + state.counts.picking_btl"/>
+                    <span class="badge text-bg-light fs-6"><t t-esc="state.counts.picking"/></span>
+                </button>
+
+                <button class="btn btn-lg btn-primary d-flex justify-content-between align-items-center py-3 shadow-sm"
+                        t-on-click="() => this.openScreen('delivery')">
+                    <span class="text-start">
+                        <i class="fa fa-truck me-2"/><b>Entrega a Clientes</b>
+                        <small class="d-block opacity-75">Validar despacho TCN / BTL por QR</small>
                     </span>
+                    <span class="badge text-bg-light fs-6"><t t-esc="state.counts.delivery"/></span>
+                </button>
+
+                <button class="btn btn-lg btn-success d-flex justify-content-between align-items-center py-3 shadow-sm"
+                        t-on-click="() => this.openScreen('return')">
+                    <span class="text-start">
+                        <i class="fa fa-undo me-2"/><b>Devoluciones de Clientes</b>
+                        <small class="d-block opacity-75">Retiro en terreno e ingreso a Calidad (QC)</small>
+                    </span>
+                    <span class="badge text-bg-light fs-6"><t t-esc="state.counts.returns"/></span>
+                </button>
+
+                <button class="btn btn-lg text-white d-flex justify-content-between align-items-center py-3 shadow-sm"
+                        style="background:#4b6584;" t-on-click="() => this.openScreen('internal_rack')">
+                    <span class="text-start">
+                        <i class="fa fa-exchange me-2"/><b>Transferencia Interna (Racks)</b>
+                        <small class="d-block opacity-75">Mover prendas de Rack X a Rack Y</small>
+                    </span>
+                    <i class="fa fa-chevron-right"/>
                 </button>
 
                 <button class="btn btn-lg text-white d-flex justify-content-between align-items-center py-3 shadow-sm"
@@ -71,7 +99,7 @@
                 </button>
             </div>
 
-            <!-- PANTALLA 1: INVENTARIO RÁPIDO -->
+            <!-- PANTALLA: INVENTARIO RÁPIDO -->
             <div t-if="state.screen === 'inventory'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
                 <div class="card shadow-sm">
                     <div class="card-body d-flex flex-column gap-2">
@@ -94,22 +122,51 @@
                 </div>
             </div>
 
-            <!-- PANTALLA 2: ARMAR PEDIDOS TCN Y BTL -->
-            <div t-if="state.screen === 'picking'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:640px;">
+            <!-- PANTALLA: TRANSFERENCIA INTERNA (RACK X -> RACK Y) -->
+            <div t-if="state.screen === 'internal_rack'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
+                <div class="card shadow-sm">
+                    <div class="card-body d-flex flex-column gap-2">
+                        <label class="form-label fw-bold mb-0">1. Rack / Ubicación Destino</label>
+                        <select class="form-select" t-model="state.selectedLocationId">
+                            <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
+                                <option t-att-value="rk.id" t-esc="rk.name"/>
+                            </t>
+                        </select>
+                        <label class="form-label fw-bold mb-0 mt-2">2. Escanea QR de prenda (o etiqueta de nuevo Rack destino)</label>
+                        <div class="input-group">
+                            <input t-ref="scanInput" type="text" class="form-control form-control-lg"
+                                   placeholder="Escanear QR / SKU..."
+                                   t-model="state.scanValue"
+                                   t-on-keydown="onScanKeydown"/>
+                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">Mover</button>
+                        </div>
+                        <small class="text-muted">Detecta automáticamente el Rack actual de la prenda y la traslada al Rack destino seleccionado.</small>
+                    </div>
+                </div>
+            </div>
+
+            <!-- PANTALLA COMPARTIDA: PICKING / ENTREGAS A CLIENTES / DEVOLUCIONES -->
+            <div t-if="isOrderScreen" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:640px;">
                 <div t-if="!activePicking" class="d-flex flex-column gap-2">
                     <div class="btn-group w-100">
                         <button class="btn" t-att-class="state.pickingFilter === 'all' ? 'btn-primary' : 'btn-outline-secondary'" t-on-click="() => this.onPickingFilter('all')">Todos</button>
-                        <button class="btn" t-att-class="state.pickingFilter === 'tcn' ? 'btn-primary' : 'btn-outline-secondary'" t-on-click="() => this.onPickingFilter('tcn')">TCN</button>
-                        <button class="btn" t-att-class="state.pickingFilter === 'btl' ? 'btn-primary' : 'btn-outline-secondary'" t-on-click="() => this.onPickingFilter('btl')">BTL</button>
+                        <button class="btn" t-att-class="state.pickingFilter === 'tcn' ? 'btn-primary' : 'btn-outline-secondary'" t-on-click="() => this.onPickingFilter('tcn')">
+                            <t t-if="state.screen === 'return'">Retiro Terreno</t>
+                            <t t-else="">TCN</t>
+                        </button>
+                        <button class="btn" t-att-class="state.pickingFilter === 'btl' ? 'btn-primary' : 'btn-outline-secondary'" t-on-click="() => this.onPickingFilter('btl')">
+                            <t t-if="state.screen === 'return'">A Calidad (QC)</t>
+                            <t t-else="">BTL</t>
+                        </button>
                     </div>
                     <div t-if="state.pickings.length === 0" class="alert alert-info mb-0">
-                        No hay pedidos pendientes de recolección.
+                        No hay operaciones pendientes en esta bandeja.
                     </div>
                     <t t-foreach="state.pickings" t-as="pk" t-key="pk.id">
                         <div class="card shadow-sm" style="cursor:pointer;" t-on-click="() => this.openPicking(pk)">
                             <div class="card-body py-2 d-flex justify-content-between align-items-center">
                                 <div>
-                                    <span class="badge me-1" t-att-class="pk.line_type === 'BTL' ? 'text-bg-warning' : 'text-bg-primary'" t-esc="pk.line_type"/>
+                                    <span class="badge me-1" t-att-class="pk.line_type === 'BTL' or pk.line_type === 'QC' ? 'text-bg-warning' : 'text-bg-primary'" t-esc="pk.line_type"/>
                                     <b t-esc="pk.origin or pk.name"/>
                                     <div class="small text-muted" t-esc="pk.partner"/>
                                 </div>
@@ -121,11 +178,11 @@
                     </t>
                 </div>
 
-                <!-- Detalle de pedido en picking -->
+                <!-- Detalle de orden en escaneo -->
                 <div t-else="" class="d-flex flex-column gap-2">
                     <div class="d-flex justify-content-between align-items-center">
                         <button class="btn btn-sm btn-outline-secondary" t-on-click="() => { this.state.activePickingId = null; }">
-                            ← Volver a pedidos
+                            ← Volver al listado
                         </button>
                         <span class="fw-bold"><t t-esc="activePicking.origin or activePicking.name"/> — <t t-esc="activePicking.partner"/></span>
                     </div>
@@ -157,12 +214,12 @@
                     <button class="btn btn-success btn-lg fw-bold mt-2"
                             t-att-disabled="activePicking.done_count &lt; activePicking.total_count"
                             t-on-click="onValidatePicking">
-                        <i class="fa fa-check me-1"/> Validar Pedido Completo (<t t-esc="activePicking.done_count"/>/<t t-esc="activePicking.total_count"/>)
+                        <i class="fa fa-check me-1"/> Validar Completo (<t t-esc="activePicking.done_count"/>/<t t-esc="activePicking.total_count"/>)
                     </button>
                 </div>
             </div>
 
-            <!-- PANTALLA 3: CONTROL 5ASEC -->
+            <!-- PANTALLA: CONTROL 5ASEC -->
             <div t-if="state.screen === '5asec'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
                 <div class="btn-group w-100">
                     <button class="btn" t-att-class="state.fiveAsecMode === 'to_5asec' ? 'btn-warning fw-bold' : 'btn-outline-secondary'"
@@ -196,7 +253,7 @@
                 </div>
             </div>
 
-            <!-- PANTALLA 4: ENVIAR A REPARACIÓN -->
+            <!-- PANTALLA: ENVIAR A REPARACIÓN -->
             <div t-if="state.screen === 'repair'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
                 <div class="card shadow-sm">
                     <div class="card-body d-flex flex-column gap-2">
