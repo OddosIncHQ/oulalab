@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="action_report_location_qr_oulalab" model="ir.actions.report">
+        <field name="name">Etiquetas QR de Ubicaciones (OulaLab)</field>
+        <field name="model">stock.location</field>
+        <field name="report_type">qweb-pdf</field>
+        <field name="report_name">oulalab_bo_sync.report_location_qr</field>
+        <field name="report_file">oulalab_bo_sync.report_location_qr</field>
+        <field name="binding_model_id" ref="stock.model_stock_location"/>
+        <field name="binding_type">report</field>
+    </record>
+
+    <template id="report_location_qr">
+        <t t-call="web.basic_layout">
+            <div class="page">
+                <div class="row">
+                    <t t-foreach="docs" t-as="loc">
+                        <div class="col-4 text-center p-2 mb-3" style="border: 1px dashed #ccc; page-break-inside: avoid;">
+                            <div class="fw-bold" style="font-size: 13px;" t-esc="loc.name"/>
+                            <div class="text-muted mb-2" style="font-size: 10px;" t-esc="loc.complete_name"/>
+                            <t t-if="loc.barcode">
+                                <img t-att-src="'/report/barcode/?barcode_type=QR&amp;value=%s&amp;width=180&amp;height=180' % loc.barcode"
+                                     style="width: 140px; height: 140px;"/>
+                                <div class="mt-1 fw-semibold" style="font-size: 11px;" t-esc="loc.barcode"/>
+                            </t>
+                            <t t-else="">
+                                <div class="text-danger small py-4">Sin código de barras asignado</div>
+                            </t>
+                        </div>
+                    </t>
+                </div>
+            </div>
+        </t>
+    </template>
+</odoo>
