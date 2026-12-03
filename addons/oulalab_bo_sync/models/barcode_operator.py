@@ -54,19 +54,45 @@ class OulalabBarcodeOperator(models.AbstractModel):
 
     @api.model
     def _get_product_current_location(self, product):
-        """Obtiene la ubicación física actual del producto (quant positivo > campo Studio)."""
-        Quant = self.env['stock.quant'].sudo()
-        q = Quant.search([
-            ('product_id', '=', product.id),
-            ('location_id.usage', 'in', ('internal', 'transit', 'customer')),
+        """
+        Obtiene la ubicación física real priorizando el último movimiento completado
+        (sin importar si tiene Contacto o no e ignorando salidas a Ajustes de Inventario).
+        """
+        if not product:
+            return self.env['stock.location'].browse()
+
+        variants = product.product_tmpl_id.with_context(active_test=False).product_variant_ids
+        variant_ids = variants.ids or [product.id]
+
+        last_move = self.env['stock.move.line'].sudo().search([
+            ('product_id', 'in', variant_ids),
+            ('state', '=', 'done'),
             ('quantity', '>', 0),
-        ], order='lot_id desc, quantity desc, in_date desc', limit=1)
-        if q:
-            return q.location_id
+            ('location_dest_id.usage', 'in', ('internal', 'transit', 'customer')),
+        ], order='date desc, id desc', limit=1)
+        if last_move:
+            return last_move.location_dest_id
+
+        quant = self.env['stock.quant'].sudo().search([
+            ('product_id', 'in', variant_ids),
+            ('quantity', '>', 0),
+            ('location_id.usage', 'in', ('internal', 'transit', 'customer')),
+        ], order='write_date desc, id desc', limit=1)
+        if quant:
+            return quant.location_id
+
         studio_loc = getattr(product.product_tmpl_id, 'x_studio_ubicacion_actual_1', False)
         if studio_loc:
             return studio_loc
         return self.env['stock.location'].browse()
+
+    @api.model
+    def _get_product_display_meta(self, product):
+        tmpl = product.product_tmpl_id
+        return {
+            'image_url': f"/web/image/product.template/{tmpl.id}/image_128",
+            'size': (getattr(tmpl, 'x_studio_talla', '') or '').strip(),
+        }
 
     @api.model
     def _get_picking_types_for_mode(self, op_mode='picking', line_filter='all'):
@@ -89,7 +115,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
 
     @api.model
     def operator_lookup_location(self, raw_code):
-        """Resuelve un código de barras o nombre de ubicación interna (Rack)."""
         code = self._clean_scanned_code(raw_code)
         if not code:
             return {'ok': False, 'message': 'Código de ubicación vacío.'}
@@ -111,7 +136,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
     # -------------------------------------------------------------------------
     @api.model
     def _validate_flow_coherence(self, prod, flow_type, src_loc, dest_loc, explicit_src_loc=False):
-        """Retorna (ok, error_message) bloqueando movimientos incoherentes o no permitidos."""
         if not prod.active:
             return False, f"Operación bloqueada: '{prod.default_code or prod.name}' está archivado."
         if prod.type != 'consu':
@@ -130,14 +154,12 @@ class OulalabBarcodeOperator(models.AbstractModel):
         if not dest_loc:
             return False, "Selecciona o escanea la ubicación destino."
 
-        # Bloqueo general: prenda en poder de cliente (Alquileres) no se puede mover por transferencia/5asec/reparación
         if in_rental:
             return False, (
                 f"Operación no permitida: {prod.default_code or prod.name} figura en '{src_loc.complete_name}' "
                 f"(en poder de cliente). Debes registrar primero su Devolución de Cliente."
             )
 
-        # Bloqueo: origen y destino iguales
         if src_loc and dest_loc and src_loc.id == dest_loc.id:
             return False, f"Movimiento redundante: {prod.default_code or prod.name} ya se encuentra en '{dest_loc.complete_name}'."
 
@@ -169,15 +191,10 @@ class OulalabBarcodeOperator(models.AbstractModel):
 
     @api.model
     def operator_preview_garment(self, raw_code, flow_type, source_location_id=False, target_location_id=False):
-        """
-        Previsualiza una prenda escaneada SIN ejecutar el movimiento todavía.
-        Devuelve su ubicación actual en Odoo, destino y valida incoherencias.
-        """
         code = self._clean_scanned_code(raw_code)
         if not code:
             return {'ok': False, 'message': 'Código vacío.'}
 
-        # Si el usuario escaneó una ubicación en vez de prenda, avisar para actualizar el destino
         if flow_type in ('inventory', 'from_5asec', 'internal_rack'):
             scanned_loc = self.env['stock.location'].search([
                 ('usage', '=', 'internal'),
@@ -214,12 +231,15 @@ class OulalabBarcodeOperator(models.AbstractModel):
         if flow_type == 'inventory' and curr_loc and ('alquileres' in (curr_loc.complete_name or '').lower()):
             warning = 'Atención: figuraba en Alquileres (cliente). Al confirmar pasará a este Rack.'
 
+        meta = self._get_product_display_meta(prod)
         return {
             'ok': True,
             'type': 'preview',
             'product_id': prod.id,
             'sku': prod.default_code or prod.barcode or '',
             'name': prod.name,
+            'image_url': meta['image_url'],
+            'size': meta['size'],
             'current_location_id': curr_loc.id if curr_loc else False,
             'current_location_name': curr_loc.complete_name if curr_loc else 'Sin ubicación / Stock 0',
             'target_location_id': dest_loc.id if dest_loc else False,
@@ -247,20 +267,15 @@ class OulalabBarcodeOperator(models.AbstractModel):
         related_products = Product.search(dom_parts)
 
         if not target_location:
-            no_lot_pos = Quant.search([
-                ('product_id', '=', product.id),
-                ('location_id.usage', '=', 'internal'),
-                ('lot_id', '=', False),
-                ('quantity', '>', 0),
-            ], order='in_date desc, id desc', limit=1)
-            if no_lot_pos:
-                target_location = no_lot_pos.location_id
+            curr_loc = self._get_product_current_location(product)
+            if curr_loc and curr_loc.usage == 'internal':
+                target_location = curr_loc
             else:
                 any_pos = Quant.search([
                     ('product_id', 'in', related_products.ids),
                     ('location_id.usage', '=', 'internal'),
                     ('quantity', '>', 0),
-                ], order='in_date desc, id desc', limit=1)
+                ], order='write_date desc, id desc', limit=1)
                 if any_pos:
                     target_location = any_pos.location_id
                 else:
@@ -325,7 +340,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
 
     @api.model
     def operator_inventory_confirm(self, location_id, product_ids):
-        """Valida en lote todas las prendas escaneadas en la sesión de Inventario."""
         if not location_id:
             return {'ok': False, 'message': 'Debe seleccionar un Rack destino.'}
         if not product_ids:
@@ -465,17 +479,26 @@ class OulalabBarcodeOperator(models.AbstractModel):
                 qty_done = sum(mv.move_line_ids.mapped('quantity'))
                 curr_loc = self._get_product_current_location(mv.product_id)
                 loc_label = curr_loc.complete_name if curr_loc else mv.location_id.complete_name
+                loc_short = curr_loc.name if curr_loc else mv.location_id.name
+                meta = self._get_product_display_meta(mv.product_id)
                 lines.append({
                     'move_id': mv.id,
                     'product_id': mv.product_id.id,
                     'sku': mv.product_id.default_code or '',
                     'barcode': mv.product_id.barcode or '',
                     'name': mv.product_id.name,
+                    'image_url': meta['image_url'],
+                    'size': meta['size'],
                     'location': loc_label,
+                    'location_short': loc_short,
                     'qty_req': qty_req,
                     'qty_done': qty_done,
                     'done': qty_done >= qty_req,
                 })
+
+            # Ordenar líneas por Rack / Ubicación actual para optimizar el recorrido
+            lines.sort(key=lambda l: ((l['location_short'] or 'zzz').lower(), (l['location'] or 'zzz').lower(), (l['sku'] or '').lower()))
+
             result.append({
                 'id': pk.id,
                 'name': pk.name,
