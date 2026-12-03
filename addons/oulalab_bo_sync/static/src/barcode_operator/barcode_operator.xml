@@ -1,0 +1,233 @@
+<?xml version="1.0" encoding="utf-8"?>
+<templates xml:space="preserve">
+    <t t-name="oulalab_bo_sync.BarcodeOperator">
+        <div class="d-flex flex-column h-100 w-100 bg-light overflow-auto">
+            <!-- Encabezado Móvil -->
+            <div class="d-flex align-items-center justify-content-between px-3 py-2 text-white" style="background:#714B67;">
+                <div class="d-flex align-items-center gap-2">
+                    <button t-if="state.screen !== 'home'" class="btn btn-sm btn-light"
+                            t-on-click="() => this.openScreen('home')">
+                        <i class="fa fa-arrow-left"/>
+                    </button>
+                    <h5 class="mb-0 fw-bold">
+                        <t t-if="state.screen === 'home'">Operaciones QR OulaLab</t>
+                        <t t-elif="state.screen === 'inventory'">Inventario Unitario (Qty = 1)</t>
+                        <t t-elif="state.screen === 'picking'">Armar Pedidos TCN / BTL</t>
+                        <t t-elif="state.screen === '5asec'">Control Lavado 5asec</t>
+                        <t t-elif="state.screen === 'repair'">Enviar a Reparación</t>
+                    </h5>
+                </div>
+                <button t-if="state.screen !== 'home' and hasCamera" class="btn btn-sm btn-warning fw-bold"
+                        t-on-click="onScanCamera">
+                    <i class="fa fa-qrcode me-1"/> Cámara
+                </button>
+            </div>
+
+            <!-- PANTALLA PRINCIPAL (4 BOTONES GRANDES PARA OPERARIO) -->
+            <div t-if="state.screen === 'home'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:560px;">
+                <button class="btn btn-lg text-white d-flex justify-content-between align-items-center py-3 shadow-sm"
+                        style="background:#714B67;" t-on-click="() => this.openScreen('picking')">
+                    <span class="text-start">
+                        <i class="fa fa-shopping-bag me-2"/><b>Armar Pedidos TCN / BTL</b>
+                        <small class="d-block opacity-75">Escanear QR hasta completar pedido</small>
+                    </span>
+                    <span class="badge text-bg-light fs-6">
+                        <t t-esc="state.counts.picking_tcn + state.counts.picking_btl"/>
+                    </span>
+                </button>
+
+                <button class="btn btn-lg text-white d-flex justify-content-between align-items-center py-3 shadow-sm"
+                        style="background:#017e84;" t-on-click="() => this.openScreen('inventory')">
+                    <span class="text-start">
+                        <i class="fa fa-barcode me-2"/><b>Realizar Inventario</b>
+                        <small class="d-block opacity-75">Deja qty = 1 sin serie en 1 ubicación</small>
+                    </span>
+                    <i class="fa fa-chevron-right"/>
+                </button>
+
+                <button class="btn btn-lg btn-warning d-flex justify-content-between align-items-center py-3 shadow-sm"
+                        t-on-click="() => this.openScreen('5asec')">
+                    <span class="text-start">
+                        <i class="fa fa-tint me-2"/><b>Control 5asec (Envío / Retorno)</b>
+                        <small class="d-block">Enviar a lavado o recibir en Rack específico</small>
+                    </span>
+                    <span class="badge text-bg-dark fs-6"><t t-esc="state.counts.in_5asec"/></span>
+                </button>
+
+                <button class="btn btn-lg btn-danger d-flex justify-content-between align-items-center py-3 shadow-sm"
+                        t-on-click="() => this.openScreen('repair')">
+                    <span class="text-start">
+                        <i class="fa fa-wrench me-2"/><b>Enviar a Reparación</b>
+                        <small class="d-block opacity-75">Trasladar prenda dañada a Reparaciones</small>
+                    </span>
+                    <span class="badge text-bg-light fs-6"><t t-esc="state.counts.in_repair"/></span>
+                </button>
+
+                <hr class="my-1"/>
+                <button class="btn btn-outline-secondary btn-sm py-2"
+                        t-att-disabled="state.loading"
+                        t-on-click="onSanitizeAllStock">
+                    <i class="fa fa-magic me-1"/> Limpiar Series Duplicadas y Consolidar Stock = 1 (Todo el Catálogo)
+                </button>
+            </div>
+
+            <!-- PANTALLA 1: INVENTARIO RÁPIDO -->
+            <div t-if="state.screen === 'inventory'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
+                <div class="card shadow-sm">
+                    <div class="card-body d-flex flex-column gap-2">
+                        <label class="form-label fw-bold mb-0">1. Rack / Ubicación física actual</label>
+                        <select class="form-select" t-model="state.selectedLocationId">
+                            <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
+                                <option t-att-value="String(rk.id)" t-esc="rk.name"/>
+                            </t>
+                        </select>
+                        <label class="form-label fw-bold mb-0 mt-2">2. Escanea QR de prenda (o etiqueta de Rack)</label>
+                        <div class="input-group">
+                            <input t-ref="scanInput" type="text" class="form-control form-control-lg"
+                                   placeholder="Escanear QR / SKU..."
+                                   t-model="state.scanValue"
+                                   t-on-keydown="onScanKeydown"/>
+                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">OK</button>
+                        </div>
+                        <small class="text-muted">Cada escaneo ajusta series duplicadas a 0 y deja 1 unidad sin serie en el Rack elegido.</small>
+                    </div>
+                </div>
+            </div>
+
+            <!-- PANTALLA 2: ARMAR PEDIDOS TCN Y BTL -->
+            <div t-if="state.screen === 'picking'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:640px;">
+                <div t-if="!activePicking" class="d-flex flex-column gap-2">
+                    <div class="btn-group w-100">
+                        <button class="btn" t-att-class="state.pickingFilter === 'all' ? 'btn-primary' : 'btn-outline-secondary'" t-on-click="() => this.onPickingFilter('all')">Todos</button>
+                        <button class="btn" t-att-class="state.pickingFilter === 'tcn' ? 'btn-primary' : 'btn-outline-secondary'" t-on-click="() => this.onPickingFilter('tcn')">TCN</button>
+                        <button class="btn" t-att-class="state.pickingFilter === 'btl' ? 'btn-primary' : 'btn-outline-secondary'" t-on-click="() => this.onPickingFilter('btl')">BTL</button>
+                    </div>
+                    <div t-if="state.pickings.length === 0" class="alert alert-info mb-0">
+                        No hay pedidos pendientes de recolección.
+                    </div>
+                    <t t-foreach="state.pickings" t-as="pk" t-key="pk.id">
+                        <div class="card shadow-sm" style="cursor:pointer;" t-on-click="() => this.openPicking(pk)">
+                            <div class="card-body py-2 d-flex justify-content-between align-items-center">
+                                <div>
+                                    <span class="badge me-1" t-att-class="pk.line_type === 'BTL' ? 'text-bg-warning' : 'text-bg-primary'" t-esc="pk.line_type"/>
+                                    <b t-esc="pk.origin or pk.name"/>
+                                    <div class="small text-muted" t-esc="pk.partner"/>
+                                </div>
+                                <span class="badge text-bg-secondary fs-6">
+                                    <t t-esc="pk.done_count"/>/<t t-esc="pk.total_count"/>
+                                </span>
+                            </div>
+                        </div>
+                    </t>
+                </div>
+
+                <!-- Detalle de pedido en picking -->
+                <div t-else="" class="d-flex flex-column gap-2">
+                    <div class="d-flex justify-content-between align-items-center">
+                        <button class="btn btn-sm btn-outline-secondary" t-on-click="() => { this.state.activePickingId = null; }">
+                            ← Volver a pedidos
+                        </button>
+                        <span class="fw-bold"><t t-esc="activePicking.origin or activePicking.name"/> — <t t-esc="activePicking.partner"/></span>
+                    </div>
+
+                    <div class="input-group">
+                        <input t-ref="scanInput" type="text" class="form-control form-control-lg"
+                               placeholder="Escanea el QR de cada prenda..."
+                               t-model="state.scanValue"
+                               t-on-keydown="onScanKeydown"/>
+                        <button class="btn btn-primary" t-on-click="onSubmitManualScan">OK</button>
+                    </div>
+
+                    <div class="list-group shadow-sm">
+                        <t t-foreach="activePicking.lines" t-as="ln" t-key="ln.move_id">
+                            <div class="list-group-item d-flex justify-content-between align-items-center"
+                                 t-att-class="ln.done ? 'list-group-item-success' : ''">
+                                <div>
+                                    <div class="fw-bold" t-esc="ln.sku or ln.barcode"/>
+                                    <small class="d-block" t-esc="ln.name"/>
+                                    <small class="text-muted"><i class="fa fa-map-marker me-1"/><t t-esc="ln.location"/></small>
+                                </div>
+                                <span class="badge fs-6" t-att-class="ln.done ? 'text-bg-success' : 'text-bg-secondary'">
+                                    <t t-esc="ln.qty_done"/>/<t t-esc="ln.qty_req"/>
+                                </span>
+                            </div>
+                        </t>
+                    </div>
+
+                    <button class="btn btn-success btn-lg fw-bold mt-2"
+                            t-att-disabled="activePicking.done_count &lt; activePicking.total_count"
+                            t-on-click="onValidatePicking">
+                        <i class="fa fa-check me-1"/> Validar Pedido Completo (<t t-esc="activePicking.done_count"/>/<t t-esc="activePicking.total_count"/>)
+                    </button>
+                </div>
+            </div>
+
+            <!-- PANTALLA 3: CONTROL 5ASEC -->
+            <div t-if="state.screen === '5asec'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
+                <div class="btn-group w-100">
+                    <button class="btn" t-att-class="state.fiveAsecMode === 'to_5asec' ? 'btn-warning fw-bold' : 'btn-outline-secondary'"
+                            t-on-click="() => { this.state.fiveAsecMode = 'to_5asec'; this.focusScanInput(); }">
+                        Enviar a 5asec
+                    </button>
+                    <button class="btn" t-att-class="state.fiveAsecMode === 'from_5asec' ? 'btn-success fw-bold' : 'btn-outline-secondary'"
+                            t-on-click="() => { this.state.fiveAsecMode = 'from_5asec'; this.focusScanInput(); }">
+                        Retorno de 5asec a Rack
+                    </button>
+                </div>
+                <div class="card shadow-sm">
+                    <div class="card-body d-flex flex-column gap-2">
+                        <div t-if="state.fiveAsecMode === 'from_5asec'">
+                            <label class="form-label fw-bold mb-1">Rack destino</label>
+                            <select class="form-select" t-model="state.selectedLocationId">
+                                <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
+                                    <option t-att-value="String(rk.id)" t-esc="rk.name"/>
+                                </t>
+                            </select>
+                        </div>
+                        <label class="form-label fw-bold mb-0 mt-1">Escanea QR de la prenda</label>
+                        <div class="input-group">
+                            <input t-ref="scanInput" type="text" class="form-control form-control-lg"
+                                   placeholder="Escanear QR / SKU..."
+                                   t-model="state.scanValue"
+                                   t-on-keydown="onScanKeydown"/>
+                            <button class="btn btn-primary" t-on-click="onSubmitManualScan">OK</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- PANTALLA 4: ENVIAR A REPARACIÓN -->
+            <div t-if="state.screen === 'repair'" class="p-3 d-flex flex-column gap-3 mx-auto w-100" style="max-width:600px;">
+                <div class="card shadow-sm">
+                    <div class="card-body d-flex flex-column gap-2">
+                        <label class="form-label fw-bold mb-0">Motivo / Detalle del daño (opcional)</label>
+                        <input type="text" class="form-control" placeholder="Ej. Cierre roto, basta suelta..."
+                               t-model="state.repairNote"/>
+                        <label class="form-label fw-bold mb-0 mt-2">Escanea QR de la prenda a reparar</label>
+                        <div class="input-group">
+                            <input t-ref="scanInput" type="text" class="form-control form-control-lg"
+                                   placeholder="Escanear QR / SKU..."
+                                   t-model="state.scanValue"
+                                   t-on-keydown="onScanKeydown"/>
+                            <button class="btn btn-danger" t-on-click="onSubmitManualScan">Enviar</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- HISTORIAL DE ESCANEOS RECIENTES -->
+            <div t-if="state.screen !== 'home' and state.recentScans.length" class="px-3 pb-4 mx-auto w-100" style="max-width:600px;">
+                <small class="text-muted fw-bold">Últimos escaneos</small>
+                <div class="list-group mt-1">
+                    <t t-foreach="state.recentScans" t-as="item" t-key="item.id">
+                        <div class="list-group-item py-1 small d-flex justify-content-between"
+                             t-att-class="item.ok ? 'list-group-item-success' : 'list-group-item-danger'">
+                            <span t-esc="item.message"/>
+                            <span class="text-muted ms-2" t-esc="item.time"/>
+                        </div>
+                    </t>
+                </div>
+            </div>
+        </div>
+    </t>
+</templates>
