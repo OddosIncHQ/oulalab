@@ -19,7 +19,6 @@ export class OulalabBarcodeOperator extends Component {
         );
 
         this.state = useState({
-            // home | inventory | picking | delivery | return | internal_rack | 5asec | repair
             screen: "home",
             loading: false,
             counts: { picking: 0, delivery: 0, returns: 0, in_5asec: 0, in_repair: 0 },
@@ -27,15 +26,22 @@ export class OulalabBarcodeOperator extends Component {
             loc5asecName: "",
             locRepairName: "",
 
-            // Inventario, 5asec y Transferencia Interna
+            // Ubicaciones (Origen opcional en Transferencia Interna + Destino)
+            sourceLocationId: "",
             selectedLocationId: "",
-            fiveAsecMode: "to_5asec", // to_5asec | from_5asec
+            fiveAsecMode: "to_5asec",
             repairNote: "",
             scanValue: "",
             recentScans: [],
 
+            // Sesión de Inventario (para confirmar al final)
+            inventoryQueue: [],
+
+            // Previsualización visual antes de confirmar movimiento (Rack/5asec/Reparación)
+            pendingMove: null,
+
             // Picking / Entregas / Devoluciones
-            pickingFilter: "all", // all | tcn | btl
+            pickingFilter: "all",
             pickings: [],
             activePickingId: null,
         });
@@ -78,6 +84,7 @@ export class OulalabBarcodeOperator extends Component {
         this.state.scanValue = "";
         this.state.activePickingId = null;
         this.state.pickingFilter = "all";
+        this.state.pendingMove = null;
         if (["picking", "delivery", "return"].includes(screen)) {
             await this.loadPickings();
         } else if (screen === "home") {
@@ -113,6 +120,27 @@ export class OulalabBarcodeOperator extends Component {
         this.state.pickingFilter = filter;
         this.state.activePickingId = null;
         await this.loadPickings();
+    }
+
+    async onScanLocationCamera(targetField) {
+        if (!this.hasCamera) {
+            this.notification.add("Cámara no disponible en este navegador.", { type: "warning" });
+            return;
+        }
+        try {
+            const barcode = await scanBarcode(this.env);
+            if (!barcode) return;
+            const res = await this.orm.call("oulalab.barcode.operator", "operator_lookup_location", [barcode]);
+            if (res.ok) {
+                this.state[targetField] = String(res.location_id);
+                this.state.pendingMove = null;
+                this.notification.add(res.message, { type: "success" });
+            } else {
+                this.notification.add(res.message, { type: "danger" });
+            }
+        } catch {
+            // Usuario cerró el escáner
+        }
     }
 
     async onScanCamera() {
@@ -163,16 +191,7 @@ export class OulalabBarcodeOperator extends Component {
     }
 
     async processScannedCode(code) {
-        if (this.state.screen === "inventory") {
-            const res = await this.orm.call("oulalab.barcode.operator", "operator_inventory_scan", [
-                code,
-                this.state.selectedLocationId ? Number(this.state.selectedLocationId) : false,
-            ]);
-            if (res.ok && res.type === "location") {
-                this.state.selectedLocationId = String(res.location_id);
-            }
-            this.pushLog(res.ok, res.message);
-        } else if (this.isOrderScreen && this.state.activePickingId) {
+        if (this.isOrderScreen && this.state.activePickingId) {
             const res = await this.orm.call("oulalab.barcode.operator", "operator_picking_scan", [
                 this.state.activePickingId,
                 code,
@@ -181,42 +200,113 @@ export class OulalabBarcodeOperator extends Component {
                 await this.loadPickings();
             }
             this.pushLog(res.ok, res.message);
-        } else if (this.state.screen === "internal_rack") {
-            const res = await this.orm.call("oulalab.barcode.operator", "operator_move_garment", [
-                code,
-                "internal_rack",
-                this.state.selectedLocationId ? Number(this.state.selectedLocationId) : false,
-                "",
-            ]);
-            if (res.ok && res.type === "location") {
-                this.state.selectedLocationId = String(res.location_id);
-            }
-            this.pushLog(res.ok, res.message);
-        } else if (this.state.screen === "5asec") {
-            const res = await this.orm.call("oulalab.barcode.operator", "operator_move_garment", [
-                code,
-                this.state.fiveAsecMode,
-                this.state.fiveAsecMode === "from_5asec" && this.state.selectedLocationId
-                    ? Number(this.state.selectedLocationId)
-                    : false,
-                "",
-            ]);
-            if (res.ok && res.type === "location") {
-                this.state.selectedLocationId = String(res.location_id);
-            }
-            this.pushLog(res.ok, res.message);
-        } else if (this.state.screen === "repair") {
-            const res = await this.orm.call("oulalab.barcode.operator", "operator_move_garment", [
-                code,
-                "to_repair",
-                false,
-                this.state.repairNote || "",
-            ]);
-            if (res.ok) {
-                this.state.repairNote = "";
-            }
-            this.pushLog(res.ok, res.message);
+            this.focusScanInput();
+            return;
         }
+
+        // Flujos con previsualización visual de Ubicación Actual y validaciones
+        let flowType = this.state.screen;
+        if (flowType === "5asec") {
+            flowType = this.state.fiveAsecMode;
+        } else if (flowType === "repair") {
+            flowType = "to_repair";
+        }
+
+        const srcId = flowType === "internal_rack" && this.state.sourceLocationId
+            ? Number(this.state.sourceLocationId)
+            : false;
+        const dstId = ["inventory", "internal_rack", "from_5asec"].includes(flowType) && this.state.selectedLocationId
+            ? Number(this.state.selectedLocationId)
+            : false;
+
+        const res = await this.orm.call("oulalab.barcode.operator", "operator_preview_garment", [
+            code,
+            flowType,
+            srcId,
+            dstId,
+        ]);
+
+        if (!res.ok) {
+            this.pushLog(false, res.message);
+            this.focusScanInput();
+            return;
+        }
+
+        if (res.type === "location") {
+            this.state.selectedLocationId = String(res.location_id);
+            this.state.pendingMove = null;
+            this.pushLog(true, res.message);
+            this.focusScanInput();
+            return;
+        }
+
+        if (flowType === "inventory") {
+            const already = this.state.inventoryQueue.some((i) => i.product_id === res.product_id);
+            if (already) {
+                this.notification.add(`${res.sku || res.name} ya está en la lista de inventario.`, { type: "warning" });
+            } else {
+                this.state.inventoryQueue.unshift(res);
+                this.notification.add(`Agregada al conteo: ${res.sku || res.name}`, { type: "info" });
+            }
+        } else {
+            this.state.pendingMove = { ...res, flowType };
+        }
+        this.focusScanInput();
+    }
+
+    removeInventoryItem(productId) {
+        this.state.inventoryQueue = this.state.inventoryQueue.filter((i) => i.product_id !== productId);
+    }
+
+    async onConfirmInventory() {
+        if (!this.state.inventoryQueue.length) return;
+        this.state.loading = true;
+        try {
+            const productIds = this.state.inventoryQueue.map((i) => i.product_id);
+            const res = await this.orm.call("oulalab.barcode.operator", "operator_inventory_confirm", [
+                Number(this.state.selectedLocationId),
+                productIds,
+            ]);
+            this.pushLog(res.ok, res.message);
+            if (res.ok) {
+                this.state.inventoryQueue = [];
+            }
+        } finally {
+            this.state.loading = false;
+            this.focusScanInput();
+        }
+    }
+
+    async onConfirmPendingMove() {
+        const pm = this.state.pendingMove;
+        if (!pm) return;
+        this.state.loading = true;
+        try {
+            const srcId = pm.flowType === "internal_rack" && this.state.sourceLocationId
+                ? Number(this.state.sourceLocationId)
+                : false;
+            const res = await this.orm.call("oulalab.barcode.operator", "operator_move_garment_confirmed", [
+                pm.product_id,
+                pm.flowType,
+                srcId,
+                pm.target_location_id || false,
+                pm.flowType === "to_repair" ? (this.state.repairNote || "") : "",
+            ]);
+            this.pushLog(res.ok, res.message);
+            if (res.ok) {
+                this.state.pendingMove = null;
+                if (pm.flowType === "to_repair") {
+                    this.state.repairNote = "";
+                }
+            }
+        } finally {
+            this.state.loading = false;
+            this.focusScanInput();
+        }
+    }
+
+    cancelPendingMove() {
+        this.state.pendingMove = null;
         this.focusScanInput();
     }
 
