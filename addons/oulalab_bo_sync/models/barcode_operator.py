@@ -7,7 +7,7 @@ class OulalabBarcodeOperator(models.AbstractModel):
     _description = 'Motor Móvil de Código de Barras y Unicidad de Inventario OulaLab'
 
     # -------------------------------------------------------------------------
-    # HELPERS DE BÚSQUEDA (PRENDA / UBICACIÓN / TIPO DE OPERACIÓN)
+    # HELPERS DE BÚSQUEDA Y UBICACIÓN ACTUAL
     # -------------------------------------------------------------------------
     @api.model
     def _clean_scanned_code(self, raw_code):
@@ -21,7 +21,7 @@ class OulalabBarcodeOperator(models.AbstractModel):
         code = self._clean_scanned_code(raw_code)
         if not code:
             return self.env['product.product']
-        Product = self.env['product.product']
+        Product = self.env['product.product'].with_context(active_test=False)
         prod = Product.search([
             '|', ('barcode', '=ilike', code), ('default_code', '=ilike', code),
         ], limit=1)
@@ -53,8 +53,23 @@ class OulalabBarcodeOperator(models.AbstractModel):
         return PT.browse()
 
     @api.model
+    def _get_product_current_location(self, product):
+        """Obtiene la ubicación física actual del producto (quant positivo > campo Studio)."""
+        Quant = self.env['stock.quant'].sudo()
+        q = Quant.search([
+            ('product_id', '=', product.id),
+            ('location_id.usage', 'in', ('internal', 'transit', 'customer')),
+            ('quantity', '>', 0),
+        ], order='lot_id desc, quantity desc, in_date desc', limit=1)
+        if q:
+            return q.location_id
+        studio_loc = getattr(product.product_tmpl_id, 'x_studio_ubicacion_actual_1', False)
+        if studio_loc:
+            return studio_loc
+        return self.env['stock.location'].browse()
+
+    @api.model
     def _get_picking_types_for_mode(self, op_mode='picking', line_filter='all'):
-        """Retorna los stock.picking.type según el modo: picking, delivery o return."""
         if op_mode == 'delivery':
             pt_tcn = self._find_picking_type_by_keywords(['entrega pedido tcn'])
             pt_btl = self._find_picking_type_by_keywords(['entrega pedido btl'])
@@ -71,6 +86,147 @@ class OulalabBarcodeOperator(models.AbstractModel):
         if line_filter in ('all', 'btl') and pt_btl:
             pt_ids.append(pt_btl.id)
         return pt_ids, pt_tcn, pt_btl
+
+    @api.model
+    def operator_lookup_location(self, raw_code):
+        """Resuelve un código de barras o nombre de ubicación interna (Rack)."""
+        code = self._clean_scanned_code(raw_code)
+        if not code:
+            return {'ok': False, 'message': 'Código de ubicación vacío.'}
+        loc = self.env['stock.location'].search([
+            ('usage', '=', 'internal'),
+            '|', ('barcode', '=ilike', code), ('complete_name', '=ilike', code),
+        ], limit=1)
+        if not loc:
+            return {'ok': False, 'message': f"Ubicación no encontrada para '{code}'."}
+        return {
+            'ok': True,
+            'location_id': loc.id,
+            'location_name': loc.complete_name,
+            'message': f"Ubicación seleccionada: {loc.complete_name}",
+        }
+
+    # -------------------------------------------------------------------------
+    # VALIDACIONES DE INCOHERENCIA Y PREVISUALIZACIÓN VISUAL
+    # -------------------------------------------------------------------------
+    @api.model
+    def _validate_flow_coherence(self, prod, flow_type, src_loc, dest_loc, explicit_src_loc=False):
+        """Retorna (ok, error_message) bloqueando movimientos incoherentes o no permitidos."""
+        if not prod.active:
+            return False, f"Operación bloqueada: '{prod.default_code or prod.name}' está archivado."
+        if prod.type != 'consu':
+            return False, f"Operación bloqueada: '{prod.name}' es un Servicio y no admite movimientos de inventario."
+
+        src_name = (src_loc.complete_name or '').lower() if src_loc else ''
+        in_rental = ('alquileres' in src_name) or (src_loc and src_loc.usage == 'customer')
+        in_5asec = any(k in src_name for k in ('5asec', 'lavado'))
+        in_repair = any(k in src_name for k in ('reparaciones', 'reparacion'))
+
+        if flow_type == 'inventory':
+            if not dest_loc:
+                return False, "Selecciona o escanea un Rack destino antes de escanear prendas."
+            return True, ''
+
+        if not dest_loc:
+            return False, "Selecciona o escanea la ubicación destino."
+
+        # Bloqueo general: prenda en poder de cliente (Alquileres) no se puede mover por transferencia/5asec/reparación
+        if in_rental:
+            return False, (
+                f"Operación no permitida: {prod.default_code or prod.name} figura en '{src_loc.complete_name}' "
+                f"(en poder de cliente). Debes registrar primero su Devolución de Cliente."
+            )
+
+        # Bloqueo: origen y destino iguales
+        if src_loc and dest_loc and src_loc.id == dest_loc.id:
+            return False, f"Movimiento redundante: {prod.default_code or prod.name} ya se encuentra en '{dest_loc.complete_name}'."
+
+        if flow_type == 'internal_rack':
+            if explicit_src_loc and src_loc and src_loc.id != explicit_src_loc.id:
+                return False, (
+                    f"Origen no coincide: indicaste '{explicit_src_loc.name}', pero {prod.default_code or prod.name} "
+                    f"figura actualmente en '{src_loc.complete_name}'."
+                )
+            if explicit_src_loc and dest_loc and explicit_src_loc.id == dest_loc.id:
+                return False, "El Rack de Origen y el Rack de Destino no pueden ser el mismo."
+
+        elif flow_type == 'to_5asec':
+            if in_5asec:
+                return False, f"{prod.default_code or prod.name} ya se encuentra en 5asec ({src_loc.complete_name})."
+
+        elif flow_type == 'from_5asec':
+            if not in_5asec:
+                return False, (
+                    f"Operación no permitida: {prod.default_code or prod.name} NO está en 5asec "
+                    f"(ubicación actual: '{src_loc.complete_name if src_loc else 'Sin stock'}')."
+                )
+
+        elif flow_type == 'to_repair':
+            if in_repair:
+                return False, f"{prod.default_code or prod.name} ya se encuentra en Reparaciones ({src_loc.complete_name})."
+
+        return True, ''
+
+    @api.model
+    def operator_preview_garment(self, raw_code, flow_type, source_location_id=False, target_location_id=False):
+        """
+        Previsualiza una prenda escaneada SIN ejecutar el movimiento todavía.
+        Devuelve su ubicación actual en Odoo, destino y valida incoherencias.
+        """
+        code = self._clean_scanned_code(raw_code)
+        if not code:
+            return {'ok': False, 'message': 'Código vacío.'}
+
+        # Si el usuario escaneó una ubicación en vez de prenda, avisar para actualizar el destino
+        if flow_type in ('inventory', 'from_5asec', 'internal_rack'):
+            scanned_loc = self.env['stock.location'].search([
+                ('usage', '=', 'internal'),
+                '|', ('barcode', '=ilike', code), ('complete_name', '=ilike', code),
+            ], limit=1)
+            if scanned_loc:
+                return {
+                    'ok': True,
+                    'type': 'location',
+                    'location_id': scanned_loc.id,
+                    'location_name': scanned_loc.complete_name,
+                    'message': f"Rack destino seleccionado: {scanned_loc.complete_name}",
+                }
+
+        prod = self._find_product_by_scan(code)
+        if not prod:
+            return {'ok': False, 'message': f"Prenda no encontrada para el código '{code}'."}
+
+        curr_loc = self._get_product_current_location(prod)
+        explicit_src_loc = self.env['stock.location'].browse(int(source_location_id)).exists() if source_location_id else False
+
+        if flow_type == 'to_5asec':
+            dest_loc = self._find_location_by_keywords(['5asec', 'lavado'])
+        elif flow_type == 'to_repair':
+            dest_loc = self._find_location_by_keywords(['reparaciones', 'reparacion'])
+        else:
+            dest_loc = self.env['stock.location'].browse(int(target_location_id)).exists() if target_location_id else False
+
+        ok, err_msg = self._validate_flow_coherence(prod, flow_type, curr_loc, dest_loc, explicit_src_loc=explicit_src_loc)
+        if not ok:
+            return {'ok': False, 'message': err_msg}
+
+        warning = ''
+        if flow_type == 'inventory' and curr_loc and ('alquileres' in (curr_loc.complete_name or '').lower()):
+            warning = 'Atención: figuraba en Alquileres (cliente). Al confirmar pasará a este Rack.'
+
+        return {
+            'ok': True,
+            'type': 'preview',
+            'product_id': prod.id,
+            'sku': prod.default_code or prod.barcode or '',
+            'name': prod.name,
+            'current_location_id': curr_loc.id if curr_loc else False,
+            'current_location_name': curr_loc.complete_name if curr_loc else 'Sin ubicación / Stock 0',
+            'target_location_id': dest_loc.id if dest_loc else False,
+            'target_location_name': dest_loc.complete_name if dest_loc else '',
+            'warning': warning,
+            'message': f"Prenda lista: {prod.default_code or prod.name}",
+        }
 
     # -------------------------------------------------------------------------
     # REGLA DE UNICIDAD: QTY = 1, SIN NÚMERO DE SERIE, EN UNA SOLA UBICACIÓN
@@ -116,7 +272,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
         adjusted_serials = 0
         adjusted_others = 0
 
-        # 1. Ajustar a 0 todos los quants con número de serie (quantity > 0 o < 0)
         serial_quants = Quant.search([
             ('product_id', 'in', related_products.ids),
             ('location_id.usage', '=', 'internal'),
@@ -131,7 +286,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
         if product.product_tmpl_id.tracking != 'none':
             product.product_tmpl_id.sudo().write({'tracking': 'none'})
 
-        # 2. Ajustar a 0 quants sin serie en ubicaciones distintas a target_location
         other_quants = Quant.search([
             ('product_id', 'in', related_products.ids),
             ('location_id.usage', '=', 'internal'),
@@ -144,7 +298,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
             oq.with_context(inventory_name=f"Consolidación ubicación única ({product.default_code or product.name})").action_apply_inventory()
             adjusted_others += 1
 
-        # 3. Garantizar quantity = 1 sin número de serie en target_location
         target_quant = Quant.search([
             ('product_id', '=', product.id),
             ('location_id', '=', target_location.id),
@@ -168,6 +321,38 @@ class OulalabBarcodeOperator(models.AbstractModel):
             'adjusted_serials': adjusted_serials,
             'adjusted_others': adjusted_others,
             'location': target_location.complete_name,
+        }
+
+    @api.model
+    def operator_inventory_confirm(self, location_id, product_ids):
+        """Valida en lote todas las prendas escaneadas en la sesión de Inventario."""
+        if not location_id:
+            return {'ok': False, 'message': 'Debe seleccionar un Rack destino.'}
+        if not product_ids:
+            return {'ok': False, 'message': 'No hay prendas escaneadas para validar.'}
+
+        target_loc = self.env['stock.location'].browse(int(location_id)).exists()
+        if not target_loc:
+            return {'ok': False, 'message': 'Ubicación destino no encontrada.'}
+
+        products = self.env['product.product'].browse([int(pid) for pid in set(product_ids)]).exists()
+        total_serials = 0
+        total_others = 0
+        count = 0
+        for prod in products:
+            if prod.type != 'consu':
+                continue
+            res = self.enforce_single_unit_no_serial(prod, target_location=target_loc)
+            total_serials += res['adjusted_serials']
+            total_others += res['adjusted_others']
+            count += 1
+
+        return {
+            'ok': True,
+            'message': (
+                f"Inventario validado: {count} prenda(s) en {target_loc.name} "
+                f"({total_serials} series a 0, {total_others} ubicaciones previas limpiadas)."
+            ),
         }
 
     @api.model
@@ -253,58 +438,7 @@ class OulalabBarcodeOperator(models.AbstractModel):
         }
 
     # -------------------------------------------------------------------------
-    # 1. MODO INVENTARIO RÁPIDO
-    # -------------------------------------------------------------------------
-    @api.model
-    def operator_inventory_scan(self, raw_code, location_id=False):
-        code = self._clean_scanned_code(raw_code)
-        if not code:
-            return {'ok': False, 'message': 'Código vacío.'}
-
-        loc = self.env['stock.location'].search([
-            ('usage', '=', 'internal'),
-            '|', ('barcode', '=ilike', code), ('complete_name', '=ilike', code),
-        ], limit=1)
-        if loc:
-            return {
-                'ok': True,
-                'type': 'location',
-                'location_id': loc.id,
-                'location_name': loc.complete_name,
-                'message': f"Ubicación activa: {loc.complete_name}",
-            }
-
-        if not location_id:
-            return {'ok': False, 'message': 'Primero selecciona o escanea el Rack / Ubicación.'}
-
-        target_loc = self.env['stock.location'].browse(int(location_id)).exists()
-        if not target_loc:
-            return {'ok': False, 'message': 'Ubicación no encontrada.'}
-
-        prod = self._find_product_by_scan(code)
-        if not prod:
-            return {'ok': False, 'message': f"Prenda no encontrada para el código '{code}'."}
-
-        res = self.enforce_single_unit_no_serial(prod, target_location=target_loc)
-        extra = []
-        if res['adjusted_serials']:
-            extra.append(f"{res['adjusted_serials']} serie(s) ajustadas a 0")
-        if res['adjusted_others']:
-            extra.append(f"{res['adjusted_others']} ubicación(es) previa(s) limpiada(s)")
-        detail = f" ({', '.join(extra)})" if extra else ""
-
-        return {
-            'ok': True,
-            'type': 'product',
-            'product_id': prod.id,
-            'sku': prod.default_code or prod.barcode or '',
-            'name': prod.name,
-            'location_name': target_loc.complete_name,
-            'message': f"OK: {prod.default_code or prod.name} = 1 en {target_loc.name}{detail}",
-        }
-
-    # -------------------------------------------------------------------------
-    # 2. MODOS POR PEDIDO: PICKING / ENTREGAS A CLIENTES / DEVOLUCIONES
+    # MODOS POR PEDIDO: PICKING / ENTREGAS A CLIENTES / DEVOLUCIONES
     # -------------------------------------------------------------------------
     @api.model
     def get_pending_picking_orders(self, line_filter='all', op_mode='picking'):
@@ -329,7 +463,7 @@ class OulalabBarcodeOperator(models.AbstractModel):
             for mv in pk.move_ids.filtered(lambda m: m.state != 'cancel'):
                 qty_req = mv.product_uom_qty
                 qty_done = sum(mv.move_line_ids.mapped('quantity'))
-                curr_loc = getattr(mv.product_id.product_tmpl_id, 'x_studio_ubicacion_actual_1', False)
+                curr_loc = self._get_product_current_location(mv.product_id)
                 loc_label = curr_loc.complete_name if curr_loc else mv.location_id.complete_name
                 lines.append({
                     'move_id': mv.id,
@@ -414,85 +548,45 @@ class OulalabBarcodeOperator(models.AbstractModel):
         return {'ok': True, 'message': f"Operación {pk.origin or pk.name} validada correctamente."}
 
     # -------------------------------------------------------------------------
-    # 3. MOVIMIENTOS DIRECTOS: 5ASEC / REPARACIÓN / TRANSFERENCIA RACK A RACK
+    # EJECUCIÓN CONFIRMADA DE MOVIMIENTO: 5ASEC / REPARACIÓN / RACK A RACK
     # -------------------------------------------------------------------------
     @api.model
-    def operator_move_garment(self, raw_code, flow_type, target_location_id=False, note=''):
-        """
-        flow_type:
-          - 'to_5asec': mueve la prenda a 5asec
-          - 'from_5asec': retorna la prenda desde 5asec al Rack destino
-          - 'to_repair': mueve la prenda a Reparaciones
-          - 'internal_rack': transfiere la prenda desde su ubicación actual al Rack destino (Rack X -> Rack Y)
-        """
-        code = self._clean_scanned_code(raw_code)
-        if not code:
-            return {'ok': False, 'message': 'Código vacío.'}
-
-        # Permitir escanear etiqueta de Rack para cambiar el destino en 'from_5asec' o 'internal_rack'
-        if flow_type in ('from_5asec', 'internal_rack'):
-            scanned_loc = self.env['stock.location'].search([
-                ('usage', '=', 'internal'),
-                '|', ('barcode', '=ilike', code), ('complete_name', '=ilike', code),
-            ], limit=1)
-            if scanned_loc:
-                return {
-                    'ok': True,
-                    'type': 'location',
-                    'location_id': scanned_loc.id,
-                    'location_name': scanned_loc.complete_name,
-                    'message': f"Rack destino seleccionado: {scanned_loc.complete_name}",
-                }
-
-        prod = self._find_product_by_scan(code)
+    def operator_move_garment_confirmed(self, product_id, flow_type, source_location_id=False, target_location_id=False, note=''):
+        prod = self.env['product.product'].browse(int(product_id)).exists()
         if not prod:
-            return {'ok': False, 'message': f"Prenda no encontrada para '{code}'."}
+            return {'ok': False, 'message': 'Prenda no encontrada.'}
 
-        self.enforce_single_unit_no_serial(prod)
-        curr_quant = self.env['stock.quant'].sudo().search([
-            ('product_id', '=', prod.id),
-            ('location_id.usage', '=', 'internal'),
-            ('lot_id', '=', False),
-            ('quantity', '>', 0),
-        ], limit=1)
-        src_loc = curr_quant.location_id if curr_quant else self._find_location_by_keywords(['bod shw rm', 'racks'])
+        src_loc = self._get_product_current_location(prod)
+        explicit_src_loc = self.env['stock.location'].browse(int(source_location_id)).exists() if source_location_id else False
 
         if flow_type == 'to_5asec':
             dest_loc = self._find_location_by_keywords(['5asec', 'lavado'])
             pt = self._find_picking_type_by_keywords(['entrega a servicio lavado 5asec', 'traslados internos'])
             label = 'Enviada a 5asec'
         elif flow_type == 'from_5asec':
-            if not target_location_id:
-                return {'ok': False, 'message': 'Selecciona o escanea el Rack destino antes de escanear la prenda.'}
-            dest_loc = self.env['stock.location'].browse(int(target_location_id)).exists()
+            dest_loc = self.env['stock.location'].browse(int(target_location_id)).exists() if target_location_id else False
             pt = self._find_picking_type_by_keywords(['recibo servicio lavado 5asec', 'traslados internos'])
-            label = f"Retornada de 5asec a {dest_loc.name}"
+            label = f"Retornada de 5asec a {dest_loc.name}" if dest_loc else 'Retorno 5asec'
         elif flow_type == 'to_repair':
             dest_loc = self._find_location_by_keywords(['reparaciones', 'reparacion'])
             pt = self._find_picking_type_by_keywords(['reparaci', 'traslados internos'])
             label = 'Enviada a Reparación'
         elif flow_type == 'internal_rack':
-            if not target_location_id:
-                return {'ok': False, 'message': 'Selecciona o escanea el Rack destino antes de escanear la prenda.'}
-            dest_loc = self.env['stock.location'].browse(int(target_location_id)).exists()
+            dest_loc = self.env['stock.location'].browse(int(target_location_id)).exists() if target_location_id else False
             pt = self._find_picking_type_by_keywords(['traslados internos stock la dehesa', 'traslados internos'])
-            label = f"Movida de {src_loc.name} → {dest_loc.name}"
+            label = f"Movida de {src_loc.name if src_loc else 'Origen'} → {dest_loc.name if dest_loc else 'Destino'}"
         else:
             return {'ok': False, 'message': f"Flujo no reconocido: {flow_type}"}
 
-        if not dest_loc:
-            return {'ok': False, 'message': f"No se encontró la ubicación destino para '{flow_type}'."}
+        ok, err_msg = self._validate_flow_coherence(prod, flow_type, src_loc, dest_loc, explicit_src_loc=explicit_src_loc)
+        if not ok:
+            return {'ok': False, 'message': err_msg}
+
+        self.enforce_single_unit_no_serial(prod, target_location=src_loc if src_loc and src_loc.usage == 'internal' else False)
+        if not src_loc or src_loc.usage != 'internal':
+            src_loc = self._find_location_by_keywords(['bod shw rm', 'racks'])
         if not pt:
             pt = self.env['stock.picking.type'].search([('code', '=', 'internal')], limit=1)
-
-        if src_loc.id == dest_loc.id:
-            return {
-                'ok': True,
-                'type': 'product',
-                'sku': prod.default_code or '',
-                'name': prod.name,
-                'message': f"{prod.default_code or prod.name} ya se encontraba en {dest_loc.name}.",
-            }
 
         picking = self.env['stock.picking'].create({
             'picking_type_id': pt.id,
@@ -528,9 +622,5 @@ class OulalabBarcodeOperator(models.AbstractModel):
 
         return {
             'ok': True,
-            'type': 'product',
-            'sku': prod.default_code or prod.barcode or '',
-            'name': prod.name,
-            'picking_name': picking.name,
             'message': f"{label}: {prod.default_code or prod.name} ({picking.name})",
         }
