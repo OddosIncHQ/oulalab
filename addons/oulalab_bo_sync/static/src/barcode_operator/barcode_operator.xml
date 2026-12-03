@@ -78,7 +78,7 @@
                         <label class="form-label fw-bold mb-0">1. Rack / Ubicación física actual</label>
                         <select class="form-select" t-model="state.selectedLocationId">
                             <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
-                                <option t-att-value="String(rk.id)" t-esc="rk.name"/>
+                                <option t-att-value="rk.id" t-esc="rk.name"/>
                             </t>
                         </select>
                         <label class="form-label fw-bold mb-0 mt-2">2. Escanea QR de prenda (o etiqueta de Rack)</label>
@@ -180,7 +180,7 @@
                             <label class="form-label fw-bold mb-1">Rack destino</label>
                             <select class="form-select" t-model="state.selectedLocationId">
                                 <t t-foreach="state.racks" t-as="rk" t-key="rk.id">
-                                    <option t-att-value="String(rk.id)" t-esc="rk.name"/>
+                                    <option t-att-value="rk.id" t-esc="rk.name"/>
                                 </t>
                             </select>
                         </div>
