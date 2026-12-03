@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="action_oulalab_barcode_operator" model="ir.actions.client">
+        <field name="name">Operaciones QR OulaLab</field>
+        <field name="tag">oulalab_barcode_operator</field>
+    </record>
+
+    <menuitem id="menu_oulalab_barcode_operator_root"
+              name="Operaciones QR"
+              action="action_oulalab_barcode_operator"
+              web_icon="stock_barcode,static/description/icon.png"
+              sequence="15"/>
+</odoo>
