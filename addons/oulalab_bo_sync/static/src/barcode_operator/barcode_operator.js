@@ -3,7 +3,7 @@
 import { Component, onMounted, useRef, useState } from "@odoo/owl";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
-import { isBarcodeScannerSupported, scanBarcode } from "@web/core/barcode/barcode_dialog";
+import { scanBarcode } from "@web/core/barcode/barcode_dialog";
 
 export class OulalabBarcodeOperator extends Component {
     static template = "oulalab_bo_sync.BarcodeOperator";
@@ -12,7 +12,11 @@ export class OulalabBarcodeOperator extends Component {
         this.orm = useService("orm");
         this.notification = useService("notification");
         this.scanInputRef = useRef("scanInput");
-        this.hasCamera = isBarcodeScannerSupported();
+        this.hasCamera = Boolean(
+            typeof scanBarcode === "function" &&
+            navigator.mediaDevices &&
+            navigator.mediaDevices.getUserMedia
+        );
 
         this.state = useState({
             screen: "home", // home | inventory | picking | 5asec | repair
