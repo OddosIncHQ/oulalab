@@ -131,16 +131,21 @@
                 <div t-if="state.inventoryQueue.length" class="d-flex flex-column gap-2">
                     <div class="list-group shadow-sm">
                         <t t-foreach="state.inventoryQueue" t-as="item" t-key="item.product_id">
-                            <div class="list-group-item d-flex justify-content-between align-items-start gap-2">
-                                <div>
-                                    <div class="fw-bold" t-esc="item.sku or item.name"/>
-                                    <small class="d-block" t-esc="item.name"/>
+                            <div class="list-group-item d-flex justify-content-between align-items-center gap-2">
+                                <img t-att-src="item.image_url" alt="" class="rounded border flex-shrink-0"
+                                     style="width:48px;height:60px;object-fit:cover;background:#eee;"/>
+                                <div class="flex-grow-1" style="min-width:0;">
+                                    <div class="d-flex align-items-center gap-1 flex-wrap">
+                                        <span class="fw-bold" t-esc="item.sku or item.name"/>
+                                        <span t-if="item.size" class="badge text-bg-dark">Talla <t t-esc="item.size"/></span>
+                                    </div>
+                                    <small class="d-block text-truncate" t-esc="item.name"/>
                                     <small class="text-muted d-block">
                                         <b>Actual:</b> <t t-esc="item.current_location_name"/>
                                     </small>
                                     <small t-if="item.warning" class="text-danger fw-semibold d-block" t-esc="item.warning"/>
                                 </div>
-                                <button class="btn btn-sm btn-outline-danger" t-on-click="() => this.removeInventoryItem(item.product_id)">
+                                <button class="btn btn-sm btn-outline-danger flex-shrink-0" t-on-click="() => this.removeInventoryItem(item.product_id)">
                                     <i class="fa fa-times"/>
                                 </button>
                             </div>
@@ -266,9 +271,16 @@
                         Confirmar Movimiento de Prenda
                     </div>
                     <div class="card-body d-flex flex-column gap-2">
-                        <div>
-                            <div class="fw-bold fs-6" t-esc="state.pendingMove.sku or state.pendingMove.name"/>
-                            <div class="small text-muted" t-esc="state.pendingMove.name"/>
+                        <div class="d-flex align-items-center gap-3">
+                            <img t-att-src="state.pendingMove.image_url" alt="" class="rounded border flex-shrink-0"
+                                 style="width:56px;height:70px;object-fit:cover;background:#eee;"/>
+                            <div class="flex-grow-1" style="min-width:0;">
+                                <div class="d-flex align-items-center gap-2 flex-wrap">
+                                    <span class="fw-bold fs-6" t-esc="state.pendingMove.sku or state.pendingMove.name"/>
+                                    <span t-if="state.pendingMove.size" class="badge text-bg-dark">Talla <t t-esc="state.pendingMove.size"/></span>
+                                </div>
+                                <div class="small text-muted" t-esc="state.pendingMove.name"/>
+                            </div>
                         </div>
                         <div class="p-2 rounded bg-light border small">
                             <div><i class="fa fa-map-marker text-danger me-1"/><b>Ubicación Actual:</b> <t t-esc="state.pendingMove.current_location_name"/></div>
@@ -321,6 +333,7 @@
                     </t>
                 </div>
 
+                <!-- Detalle de orden ordenado por Rack con foto miniatura y talla -->
                 <div t-else="" class="d-flex flex-column gap-2">
                     <div class="d-flex justify-content-between align-items-center">
                         <button class="btn btn-sm btn-outline-secondary" t-on-click="() => { this.state.activePickingId = null; }">
@@ -339,14 +352,24 @@
 
                     <div class="list-group shadow-sm">
                         <t t-foreach="activePicking.lines" t-as="ln" t-key="ln.move_id">
-                            <div class="list-group-item d-flex justify-content-between align-items-center"
+                            <div class="list-group-item d-flex align-items-center gap-3 py-2"
                                  t-att-class="ln.done ? 'list-group-item-success' : ''">
-                                <div>
-                                    <div class="fw-bold" t-esc="ln.sku or ln.barcode"/>
-                                    <small class="d-block" t-esc="ln.name"/>
-                                    <small class="text-muted"><i class="fa fa-map-marker me-1"/><t t-esc="ln.location"/></small>
+                                <img t-att-src="ln.image_url" alt="" class="rounded border flex-shrink-0"
+                                     style="width:56px;height:70px;object-fit:cover;background:#eee;"/>
+                                <div class="flex-grow-1" style="min-width:0;">
+                                    <div class="d-flex align-items-center gap-1 flex-wrap mb-1">
+                                        <span class="badge text-bg-primary">
+                                            <i class="fa fa-map-marker me-1"/><t t-esc="ln.location_short"/>
+                                        </span>
+                                        <span t-if="ln.size" class="badge text-bg-dark">
+                                            Talla <t t-esc="ln.size"/>
+                                        </span>
+                                    </div>
+                                    <div class="fw-bold text-truncate" t-esc="ln.sku or ln.barcode"/>
+                                    <small class="d-block text-truncate" t-esc="ln.name"/>
+                                    <small class="text-muted d-block text-truncate" t-esc="ln.location"/>
                                 </div>
-                                <span class="badge fs-6" t-att-class="ln.done ? 'text-bg-success' : 'text-bg-secondary'">
+                                <span class="badge fs-6 flex-shrink-0" t-att-class="ln.done ? 'text-bg-success' : 'text-bg-secondary'">
                                     <t t-esc="ln.qty_done"/>/<t t-esc="ln.qty_req"/>
                                 </span>
                             </div>
