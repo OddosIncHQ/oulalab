@@ -15,3 +15,4 @@ from . import investor_dashboard
 from . import audit_inconsistency
 from . import rental_route_planner
 from . import barcode_operator
+from . import stock_location
