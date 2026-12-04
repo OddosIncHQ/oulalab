@@ -138,8 +138,8 @@ class OulalabBarcodeOperator(models.AbstractModel):
     def _validate_flow_coherence(self, prod, flow_type, src_loc, dest_loc, explicit_src_loc=False):
         if not prod.active:
             return False, f"Operación bloqueada: '{prod.default_code or prod.name}' está archivado."
-        if prod.type != 'consu':
-            return False, f"Operación bloqueada: '{prod.name}' es un Servicio y no admite movimientos de inventario."
+        if prod.type != 'consu' or not prod.is_storable:
+            return False, f"Operación bloqueada: '{prod.name}' no es un producto almacenable (es Servicio o Consumible)."
 
         src_name = (src_loc.complete_name or '').lower() if src_loc else ''
         in_rental = ('alquileres' in src_name) or (src_loc and src_loc.usage == 'customer')
@@ -253,7 +253,7 @@ class OulalabBarcodeOperator(models.AbstractModel):
     # -------------------------------------------------------------------------
     @api.model
     def enforce_single_unit_no_serial(self, product, target_location=False):
-        if not product or product.type != 'consu':
+        if not product or product.type != 'consu' or not product.is_storable:
             return {'adjusted_serials': 0, 'adjusted_others': 0, 'location': ''}
 
         Quant = self.env['stock.quant'].sudo()
@@ -354,7 +354,7 @@ class OulalabBarcodeOperator(models.AbstractModel):
         total_others = 0
         count = 0
         for prod in products:
-            if prod.type != 'consu':
+            if prod.type != 'consu' or not prod.is_storable:
                 continue
             res = self.enforce_single_unit_no_serial(prod, target_location=target_loc)
             total_serials += res['adjusted_serials']
@@ -375,6 +375,7 @@ class OulalabBarcodeOperator(models.AbstractModel):
             ('active', '=', True),
             ('rent_ok', '=', True),
             ('type', '=', 'consu'),
+            ('is_storable', '=', True),
             ('default_code', '!=', 'OULABAGRENT'),
         ])
         Quant = self.env['stock.quant'].sudo()
