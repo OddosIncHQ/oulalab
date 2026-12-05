@@ -16,3 +16,4 @@ from . import audit_inconsistency
 from . import rental_route_planner
 from . import barcode_operator
 from . import stock_location
+from . import bo_cycle_sync
