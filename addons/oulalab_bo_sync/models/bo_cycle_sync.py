@@ -7,6 +7,8 @@ class OulalabBoCycleSync(models.AbstractModel):
     _name = 'oulalab.bo.cycle.sync'
     _description = 'Sincronización Continua de Ciclos OULAPLAN (Orden Inicial + Swap)'
 
+    EXCLUDED_CYCLES = ('Cambio', 'Reemplazo')
+
     # -------------------------------------------------------------------------
     # 1. MALLA CONTRACTUAL DE CICLOS (2 BLOQUES POR MES)
     # -------------------------------------------------------------------------
@@ -39,10 +41,9 @@ class OulalabBoCycleSync(models.AbstractModel):
 
             init_end = month_start + timedelta(days=15)
             swap_nominal_start = init_end + timedelta(days=1)
-            swap_window_start = month_start + timedelta(days=4)   # Día 5 del ciclo
+            swap_window_start = month_start + timedelta(days=4)              # Día 5 del ciclo
             swap_window_end = min(month_start + timedelta(days=19), curr_y)  # Día 20 del ciclo (tope Y_K)
 
-            # Bloque 1: Orden Inicial
             slots.append({
                 'month': month_idx,
                 'ciclo': 'Orden Inicial',
@@ -52,10 +53,9 @@ class OulalabBoCycleSync(models.AbstractModel):
                 'match_max_date': month_start + timedelta(days=8),
                 'bo_min_date': month_start - timedelta(days=5),
                 'bo_max_date': month_start + timedelta(days=8),
-                'expired': today > curr_y,  # Solo generar auxiliar cancelada si terminó el Mes K
+                'expired': today > curr_y,
             })
 
-            # Bloque 2: Swap (término siempre en Y_K)
             slots.append({
                 'month': month_idx,
                 'ciclo': 'Swap',
@@ -65,7 +65,7 @@ class OulalabBoCycleSync(models.AbstractModel):
                 'match_max_date': curr_y + timedelta(days=5),
                 'bo_min_date': swap_window_start,
                 'bo_max_date': swap_window_end,
-                'expired': today > swap_window_end,  # Solo generar auxiliar cancelada tras vencer el día 20
+                'expired': today > swap_window_end,
             })
 
             prev_y = curr_y
@@ -87,23 +87,28 @@ class OulalabBoCycleSync(models.AbstractModel):
             vals[field_name] = record_or_value.name if hasattr(record_or_value, 'name') else str(record_or_value)
 
     @api.model
+    def _to_date(self, val):
+        if not val:
+            return None
+        return val.date() if isinstance(val, datetime) else val
+
+    @api.model
     def _find_existing_order_for_slot(self, existing_orders, used_ids, slot):
-        """Busca una orden ya existente en Odoo dentro de la ventana del bloque."""
+        """Busca una orden existente en Odoo dentro de la ventana del bloque (excluye Cambios)."""
         best = self.env['sale.order']
         best_score = (999, 999)
 
         for order in existing_orders:
             if order.id in used_ids:
                 continue
-            order_dt = getattr(order, 'rental_start_date', False) or order.date_order
-            if not order_dt:
-                continue
-            order_d = order_dt.date() if isinstance(order_dt, datetime) else order_dt
-
-            if not (slot['match_min_date'] <= order_d <= slot['match_max_date']):
-                continue
-
             ciclo_val = getattr(order, 'x_studio_ciclo', False) or ''
+            if ciclo_val in self.EXCLUDED_CYCLES:
+                continue
+
+            order_d = self._to_date(getattr(order, 'rental_start_date', False) or order.date_order)
+            if not order_d or not (slot['match_min_date'] <= order_d <= slot['match_max_date']):
+                continue
+
             ciclo_penalty = 0 if ciclo_val == slot['ciclo'] else 1
             diff = abs((order_d - slot['start_date']).days)
             score = (ciclo_penalty, diff)
@@ -124,10 +129,9 @@ class OulalabBoCycleSync(models.AbstractModel):
             bo_id = (row.get('bo_internal_id') or '').strip()
             if bo_id and bo_id in used_bo_ids:
                 continue
-            bo_dt = row.get('date_created')
-            if not bo_dt:
+            bo_d = self._to_date(row.get('date_created'))
+            if not bo_d:
                 continue
-            bo_d = bo_dt.date() if isinstance(bo_dt, datetime) else bo_dt
 
             if slot['bo_min_date'] <= bo_d <= slot['bo_max_date']:
                 diff = abs((bo_d - slot['start_date']).days)
@@ -137,17 +141,34 @@ class OulalabBoCycleSync(models.AbstractModel):
 
         return best
 
+    @api.model
+    def _is_covered_by_extension(self, prev_order, slot):
+        """
+        Verifica si la orden activa anterior fue extendida en fecha de término
+        (ej. vacaciones hasta 30 días) cubriendo este bloque.
+        """
+        if not prev_order or prev_order.state == 'cancel':
+            return False
+        prev_return_d = self._to_date(getattr(prev_order, 'rental_return_date', False))
+        if not prev_return_d:
+            return False
+        # Si la fecha de devolución de la orden anterior supera el inicio de este bloque en > 3 días
+        return prev_return_d >= (slot['start_date'] + timedelta(days=3))
+
     # -------------------------------------------------------------------------
     # 3. SINCRONIZACIÓN CONTINUA DE UNA SUSCRIPCIÓN OULAPLAN-...
     # -------------------------------------------------------------------------
     @api.model
     def sync_subscription_continuity(self, subscription, first_payment_date, bo_rows=None, up_to_date=None):
         """
-        Sincroniza los ciclos de una suscripción:
-        - NUNCA sobrescribe fechas de órdenes ya existentes en Odoo con fechas de BO.
-        - Vincula bo_order_ref / bo_internal_id a órdenes manuales existentes sin duplicar.
-        - Crea órdenes auxiliares canceladas ('BENEFICIO-NO-USADO', sin productos ni stock)
-          únicamente cuando la ventana del ciclo ya venció sin uso.
+        Sincroniza los ciclos de una suscripción (Opción A):
+        - Ignora órdenes con ciclo 'Cambio' / 'Reemplazo'.
+        - Mantiene fechas inmutables en órdenes normales; solo extiende rental_return_date
+          si BO reporta explícitamente una extensión ('extended_return_date' > actual).
+        - Si la orden anterior cubre el ciclo actual por extensión, crea auxiliar vacía
+          y cancelada con origin='EXTENSION-PERIODO' (sin mover stock).
+        - Si el ciclo venció sin uso ni extensión, crea auxiliar vacía y cancelada
+          con origin='BENEFICIO-NO-USADO'.
         """
         SaleOrder = self.env['sale.order']
         bo_rows = bo_rows or []
@@ -168,7 +189,15 @@ class OulalabBoCycleSync(models.AbstractModel):
         }
 
         prev_order = self.env['sale.order']
-        stats = {'linked': 0, 'kept': 0, 'created_unused': 0, 'open_pending': 0}
+        last_active_order = self.env['sale.order']
+        stats = {
+            'linked': 0,
+            'kept': 0,
+            'extended_orders': 0,
+            'created_extension_aux': 0,
+            'created_unused_aux': 0,
+            'open_pending': 0,
+        }
 
         for slot in slots:
             start_dt = datetime.combine(slot['start_date'], time(12, 0, 0))
@@ -181,7 +210,7 @@ class OulalabBoCycleSync(models.AbstractModel):
                 used_order_ids.add(existing.id)
                 upd = {}
 
-                # Vincular BO solo si la orden existente no tiene ID de BO (sin tocar fechas)
+                # Vincular BO si la orden existente era manual (sin tocar fechas normales)
                 if bo_match and not getattr(existing, 'bo_internal_id', False):
                     if 'bo_order_ref' in SaleOrder._fields:
                         upd['bo_order_ref'] = bo_match.get('bo_order_ref')
@@ -196,7 +225,16 @@ class OulalabBoCycleSync(models.AbstractModel):
                 else:
                     stats['kept'] += 1
 
-                # Completar metadatos de ciclo si faltan (sin modificar fechas)
+                # Opción A: solo extender rental_return_date si BO trae una extensión explícita mayor
+                ext_dt = bo_match.get('extended_return_date') if bo_match else None
+                if ext_dt and 'rental_return_date' in SaleOrder._fields:
+                    curr_ret = getattr(existing, 'rental_return_date', False)
+                    ext_d = self._to_date(ext_dt)
+                    curr_d = self._to_date(curr_ret)
+                    if ext_d and (not curr_d or ext_d > curr_d):
+                        upd['rental_return_date'] = datetime.combine(ext_d, time(12, 0, 0))
+                        stats['extended_orders'] += 1
+
                 if not getattr(existing, 'x_studio_ciclo', False):
                     self._set_field_safe(upd, SaleOrder, 'x_studio_ciclo', slot['ciclo'])
                 if slot['ciclo'] == 'Swap' and prev_order and not getattr(existing, 'x_studio_orden_anterior', False):
@@ -204,20 +242,33 @@ class OulalabBoCycleSync(models.AbstractModel):
 
                 if upd:
                     existing.write(upd)
+
                 prev_order = existing
+                if existing.state != 'cancel':
+                    last_active_order = existing
                 continue
 
-            # Si no existe en Odoo ni en BO y la ventana aún está abierta, no crear auxiliar todavía
-            if not bo_match and not slot['expired']:
+            # Verificar si el bloque está cubierto por extensión de la orden activa anterior
+            is_extension_gap = self._is_covered_by_extension(last_active_order, slot)
+
+            # Si no hay BO, no hay extensión y la ventana sigue abierta -> esperar
+            if not bo_match and not is_extension_gap and not slot['expired']:
                 stats['open_pending'] += 1
                 continue
 
             # Crear orden auxiliar vacía (sin productos -> 0 movimiento de stock) y cancelar
+            if is_extension_gap:
+                origin_label = 'EXTENSION-PERIODO'
+            elif bo_match:
+                origin_label = f"BO-{bo_match.get('bo_order_ref')}"
+            else:
+                origin_label = 'BENEFICIO-NO-USADO'
+
             vals = {
                 'partner_id': subscription.partner_id.id,
                 'date_order': start_dt,
                 'is_rental_order': True,
-                'origin': 'BENEFICIO-NO-USADO' if not bo_match else f"BO-{bo_match.get('bo_order_ref')}",
+                'origin': origin_label,
             }
             if 'rental_start_date' in SaleOrder._fields:
                 vals['rental_start_date'] = start_dt
@@ -226,8 +277,10 @@ class OulalabBoCycleSync(models.AbstractModel):
 
             self._set_field_safe(vals, SaleOrder, 'x_studio_suscripcion_id', subscription)
             self._set_field_safe(vals, SaleOrder, 'x_studio_ciclo', slot['ciclo'])
-            if slot['ciclo'] == 'Swap' and prev_order:
-                self._set_field_safe(vals, SaleOrder, 'x_studio_orden_anterior', prev_order)
+
+            ref_prev = last_active_order if is_extension_gap else (prev_order if slot['ciclo'] == 'Swap' else False)
+            if ref_prev:
+                self._set_field_safe(vals, SaleOrder, 'x_studio_orden_anterior', ref_prev)
 
             if bo_match:
                 if 'bo_order_ref' in SaleOrder._fields:
@@ -240,7 +293,12 @@ class OulalabBoCycleSync(models.AbstractModel):
 
             aux_order = SaleOrder.create(vals)
             aux_order.with_context(disable_cancel_warning=True).action_cancel()
-            stats['created_unused'] += 1
+
+            if is_extension_gap:
+                stats['created_extension_aux'] += 1
+            else:
+                stats['created_unused_aux'] += 1
+
             prev_order = aux_order
 
         return stats
