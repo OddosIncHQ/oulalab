@@ -1,32 +1,214 @@
+from collections import defaultdict
 from datetime import datetime, time, timedelta
 from dateutil.relativedelta import relativedelta
+import re
+import unicodedata
 from odoo import api, fields, models
 
 
 class OulalabBoCycleSync(models.AbstractModel):
     _name = 'oulalab.bo.cycle.sync'
-    _description = 'Sincronización Continua de Ciclos OULAPLAN (Orden Inicial + Swap)'
+    _description = 'Sincronización Continua de Ciclos OULAPLAN (TCN) y Órdenes BTL'
 
-    EXCLUDED_CYCLES = ('Cambio', 'Reemplazo')
+    EXCLUDED_CYCLES = ('Cambio', 'Reemplazo', 'BLT', 'BTL')
+    TEST_EMAIL_MARKERS = ('@oulalab.com', 'test', 'prueba', 'demo', 'noreply')
 
     # -------------------------------------------------------------------------
-    # 1. MALLA CONTRACTUAL DE CICLOS (2 BLOQUES POR MES)
+    # 1. CLASIFICACIÓN DE ÓRDENES BO (PRUEBAS / BTL SIN PLAN / TCN CON OULAPLAN)
+    # -------------------------------------------------------------------------
+    @api.model
+    def _is_test_email(self, email):
+        em = (email or '').strip().lower()
+        return (not em) or any(m in em for m in self.TEST_EMAIL_MARKERS)
+
+    @api.model
+    def _is_btl_bo_order(self, bo_row):
+        channel = (bo_row.get('bo_channel') or '').lower()
+        if 'btl' in channel or 'blt' in channel:
+            return True
+
+        skus = [s.strip() for s in (bo_row.get('skus') or []) if s and s.strip()]
+        if not skus:
+            return False
+
+        products = self.env['product.product'].with_context(active_test=False).search([
+            '|', ('default_code', 'in', skus), ('barcode', 'in', skus),
+        ])
+        for prod in products:
+            code = (prod.default_code or '').upper()
+            categ = (prod.categ_id.complete_name or '').upper() if prod.categ_id else ''
+            routes = ' '.join(prod.route_ids.mapped('name')).upper()
+            if 'BTL' in code or 'BLT' in code or 'BTL' in categ or 'BTL' in routes:
+                return True
+        return False
+
+    @api.model
+    def _classify_bo_order_for_sync(self, bo_row):
+        email = (bo_row.get('email') or '').strip().lower()
+        if self._is_test_email(email):
+            return 'skip_test', False
+
+        if self._is_btl_bo_order(bo_row):
+            return 'btl', False
+
+        partner = self.env['res.partner'].search([('email_normalized', '=', email)], limit=1)
+        if not partner:
+            return 'skip_no_plan', False
+
+        sub = self.env['sale.order'].search([
+            ('partner_id', '=', partner.id),
+            ('is_subscription', '=', True),
+            ('name', 'ilike', 'OULAPLAN'),
+        ], order='date_order desc, id desc', limit=1)
+
+        if sub:
+            return 'tcn', sub
+        return 'skip_no_plan', False
+
+    # -------------------------------------------------------------------------
+    # 2. SINCRONIZACIÓN DIRECTA DE ÓRDENES BTL (SIN EXIGIR OULAPLAN)
+    # -------------------------------------------------------------------------
+    @api.model
+    def _norm_tokens(self, text_list):
+        stopwords = {'de', 'la', 'el', 'en', 'con', 'y', 'a', 'para', 'del', 'los', 'las'}
+        tokens = set()
+        for t in text_list or []:
+            s = ''.join(
+                c for c in unicodedata.normalize('NFD', str(t).lower())
+                if unicodedata.category(c) != 'Mn'
+            )
+            for w in re.findall(r'[a-z0-9]+', s):
+                if len(w) >= 3 and w not in stopwords:
+                    tokens.add(w)
+        return tokens
+
+    @api.model
+    def sync_btl_bo_order(self, bo_row):
+        """
+        Sincroniza una orden BTL de BO sin exigir suscripción OULAPLAN:
+        1. Si ya existe por bo_internal_id / bo_order_ref -> la mantiene.
+        2. Si existe una orden manual en Odoo del mismo cliente (±14 días) -> vincula IDs BO.
+        3. Si no existe -> crea la orden BTL en borrador con sus prendas encontradas.
+        """
+        SaleOrder = self.env['sale.order']
+        bo_id = (bo_row.get('bo_internal_id') or '').strip()
+        bo_ref = (bo_row.get('bo_order_ref') or '').strip()
+        email = (bo_row.get('email') or '').strip().lower()
+        bo_dt = bo_row.get('date_created') or fields.Datetime.now()
+        bo_d = self._to_date(bo_dt)
+
+        # 1. Ya vinculada por ID o código BO
+        domain_linked = []
+        if bo_id and 'bo_internal_id' in SaleOrder._fields:
+            domain_linked = [('bo_internal_id', '=', bo_id)]
+        elif bo_ref and 'bo_order_ref' in SaleOrder._fields:
+            domain_linked = [('bo_order_ref', '=', bo_ref)]
+
+        if domain_linked and SaleOrder.search(domain_linked, limit=1):
+            return 'btl_kept'
+
+        # Buscar o crear contacto
+        partner = self.env['res.partner'].search([('email_normalized', '=', email)], limit=1)
+        if not partner:
+            partner = self.env['res.partner'].create({
+                'name': (bo_row.get('customer_name') or email).strip(),
+                'email': email,
+            })
+
+        # 2. Detectar orden manual existente en Odoo (±14 días, sin bo_internal_id)
+        manual_domain = [('partner_id', '=', partner.id)]
+        if 'bo_internal_id' in SaleOrder._fields:
+            manual_domain.append(('bo_internal_id', '=', False))
+        candidates = SaleOrder.search(manual_domain, order='date_order desc', limit=20)
+
+        bo_tokens = self._norm_tokens(bo_row.get('item_names'))
+        best_order = SaleOrder.browse()
+        best_score = -1
+
+        for cand in candidates:
+            cand_d = self._to_date(getattr(cand, 'rental_start_date', False) or cand.date_order)
+            if not cand_d or not bo_d:
+                continue
+            days_diff = abs((bo_d - cand_d).days)
+            if days_diff > 14:
+                continue
+            cand_tokens = self._norm_tokens(cand.order_line.mapped('product_id.name'))
+            overlap = len(bo_tokens & cand_tokens)
+            score = overlap * 10 - days_diff if overlap >= 1 else (5 - days_diff if days_diff <= 3 else -1)
+            if score > best_score:
+                best_score = score
+                best_order = cand
+
+        if best_order and best_score > 0:
+            upd = {}
+            if 'bo_order_ref' in SaleOrder._fields:
+                upd['bo_order_ref'] = bo_ref
+            if 'x_studio_bo_order_code' in SaleOrder._fields:
+                upd['x_studio_bo_order_code'] = bo_ref
+            if 'bo_internal_id' in SaleOrder._fields:
+                upd['bo_internal_id'] = bo_id
+            if 'bo_channel' in SaleOrder._fields and bo_row.get('bo_channel'):
+                upd['bo_channel'] = bo_row.get('bo_channel')
+            if not getattr(best_order, 'x_studio_ciclo', False):
+                self._set_field_safe(upd, SaleOrder, 'x_studio_ciclo', 'BLT')
+            if upd:
+                best_order.write(upd)
+            return 'btl_linked'
+
+        # 3. Crear nueva orden BTL en Odoo
+        vals = {
+            'partner_id': partner.id,
+            'date_order': bo_dt,
+            'is_rental_order': True,
+            'origin': f"BO-BTL-{bo_ref}" if bo_ref else 'BO-BTL',
+        }
+        if 'bo_order_ref' in SaleOrder._fields:
+            vals['bo_order_ref'] = bo_ref
+        if 'x_studio_bo_order_code' in SaleOrder._fields:
+            vals['x_studio_bo_order_code'] = bo_ref
+        if 'bo_internal_id' in SaleOrder._fields:
+            vals['bo_internal_id'] = bo_id
+        if 'bo_channel' in SaleOrder._fields and bo_row.get('bo_channel'):
+            vals['bo_channel'] = bo_row.get('bo_channel')
+        self._set_field_safe(vals, SaleOrder, 'x_studio_ciclo', 'BLT')
+
+        line_cmds = []
+        skus = bo_row.get('skus') or []
+        qtys = bo_row.get('qtys') or []
+        prices = bo_row.get('prices') or []
+        Product = self.env['product.product'].with_context(active_test=False)
+
+        for idx, sku in enumerate(skus):
+            sku_clean = (sku or '').strip()
+            if not sku_clean:
+                continue
+            prod = Product.search(['|', ('default_code', '=', sku_clean), ('barcode', '=', sku_clean)], limit=1)
+            if not prod:
+                continue
+            qty = qtys[idx] if idx < len(qtys) else 1.0
+            price = prices[idx] if idx < len(prices) else prod.lst_price
+            line_cmds.append((0, 0, {
+                'product_id': prod.id,
+                'product_uom_qty': qty,
+                'price_unit': price,
+            }))
+
+        if line_cmds:
+            vals['order_line'] = line_cmds
+
+        SaleOrder.create(vals)
+        return 'btl_created'
+
+    # -------------------------------------------------------------------------
+    # 3. MALLA CONTRACTUAL DE CICLOS (2 BLOQUES POR MES)
     # -------------------------------------------------------------------------
     @api.model
     def _generate_subscription_slots(self, first_payment_date, up_to_date=None):
-        """
-        Genera los bloques contractuales (Orden Inicial y Swap) desde Mes 1 hasta up_to_date.
-        - Mes 1: inicio = X + 2, fin de mes Y_1 = FECHA(año(X), mes(X)+1, día(X))
-        - Mes K >= 2: inicio = Y_{K-1} + 1, fin de mes Y_K = FECHA(año(X), mes(X)+K, día(X))
-        - Swap: ventana permitida del día 5 al día 20 del ciclo; término fijo en Y_K.
-        """
         if not first_payment_date:
             return []
 
-        x_date = first_payment_date.date() if isinstance(first_payment_date, datetime) else first_payment_date
-        today = up_to_date or fields.Date.context_today(self)
-        if isinstance(today, datetime):
-            today = today.date()
+        x_date = self._to_date(first_payment_date)
+        today = self._to_date(up_to_date) or fields.Date.context_today(self)
 
         slots = []
         month_idx = 1
@@ -41,8 +223,8 @@ class OulalabBoCycleSync(models.AbstractModel):
 
             init_end = month_start + timedelta(days=15)
             swap_nominal_start = init_end + timedelta(days=1)
-            swap_window_start = month_start + timedelta(days=4)              # Día 5 del ciclo
-            swap_window_end = min(month_start + timedelta(days=19), curr_y)  # Día 20 del ciclo (tope Y_K)
+            swap_window_start = month_start + timedelta(days=4)
+            swap_window_end = min(month_start + timedelta(days=19), curr_y)
 
             slots.append({
                 'month': month_idx,
@@ -74,7 +256,7 @@ class OulalabBoCycleSync(models.AbstractModel):
         return slots
 
     # -------------------------------------------------------------------------
-    # 2. HELPERS DE ASIGNACIÓN Y CRUCE
+    # 4. HELPERS DE ASIGNACIÓN Y CRUCE
     # -------------------------------------------------------------------------
     @api.model
     def _set_field_safe(self, vals, model_obj, field_name, record_or_value):
@@ -94,7 +276,6 @@ class OulalabBoCycleSync(models.AbstractModel):
 
     @api.model
     def _find_existing_order_for_slot(self, existing_orders, used_ids, slot):
-        """Busca una orden existente en Odoo dentro de la ventana del bloque (excluye Cambios)."""
         best = self.env['sale.order']
         best_score = (999, 999)
 
@@ -121,7 +302,6 @@ class OulalabBoCycleSync(models.AbstractModel):
 
     @api.model
     def _find_bo_order_for_slot(self, bo_rows, used_bo_ids, slot):
-        """Busca una orden de BO dentro de la ventana del bloque (día 5 al 20 para Swap)."""
         best = None
         best_diff = 999
 
@@ -143,33 +323,18 @@ class OulalabBoCycleSync(models.AbstractModel):
 
     @api.model
     def _is_covered_by_extension(self, prev_order, slot):
-        """
-        Verifica si la orden activa anterior fue extendida en fecha de término
-        (ej. vacaciones hasta 30 días) cubriendo este bloque.
-        """
         if not prev_order or prev_order.state == 'cancel':
             return False
         prev_return_d = self._to_date(getattr(prev_order, 'rental_return_date', False))
         if not prev_return_d:
             return False
-        # Si la fecha de devolución de la orden anterior supera el inicio de este bloque en > 3 días
         return prev_return_d >= (slot['start_date'] + timedelta(days=3))
 
     # -------------------------------------------------------------------------
-    # 3. SINCRONIZACIÓN CONTINUA DE UNA SUSCRIPCIÓN OULAPLAN-...
+    # 5. SINCRONIZACIÓN CONTINUA DE UNA SUSCRIPCIÓN OULAPLAN-... (OPCIÓN A)
     # -------------------------------------------------------------------------
     @api.model
     def sync_subscription_continuity(self, subscription, first_payment_date, bo_rows=None, up_to_date=None):
-        """
-        Sincroniza los ciclos de una suscripción (Opción A):
-        - Ignora órdenes con ciclo 'Cambio' / 'Reemplazo'.
-        - Mantiene fechas inmutables en órdenes normales; solo extiende rental_return_date
-          si BO reporta explícitamente una extensión ('extended_return_date' > actual).
-        - Si la orden anterior cubre el ciclo actual por extensión, crea auxiliar vacía
-          y cancelada con origin='EXTENSION-PERIODO' (sin mover stock).
-        - Si el ciclo venció sin uso ni extensión, crea auxiliar vacía y cancelada
-          con origin='BENEFICIO-NO-USADO'.
-        """
         SaleOrder = self.env['sale.order']
         bo_rows = bo_rows or []
         slots = self._generate_subscription_slots(first_payment_date, up_to_date=up_to_date)
@@ -210,7 +375,6 @@ class OulalabBoCycleSync(models.AbstractModel):
                 used_order_ids.add(existing.id)
                 upd = {}
 
-                # Vincular BO si la orden existente era manual (sin tocar fechas normales)
                 if bo_match and not getattr(existing, 'bo_internal_id', False):
                     if 'bo_order_ref' in SaleOrder._fields:
                         upd['bo_order_ref'] = bo_match.get('bo_order_ref')
@@ -225,7 +389,6 @@ class OulalabBoCycleSync(models.AbstractModel):
                 else:
                     stats['kept'] += 1
 
-                # Opción A: solo extender rental_return_date si BO trae una extensión explícita mayor
                 ext_dt = bo_match.get('extended_return_date') if bo_match else None
                 if ext_dt and 'rental_return_date' in SaleOrder._fields:
                     curr_ret = getattr(existing, 'rental_return_date', False)
@@ -248,15 +411,11 @@ class OulalabBoCycleSync(models.AbstractModel):
                     last_active_order = existing
                 continue
 
-            # Verificar si el bloque está cubierto por extensión de la orden activa anterior
             is_extension_gap = self._is_covered_by_extension(last_active_order, slot)
-
-            # Si no hay BO, no hay extensión y la ventana sigue abierta -> esperar
             if not bo_match and not is_extension_gap and not slot['expired']:
                 stats['open_pending'] += 1
                 continue
 
-            # Crear orden auxiliar vacía (sin productos -> 0 movimiento de stock) y cancelar
             if is_extension_gap:
                 origin_label = 'EXTENSION-PERIODO'
             elif bo_match:
@@ -302,3 +461,63 @@ class OulalabBoCycleSync(models.AbstractModel):
             prev_order = aux_order
 
         return stats
+
+    # -------------------------------------------------------------------------
+    # 6. ORQUESTADOR PARA EL WIZARD CSV (BTL + TCN)
+    # -------------------------------------------------------------------------
+    @api.model
+    def process_bo_csv_rows(self, bo_rows, filter_email=False, include_btl=True, up_to_date=None):
+        summary = {
+            'total_rows': len(bo_rows),
+            'skip_test': 0,
+            'skip_no_plan': 0,
+            'btl_linked': 0,
+            'btl_created': 0,
+            'btl_kept': 0,
+            'tcn_subs_processed': 0,
+            'tcn_linked': 0,
+            'tcn_kept': 0,
+            'tcn_extended': 0,
+            'tcn_aux_extension': 0,
+            'tcn_aux_unused': 0,
+        }
+
+        target_email = (filter_email or '').strip().lower()
+        tcn_by_sub = defaultdict(list)
+        subs_map = {}
+
+        for row in bo_rows:
+            email = (row.get('email') or '').strip().lower()
+            if target_email and email != target_email:
+                continue
+
+            mode, sub = self._classify_bo_order_for_sync(row)
+            if mode == 'skip_test':
+                summary['skip_test'] += 1
+            elif mode == 'skip_no_plan':
+                summary['skip_no_plan'] += 1
+            elif mode == 'btl':
+                if include_btl:
+                    res = self.sync_btl_bo_order(row)
+                    summary[res] += 1
+            elif mode == 'tcn' and sub:
+                tcn_by_sub[sub.id].append(row)
+                subs_map[sub.id] = sub
+
+        for sub_id, rows in tcn_by_sub.items():
+            sub = subs_map[sub_id]
+            first_pay = getattr(sub, 'start_date', False) or sub.date_order
+            st = self.sync_subscription_continuity(
+                subscription=sub,
+                first_payment_date=first_pay,
+                bo_rows=rows,
+                up_to_date=up_to_date,
+            )
+            summary['tcn_subs_processed'] += 1
+            summary['tcn_linked'] += st['linked']
+            summary['tcn_kept'] += st['kept']
+            summary['tcn_extended'] += st['extended_orders']
+            summary['tcn_aux_extension'] += st['created_extension_aux']
+            summary['tcn_aux_unused'] += st['created_unused_aux']
+
+        return summary
