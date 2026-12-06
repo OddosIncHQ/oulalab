@@ -32,3 +32,4 @@ access_oulalab_investor_dashboard,oulalab.investor.dashboard,model_oulalab_inves
 access_oulalab_system_audit,oulalab.system.audit,model_oulalab_system_audit,base.group_user,1,1,1,1
 access_oulalab_system_audit_line,oulalab.system.audit.line,model_oulalab_system_audit_line,base.group_user,1,1,1,1
 access_oulalab_bo_cycle_import_wizard,oulalab.bo.cycle.import.wizard,model_oulalab_bo_cycle_import_wizard,sales_team.group_sale_salesman,1,1,1,1
+access_oulalab_bo_daily_sync_wizard_user,oulalab.bo.daily.sync.wizard.user,model_oulalab_bo_daily_sync_wizard,base.group_user,1,1,1,1
