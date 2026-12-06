@@ -304,7 +304,7 @@ class SaleOrder(models.Model):
             min_days=3,
         )
 
-        # Omitir altas nuevas canceladas de vigencia corta sin contrato ni factura/orden previa
+        # Omitir altas nuevas canceladas de vigencia corta sin contrato ni factura previa
         if not existing and not has_invoice and is_short_cancelled_test:
             days_span = (next_dt.date() - start_dt.date()).days if (start_dt and next_dt) else 0
             return 'skipped', self.browse(), (
@@ -312,17 +312,10 @@ class SaleOrder(models.Model):
                 f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
             )
 
-        # Si parece prueba y NO tiene contrato previo ni factura/orden en Odoo, omitir sin crear nada
+        # Omitir suscripciones de prueba sin contrato ni factura/orden previa en Odoo
         if looks_like_test and not existing and not has_prior_activity:
             return 'skipped', self.browse(), (
                 f"Suscripción de prueba omitida sin contrato, orden ni factura en Odoo "
-                f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
-            )
-
-        # Para altas nuevas de contrato, exigir factura u orden/historial previo en Odoo
-        if not existing and not has_prior_activity:
-            return 'skipped', self.browse(), (
-                f"Alta nueva omitida por no existir orden ni factura previa en Odoo "
                 f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
             )
 
@@ -439,7 +432,7 @@ class SaleOrder(models.Model):
                     existing.subscription_state = '3_progress'
                     existing.message_post(body=Markup(f"<b>Suscripción Activada desde BO ({status_raw}).</b>"))
 
-            inv_tag = 'Factura OK' if has_invoice else 'Con orden/historial previo'
+            inv_tag = 'Factura OK' if has_invoice else 'Sin factura previa'
             return 'updated', existing, (
                 f"Contrato {existing.name} consolidado [{inv_tag}] ({client_name} | Plan: {plan_code} | Estado: {status_raw}{plan_changed_msg})"
             )
