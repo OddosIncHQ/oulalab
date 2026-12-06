@@ -20,7 +20,7 @@
               name="Revisión Previa (Incongruencias)"
               parent="menu_oulalab_bo_root"
               action="action_oulalab_bo_staging_batch"
-              sequence="12"/>
+              sequence="1"/>
 
     <menuitem id="menu_oulalab_bo_export"
               name="Exportar Planillas hacia BO"
