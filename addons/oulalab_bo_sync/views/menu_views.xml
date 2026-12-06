@@ -4,6 +4,12 @@
               name="OulaLab BO Sync"
               sequence="45"/>
 
+    <menuitem id="menu_oulalab_bo_daily_sync"
+              name="Sincronización Diaria (Múltiple)"
+              parent="menu_oulalab_bo_root"
+              action="action_oulalab_bo_daily_sync_wizard"
+              sequence="5"/>
+
     <menuitem id="menu_oulalab_bo_import"
               name="Importar CSV BO / Mercado Pago"
               parent="menu_oulalab_bo_root"
