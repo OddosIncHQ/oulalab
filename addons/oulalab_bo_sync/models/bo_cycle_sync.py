@@ -521,3 +521,42 @@ class OulalabBoCycleSync(models.AbstractModel):
             summary['tcn_aux_unused'] += st['created_unused_aux']
 
         return summary
+
+    @api.model
+    def _resolve_order_template(self, subscription=False, bo_row=None, is_btl=False):
+        """
+        Determina la plantilla (sale.order.template) según el plan OULAPLAN o tipo de importación.
+        """
+        Template = self.env['sale.order.template']
+        bo_row = bo_row or {}
+
+        # 1. Si es BTL
+        if is_btl:
+            return Template.search([('name', 'ilike', 'Pedido BTL')], limit=1) or \
+                   Template.search([('name', 'ilike', 'BTL')], limit=1)
+
+        # 2. Detectar nivel del plan desde la suscripción OULAPLAN en Odoo
+        plan_text = ''
+        if subscription:
+            parts = [
+                subscription.name or '',
+                subscription.sale_order_template_id.name if getattr(subscription, 'sale_order_template_id', False) else '',
+                ' '.join(subscription.order_line.mapped('product_id.name')),
+            ]
+            plan_text = ' '.join(parts).lower()
+
+        # Mapeo de palabras clave -> nombre de plantilla en Odoo
+        keyword_map = [
+            ('premium', 'Pedido Premium'),
+            ('classic', 'Pedido Classic'),
+            ('esencial', 'Pedido Esencial'),
+            ('basic', 'Pedido Basic'),
+        ]
+        for kw, tmpl_name in keyword_map:
+            if kw in plan_text:
+                tmpl = Template.search([('name', 'ilike', tmpl_name)], limit=1)
+                if tmpl:
+                    return tmpl
+
+        # 3. Respaldo: cualquier plantilla que comience con "Pedido "
+        return Template.search([('name', 'ilike', 'Pedido ')], order='id asc', limit=1)
