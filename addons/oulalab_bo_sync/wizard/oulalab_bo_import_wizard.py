@@ -69,29 +69,89 @@ class OulalabBoImportWizard(models.TransientModel):
     )
 
     def _decode_xlsx_mercadopago(self, raw_bytes):
-        if not openpyxl:
-            raise UserError('La librería openpyxl no está instalada en el servidor para leer archivos .xlsx.')
-        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
-        ws = wb['Ventas'] if 'Ventas' in wb.sheetnames else wb.active
-        header_row_idx = None
-        headers = []
-        rows = []
-        for idx, row_vals in enumerate(ws.iter_rows(values_only=True), start=1):
-            cleaned = [str(v).strip() if v is not None else '' for v in row_vals]
-            if header_row_idx is None:
-                if ('Número de operación' in cleaned and 'Referencia externa' in cleaned) or (
-                    'Folio' in cleaned and 'Monto Total' in cleaned and 'Enviado SII' in cleaned
-                ):
-                    header_row_idx = idx
-                    headers = cleaned
+        """Lee planillas de Mercado Pago en .xlsx, .xls, HTML o CSV/TSV disfrazado."""
+        if openpyxl:
+            try:
+                wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+                ws = wb['Ventas'] if 'Ventas' in wb.sheetnames else wb.active
+                header_row_idx = None
+                headers = []
+                rows = []
+                for idx, row_vals in enumerate(ws.iter_rows(values_only=True), start=1):
+                    cleaned = [str(v).strip() if v is not None else '' for v in row_vals]
+                    if header_row_idx is None:
+                        if ('Número de operación' in cleaned and 'Referencia externa' in cleaned) or (
+                            'Folio' in cleaned and 'Monto Total' in cleaned and 'Enviado SII' in cleaned
+                        ):
+                            header_row_idx = idx
+                            headers = cleaned
+                        continue
+                    if not any(cleaned):
+                        continue
+                    row_dict = {
+                        headers[i]: (cleaned[i] if i < len(cleaned) else '')
+                        for i in range(len(headers))
+                        if headers[i]
+                    }
+                    rows.append((idx, row_dict))
+                wb.close()
+                if headers:
+                    return [h for h in headers if h], rows
+            except Exception:
+                pass
+
+        # Fallback 1: pandas (.xls / .xlsx / tablas HTML)
+        try:
+            import pandas as pd
+
+            for engine in (None, 'xlrd', 'openpyxl'):
+                try:
+                    df = pd.read_excel(io.BytesIO(raw_bytes), engine=engine)
+                    if df is not None and not df.empty:
+                        df = df.fillna('')
+                        headers = [str(c).strip() for c in df.columns if str(c).strip()]
+                        parsed_rows = []
+                        for idx, row in df.iterrows():
+                            row_dict = {h: str(row.get(h, '')).strip() for h in headers}
+                            if any(v != '' for v in row_dict.values()):
+                                parsed_rows.append((int(idx) + 2, row_dict))
+                        if headers and parsed_rows:
+                            return headers, parsed_rows
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # Fallback 2: texto plano (CSV / TSV / punto y coma)
+        text = None
+        for enc in ('utf-8-sig', 'utf-8', 'latin-1', 'cp1252'):
+            try:
+                text = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
                 continue
-            if not any(cleaned):
-                continue
-            row_dict = {headers[i]: (cleaned[i] if i < len(cleaned) else '') for i in range(len(headers)) if headers[i]}
-            rows.append((idx, row_dict))
-        if not headers:
-            raise UserError('No se encontraron encabezados reconocidos de Mercado Pago (Ventas o Facturador Emitidos) en el Excel.')
-        return [h for h in headers if h], rows
+
+        if text is not None:
+            sample = text[:4096]
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=',;\t|')
+            except csv.Error:
+                dialect = csv.excel
+            reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+            if reader.fieldnames:
+                headers = [h.strip() for h in reader.fieldnames if h and h.strip()]
+                parsed_rows = []
+                for idx, row in enumerate(reader, start=2):
+                    clean = {h: (row.get(h) or '').strip() for h in headers}
+                    if any(v != '' for v in clean.values()):
+                        parsed_rows.append((idx, clean))
+                if headers and parsed_rows:
+                    return headers, parsed_rows
+
+        raise UserError(
+            f"No se pudo leer el archivo '{self.file_name or 'MercadoPago.xlsx'}' "
+            "(formato no reconocido o archivo vacío/protegido)."
+        )
 
     def _decode_input_file(self):
         if not self.csv_file:
@@ -103,7 +163,7 @@ class OulalabBoImportWizard(models.TransientModel):
             raw_bytes = gzip.decompress(raw_bytes)
             fname = fname[:-3] if fname.endswith('.gz') else fname
 
-        if fname.endswith('.xlsx') or raw_bytes[:2] == b'PK':
+        if fname.endswith('.xlsx') or fname.endswith('.xls') or raw_bytes[:2] == b'PK':
             return self._decode_xlsx_mercadopago(raw_bytes)
 
         for encoding in ('utf-8-sig', 'utf-8', 'latin-1'):
@@ -148,7 +208,9 @@ class OulalabBoImportWizard(models.TransientModel):
 
         if {'tipo doc', 'rut receptor', 'folio', 'monto total'}.issubset(hset) or 'rcv_venta' in fname:
             return 'sii_rcv_sales'
-        if {'folio', 'monto neto', 'monto iva'}.issubset(hset) and ({'enviado sii', 'origen'}.intersection(hset) or {'id de pago', 'id de dispositivo'}.intersection(hset)):
+        if {'folio', 'monto neto', 'monto iva'}.issubset(hset) and (
+            {'enviado sii', 'origen'}.intersection(hset) or {'id de pago', 'id de dispositivo'}.intersection(hset)
+        ):
             return 'mp_tax_documents'
         if {'número de operación', 'referencia externa', 'cobro'}.issubset(hset) or 'mercadopago' in fname:
             return 'mercadopago_sales'
@@ -156,7 +218,9 @@ class OulalabBoImportWizard(models.TransientModel):
             return 'plans'
         if {'código de reserva', 'origen de la reserva', 'arriendo asociado'}.issubset(hset) or 'reservation' in fname:
             return 'inventory_reservations'
-        if {'sku', 'prenda', 'variante', 'id de variante'}.issubset(hset) or ('inventory' in fname and 'reservation' not in fname):
+        if {'sku', 'prenda', 'variante', 'id de variante'}.issubset(hset) or (
+            'inventory' in fname and 'reservation' not in fname
+        ):
             return 'inventory'
         if {'foto_1', 'marca', 'categorías'}.issubset(hset) or 'garment' in fname:
             return 'garments'
@@ -193,11 +257,6 @@ class OulalabBoImportWizard(models.TransientModel):
         )
 
     def _deduplicate_garment_rows(self, resolved_type, indexed_rows):
-        """
-        El export garments-*.csv del BO incluye tanto el ID de prenda maestra como
-        los IDs de cada variante/talla repetidos con el mismo (Nombre, Marca).
-        Conserva solo 1 fila por prenda maestra, priorizando el ID que ya exista en Odoo.
-        """
         if resolved_type != 'garments':
             return indexed_rows, 0
 
@@ -249,14 +308,79 @@ class OulalabBoImportWizard(models.TransientModel):
         deduped.sort(key=lambda x: x[0])
         return deduped, skipped_dups
 
+    def _filter_inventory_zero_stock_rows(self, resolved_type, indexed_rows):
+        """
+        Omite filas de inventory-*.csv con Stock <= 0 cuya variante/SKU no exista
+        previamente en Odoo, usando 1 sola consulta en bloque.
+        """
+        if resolved_type != 'inventory':
+            return indexed_rows, 0
+
+        ProdTmpl = self.env['product.template']
+        has_bo_sku = 'x_bo_sku' in ProdTmpl._fields
+        has_var_id = 'x_studio_id_bo_variante' in ProdTmpl._fields
+
+        fields_to_read = ['default_code']
+        if has_bo_sku:
+            fields_to_read.append('x_bo_sku')
+        if has_var_id:
+            fields_to_read.append('x_studio_id_bo_variante')
+
+        existing_records = ProdTmpl.with_context(active_test=False).search_read([], fields_to_read)
+        existing_codes = set()
+        existing_bo_skus = set()
+        existing_var_ids = set()
+
+        for rec in existing_records:
+            code = (rec.get('default_code') or '').strip().lower()
+            if code:
+                existing_codes.add(code)
+            if has_bo_sku:
+                bsku = (rec.get('x_bo_sku') or '').strip().lower()
+                if bsku:
+                    existing_bo_skus.add(bsku)
+            if has_var_id:
+                vid = (rec.get('x_studio_id_bo_variante') or '').strip()
+                if vid:
+                    existing_var_ids.add(vid)
+
+        filtered_rows = []
+        skipped_zero = 0
+
+        for idx, row in indexed_rows:
+            try:
+                bo_stock = float(str(row.get('Stock') or row.get('stock') or 0).replace(',', '.'))
+            except ValueError:
+                bo_stock = 0.0
+
+            if bo_stock > 0:
+                filtered_rows.append((idx, row))
+                continue
+
+            sku = (row.get('SKU') or row.get('sku') or '').strip().lower()
+            var_id = (row.get('ID de variante') or row.get('id de variante') or '').strip()
+
+            exists_in_odoo = False
+            if sku:
+                prefix = f'{sku}-'
+                if (
+                    sku in existing_bo_skus
+                    or sku in existing_codes
+                    or any(c.startswith(prefix) for c in existing_codes)
+                ):
+                    exists_in_odoo = True
+
+            if not exists_in_odoo and var_id and var_id in existing_var_ids:
+                exists_in_odoo = True
+
+            if exists_in_odoo:
+                filtered_rows.append((idx, row))
+            else:
+                skipped_zero += 1
+
+        return filtered_rows, skipped_zero
+
     def _filter_bo_order_rows(self, resolved_type, indexed_rows):
-        """
-        Filtra filas de pedidos/alquileres antes de crear el lote de Staging:
-        - Omite pedidos cancelados en BO (cancelled / canceled).
-        - Omite correos de prueba/internos (skip_test).
-        - Omite clientes sin contrato OULAPLAN en Odoo (skip_no_plan).
-        - Deja pasar siempre órdenes BTL (sin exigir OULAPLAN) y TCN con OULAPLAN.
-        """
         if resolved_type not in self.ORDER_FILTER_TYPES:
             return indexed_rows, 0, 0, 0
 
@@ -295,13 +419,15 @@ class OulalabBoImportWizard(models.TransientModel):
         resolved_type = self._detect_entity_type(headers)
 
         indexed_rows, skipped_dup_garments = self._deduplicate_garment_rows(resolved_type, indexed_rows)
+        indexed_rows, skipped_zero_stock = self._filter_inventory_zero_stock_rows(resolved_type, indexed_rows)
         indexed_rows, skipped_cancelled, skipped_test, skipped_no_plan = self._filter_bo_order_rows(
             resolved_type, indexed_rows
         )
         if not indexed_rows:
             raise UserError(
                 f"No quedaron filas válidas para importar después del filtro "
-                f"(Omitidas canceladas en BO: {skipped_cancelled}, "
+                f"(Stock 0 sin existencia en Odoo: {skipped_zero_stock}, "
+                f"Omitidas canceladas en BO: {skipped_cancelled}, "
                 f"Omitidas por prueba/interno: {skipped_test}, "
                 f"Omitidas sin OULAPLAN y no BTL: {skipped_no_plan})."
             )
@@ -333,6 +459,8 @@ class OulalabBoImportWizard(models.TransientModel):
         filter_parts = []
         if skipped_dup_garments:
             filter_parts.append(f"Variantes/duplicados garments omitidos: {skipped_dup_garments}")
+        if skipped_zero_stock:
+            filter_parts.append(f"Stock 0 sin existencia en Odoo omitidos: {skipped_zero_stock}")
         if skipped_cancelled or skipped_test or skipped_no_plan:
             filter_parts.append(
                 f"Canceladas BO: {skipped_cancelled}, Pruebas/internos: {skipped_test}, Sin OULAPLAN (no BTL): {skipped_no_plan}"
