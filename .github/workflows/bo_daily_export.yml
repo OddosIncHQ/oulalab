@@ -1,0 +1,40 @@
+name: Exportar CSVs Diarios BO
+
+on:
+  workflow_dispatch: # Permite ejecutarlo manualmente con 1 toque desde el iPad
+  schedule:
+    - cron: '0 11 * * *' # Todos los días a las 08:00 AM hora Chile (UTC-3)
+
+jobs:
+  export-bo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar Playwright y Chromium
+        run: |
+          pip install playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Ejecutar exportación desde BO
+        env:
+          BO_EMAIL: ${{ secrets.BO_EMAIL }}
+          BO_PASSWORD: ${{ secrets.BO_PASSWORD }}
+        run: python scripts/export_bo_csvs.py
+
+      - name: Subir ZIP con los CSVs del día
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bo-csvs-${{ github.run_id }}
+          path: |
+            bo_exports/*.csv
+            bo_debug/*.png
+          retention-days: 7
