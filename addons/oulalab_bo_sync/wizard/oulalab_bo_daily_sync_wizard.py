@@ -1,3 +1,7 @@
+import base64
+import io
+import os
+import zipfile
 from odoo import fields, models
 from odoo.exceptions import UserError
 
@@ -25,6 +29,8 @@ ENTITY_PRIORITY = {
     'mp_tax_documents': 200,
 }
 
+SUPPORTED_EXTENSIONS = ('.csv', '.xlsx', '.gz')
+
 
 class OulalabBoDailySyncWizard(models.TransientModel):
     _name = 'oulalab.bo.daily.sync.wizard'
@@ -35,10 +41,10 @@ class OulalabBoDailySyncWizard(models.TransientModel):
         'oulalab_bo_daily_sync_attachment_rel',
         'wizard_id',
         'attachment_id',
-        string='Archivos del Día (.csv / .xlsx)',
+        string='Archivos del Día (.zip / .csv / .xlsx)',
         required=True,
-        help='Selecciona todos los archivos exportados del día en una sola carga. '
-             'Odoo los ordenará y procesará automáticamente según sus dependencias.',
+        help='Puedes subir el archivo .zip descargado desde GitHub Actions directamente, '
+             'o seleccionar varios .csv / .xlsx juntos. Odoo descomprime y ordena todo automáticamente.',
     )
     execution_mode = fields.Selection(
         [
@@ -59,18 +65,53 @@ class OulalabBoDailySyncWizard(models.TransientModel):
         help='Evita crear plantillas vacías para prendas del catálogo BO que no tienen unidad física en Odoo.',
     )
 
+    def _expand_attachments(self):
+        """Devuelve una lista de tuplas (file_name, b64_datas), descomprimiendo cualquier .zip."""
+        expanded = []
+        for att in self.attachment_ids:
+            fname = (att.name or '').strip()
+            if not att.datas:
+                continue
+
+            if fname.lower().endswith('.zip'):
+                raw_zip = base64.b64decode(att.datas)
+                try:
+                    with zipfile.ZipFile(io.BytesIO(raw_zip), 'r') as zf:
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            inner_name = os.path.basename(info.filename)
+                            if not inner_name or inner_name.startswith('.') or '__MACOSX' in info.filename:
+                                continue
+                            if not inner_name.lower().endswith(SUPPORTED_EXTENSIONS):
+                                continue
+                            inner_bytes = zf.read(info.filename)
+                            if inner_bytes:
+                                expanded.append((inner_name, base64.b64encode(inner_bytes)))
+                except zipfile.BadZipFile:
+                    raise UserError(f"El archivo '{fname}' no es un ZIP válido.")
+            else:
+                if fname.lower().endswith(SUPPORTED_EXTENSIONS):
+                    expanded.append((fname, att.datas))
+
+        return expanded
+
     def action_run_daily_sync(self):
         self.ensure_one()
         if not self.attachment_ids:
-            raise UserError('Debe adjuntar al menos un archivo (.csv o .xlsx) para sincronizar.')
+            raise UserError('Debe adjuntar al menos un archivo (.zip, .csv o .xlsx) para sincronizar.')
+
+        files_to_process = self._expand_attachments()
+        if not files_to_process:
+            raise UserError('No se encontraron archivos .csv o .xlsx válidos dentro de los archivos adjuntos.')
 
         ImportWiz = self.env['oulalab.bo.import.wizard']
         classified = []
 
-        for att in self.attachment_ids:
+        for file_name, b64_datas in files_to_process:
             probe_wiz = ImportWiz.create({
-                'csv_file': att.datas,
-                'file_name': att.name,
+                'csv_file': b64_datas,
+                'file_name': file_name,
                 'entity_type': 'auto',
                 'execution_mode': self.execution_mode,
                 'only_update_existing': self.only_update_existing,
@@ -78,14 +119,14 @@ class OulalabBoDailySyncWizard(models.TransientModel):
             headers, _rows = probe_wiz._decode_input_file()
             resolved_type = probe_wiz._detect_entity_type(headers)
             priority = ENTITY_PRIORITY.get(resolved_type, 999)
-            classified.append((priority, resolved_type, att, probe_wiz))
+            classified.append((priority, resolved_type, file_name, probe_wiz))
 
-        classified.sort(key=lambda item: (item[0], item[2].name or ''))
+        classified.sort(key=lambda item: (item[0], item[2] or ''))
 
         created_batch_ids = []
         created_log_ids = []
 
-        for _prio, resolved_type, _att, wiz in classified:
+        for _prio, resolved_type, _file_name, wiz in classified:
             wiz.write({
                 'entity_type': resolved_type,
                 'only_update_existing': True if (resolved_type == 'garments' and self.garments_only_update) else self.only_update_existing,
