@@ -6,60 +6,149 @@ from playwright.sync_api import sync_playwright
 BO_URL = "https://bo.oulalab.com"
 BO_EMAIL = os.environ["BO_EMAIL"]
 BO_PASSWORD = os.environ["BO_PASSWORD"]
+# Cambia a "true" en GitHub si algún día quieres bajar también el catálogo completo
+INCLUDE_CATALOG = os.environ.get("INCLUDE_CATALOG", "false").lower() == "true"
 
 OUT_DIR = Path("bo_exports")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 DEBUG_DIR = Path("bo_debug")
 DEBUG_DIR.mkdir(parents=True, exist_ok=True)
 
-# Rutas del BO (ajusta si alguna URL exacta en tu navegador es distinta)
-SECTIONS = [
-    ("inventory", "/inventory"),
+# Secciones diarias con botón directo "Exportar CSV"
+DAILY_STANDARD_SECTIONS = [
     ("customers", "/customers"),
+    ("leads", "/leads"),
+    ("appointments", "/appointments"),
     ("subscriptions", "/subscriptions"),
     ("payments", "/payments"),
     ("rentals", "/rentals"),
     ("orders", "/orders"),
-    ("inventory_reservations", "/inventory-reservations"),
     ("return_orders", "/return-orders"),
 ]
+
+# Secciones de catálogo (solo cuando INCLUDE_CATALOG=true)
+CATALOG_SECTIONS = [
+    ("plans", "/plans"),
+    ("categories", "/categories"),
+    ("brands", "/brands"),
+    ("occasions", "/product-attributes/occasions"),
+    ("colors", "/product-attributes/colors"),
+    ("garments", "/garments"),
+]
+
+
+def _enable_all_toggles_in_modal(page):
+    """Activa todos los toggles/switches apagados dentro del modal de exportación."""
+    page.wait_for_timeout(400)
+    # 1. Switches estándar con aria-checked="false" o checkbox sin marcar
+    selectors = [
+        '[role="dialog"] [role="switch"][aria-checked="false"]',
+        '[role="dialog"] input[type="checkbox"]:not(:checked)',
+        '.fixed [role="switch"][aria-checked="false"]',
+        '.fixed input[type="checkbox"]:not(:checked)',
+    ]
+    for sel in selectors:
+        loc = page.locator(sel)
+        for i in range(loc.count()):
+            try:
+                loc.nth(i).click(force=True)
+            except Exception:
+                pass
+
+
+def _download_from_modal(page, confirm_labels, fallback_name):
+    """Activa columnas en el modal y hace clic en el botón rosado de confirmación."""
+    _enable_all_toggles_in_modal(page)
+    page.wait_for_timeout(300)
+
+    selector = ", ".join(f"button:has-text('{lbl}')" for lbl in confirm_labels)
+    confirm_btn = page.locator(selector).last
+    confirm_btn.wait_for(state="visible", timeout=10000)
+
+    with page.expect_download(timeout=45000) as dl_info:
+        confirm_btn.click()
+
+    download = dl_info.value
+    filename = download.suggested_filename or f"{fallback_name}-{date.today().isoformat()}.csv"
+    dest = OUT_DIR / filename
+    download.save_as(dest)
+    print(f"  OK -> {dest}")
+
+
+def _export_standard_section(page, name, path):
+    print(f"Procesando {name} ({path})...")
+    page.goto(f"{BO_URL}{path}", wait_until="networkidle", timeout=30000)
+    page.wait_for_timeout(1500)
+
+    open_btn = page.locator("button:has-text('Exportar CSV')").first
+    open_btn.wait_for(state="visible", timeout=15000)
+    open_btn.click()
+    page.wait_for_timeout(600)
+
+    _download_from_modal(page, ["Exportar CSV", "Exportar"], name)
+
+
+def _export_inventory_menu(page):
+    """En /inventory abre el menú 'Importar' y descarga 'Exportar stock' y 'Exportar reservas'."""
+    print("Procesando /inventory (stock + reservas)...")
+    page.goto(f"{BO_URL}/inventory", wait_until="networkidle", timeout=30000)
+    page.wait_for_timeout(1500)
+
+    for key, menu_text, confirm_labels in [
+        ("inventory", "Exportar stock", ["Exportar stock", "Exportar CSV"]),
+        ("inventory_reservations", "Exportar reservas", ["Exportar reservas", "Exportar CSV"]),
+    ]:
+        try:
+            print(f"  -> {menu_text}...")
+            dropdown_btn = page.locator("button:has-text('Importar')").first
+            dropdown_btn.wait_for(state="visible", timeout=15000)
+            dropdown_btn.click()
+            page.wait_for_timeout(500)
+
+            menu_item = page.locator(f"button:has-text('{menu_text}'), [role='menuitem']:has-text('{menu_text}')").first
+            menu_item.wait_for(state="visible", timeout=10000)
+            menu_item.click()
+            page.wait_for_timeout(600)
+
+            _download_from_modal(page, confirm_labels, key)
+            page.wait_for_timeout(800)
+        except Exception as exc:
+            print(f"  ERROR en {key}: {exc}")
+            page.screenshot(path=str(DEBUG_DIR / f"error_{key}.png"))
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(400)
 
 
 def run():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 900})
+        context = browser.new_context(
+            accept_downloads=True,
+            viewport={"width": 1440, "height": 900},
+        )
         page = context.new_page()
 
-        # 1. Iniciar sesión en BO
+        # 1. Login en BO
         print("Iniciando sesión en BO...")
         page.goto(f"{BO_URL}/login", wait_until="networkidle", timeout=30000)
         page.fill('input[type="email"], input[name="email"]', BO_EMAIL)
         page.fill('input[type="password"], input[name="password"]', BO_PASSWORD)
         page.click('button[type="submit"]')
+        page.wait_for_url("**/dashboard**", timeout=30000)
         page.wait_for_load_state("networkidle", timeout=30000)
-        page.wait_for_timeout(2000)
+        print("  Login OK ->", page.url)
 
-        # 2. Descargar cada CSV
-        for name, path in SECTIONS:
+        # 2. Inventario + Reservas (menú desplegable 'Importar')
+        _export_inventory_menu(page)
+
+        # 3. Secciones diarias estándar
+        sections = list(DAILY_STANDARD_SECTIONS)
+        if INCLUDE_CATALOG:
+            sections.extend(CATALOG_SECTIONS)
+
+        for name, path in sections:
             try:
-                print(f"Procesando {name} ({path})...")
-                page.goto(f"{BO_URL}{path}", wait_until="networkidle", timeout=30000)
-                page.wait_for_timeout(1500)
-
-                export_btn = page.locator(
-                    "button:has-text('Exportar'), button:has-text('CSV'), a:has-text('Exportar')"
-                ).first
-                export_btn.wait_for(state="visible", timeout=15000)
-
-                with page.expect_download(timeout=30000) as dl_info:
-                    export_btn.click()
-
-                download = dl_info.value
-                filename = download.suggested_filename or f"{name}-{date.today().isoformat()}.csv"
-                dest = OUT_DIR / filename
-                download.save_as(dest)
-                print(f"  OK -> {dest}")
+                _export_standard_section(page, name, path)
             except Exception as exc:
                 print(f"  ERROR en {name}: {exc}")
                 page.screenshot(path=str(DEBUG_DIR / f"error_{name}.png"))
