@@ -1,7 +1,11 @@
 import os
+import sys
 from datetime import date
 from pathlib import Path
 from playwright.sync_api import sync_playwright
+
+# Mostrar logs en vivo en GitHub Actions sin esperar al final del script
+sys.stdout.reconfigure(line_buffering=True)
 
 BO_URL = "https://bo.oulalab.com"
 BO_EMAIL = os.environ["BO_EMAIL"]
@@ -36,20 +40,27 @@ CATALOG_SECTIONS = [
 
 def _enable_all_toggles_in_modal(page):
     """Activa todos los toggles/switches apagados dentro del modal de exportación."""
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(400)
     selectors = [
         '[role="dialog"] [role="switch"][aria-checked="false"]',
         '[role="dialog"] input[type="checkbox"]:not(:checked)',
         '.fixed [role="switch"][aria-checked="false"]',
         '.fixed input[type="checkbox"]:not(:checked)',
     ]
+    toggled = 0
     for sel in selectors:
         loc = page.locator(sel)
-        for i in range(loc.count()):
+        count = loc.count()
+        for i in range(count):
             try:
-                loc.nth(i).click(force=True)
+                el = loc.nth(i)
+                if el.is_visible():
+                    el.click(force=True, timeout=2000)
+                    toggled += 1
             except Exception:
                 pass
+    if toggled:
+        print(f"    Activados {toggled} switches de columnas.")
 
 
 def _download_from_modal(page, confirm_labels, fallback_name):
@@ -59,10 +70,10 @@ def _download_from_modal(page, confirm_labels, fallback_name):
 
     selector = ", ".join(f"button:has-text('{lbl}')" for lbl in confirm_labels)
     confirm_btn = page.locator(selector).last
-    confirm_btn.wait_for(state="visible", timeout=15000)
+    confirm_btn.wait_for(state="visible", timeout=10000)
 
-    with page.expect_download(timeout=60000) as dl_info:
-        confirm_btn.click()
+    with page.expect_download(timeout=30000) as dl_info:
+        confirm_btn.click(timeout=5000)
 
     download = dl_info.value
     filename = download.suggested_filename or f"{fallback_name}-{date.today().isoformat()}.csv"
@@ -73,13 +84,13 @@ def _download_from_modal(page, confirm_labels, fallback_name):
 
 def _export_standard_section(page, name, path):
     print(f"Procesando {name} ({path})...")
-    page.goto(f"{BO_URL}{path}", wait_until="domcontentloaded", timeout=60000)
+    page.goto(f"{BO_URL}{path}", wait_until="domcontentloaded", timeout=30000)
 
     open_btn = page.locator("button:has-text('Exportar CSV')").first
-    open_btn.wait_for(state="visible", timeout=25000)
+    open_btn.wait_for(state="visible", timeout=15000)
+    page.wait_for_timeout(400)
+    open_btn.click(timeout=5000)
     page.wait_for_timeout(500)
-    open_btn.click()
-    page.wait_for_timeout(600)
 
     _download_from_modal(page, ["Exportar CSV", "Exportar"], name)
 
@@ -88,10 +99,10 @@ def _export_inventory_menu(page):
     """En /inventory abre el menú 'Importar' y descarga 'Exportar stock' y 'Exportar reservas'."""
     print("Procesando /inventory (stock + reservas)...")
     try:
-        page.goto(f"{BO_URL}/inventory", wait_until="domcontentloaded", timeout=60000)
+        page.goto(f"{BO_URL}/inventory", wait_until="domcontentloaded", timeout=30000)
         dropdown_btn = page.locator("button:has-text('Importar')").first
-        dropdown_btn.wait_for(state="visible", timeout=25000)
-        page.wait_for_timeout(500)
+        dropdown_btn.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(400)
     except Exception as exc:
         print(f"  ERROR cargando /inventory: {exc}")
         page.screenshot(path=str(DEBUG_DIR / "error_inventory_load.png"))
@@ -104,17 +115,19 @@ def _export_inventory_menu(page):
         try:
             print(f"  -> {menu_text}...")
             dropdown_btn = page.locator("button:has-text('Importar')").first
-            dropdown_btn.wait_for(state="visible", timeout=15000)
-            dropdown_btn.click()
+            dropdown_btn.wait_for(state="visible", timeout=10000)
+            dropdown_btn.click(timeout=5000)
+            page.wait_for_timeout(400)
+
+            menu_item = page.locator(
+                f"button:has-text('{menu_text}'), [role='menuitem']:has-text('{menu_text}')"
+            ).first
+            menu_item.wait_for(state="visible", timeout=10000)
+            menu_item.click(timeout=5000)
             page.wait_for_timeout(500)
 
-            menu_item = page.locator(f"button:has-text('{menu_text}'), [role='menuitem']:has-text('{menu_text}')").first
-            menu_item.wait_for(state="visible", timeout=10000)
-            menu_item.click()
-            page.wait_for_timeout(600)
-
             _download_from_modal(page, confirm_labels, key)
-            page.wait_for_timeout(800)
+            page.wait_for_timeout(600)
         except Exception as exc:
             print(f"  ERROR en {key}: {exc}")
             page.screenshot(path=str(DEBUG_DIR / f"error_{key}.png"))
@@ -133,13 +146,13 @@ def run():
 
         # 1. Login en BO
         print("Iniciando sesión en BO...")
-        page.goto(f"{BO_URL}/login", wait_until="domcontentloaded", timeout=60000)
-        page.locator('input[type="email"], input[name="email"]').first.wait_for(state="visible", timeout=20000)
+        page.goto(f"{BO_URL}/login", wait_until="domcontentloaded", timeout=30000)
+        page.locator('input[type="email"], input[name="email"]').first.wait_for(state="visible", timeout=15000)
         page.fill('input[type="email"], input[name="email"]', BO_EMAIL)
         page.fill('input[type="password"], input[name="password"]', BO_PASSWORD)
         page.click('button[type="submit"]')
-        page.wait_for_url("**/dashboard**", timeout=30000)
-        page.wait_for_timeout(1500)
+        page.wait_for_url("**/dashboard**", timeout=25000)
+        page.wait_for_timeout(1000)
         print("  Login OK ->", page.url)
 
         # 2. Inventario + Reservas (menú desplegable 'Importar')
@@ -157,6 +170,7 @@ def run():
                 print(f"  ERROR en {name}: {exc}")
                 page.screenshot(path=str(DEBUG_DIR / f"error_{name}.png"))
 
+        print("Exportación finalizada.")
         browser.close()
 
 
