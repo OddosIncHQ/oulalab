@@ -195,19 +195,26 @@ class OulalabBoImportWizard(models.TransientModel):
     def _filter_bo_order_rows(self, resolved_type, indexed_rows):
         """
         Filtra filas de pedidos/alquileres antes de crear el lote de Staging:
+        - Omite pedidos cancelados en BO (cancelled / canceled).
         - Omite correos de prueba/internos (skip_test).
         - Omite clientes sin contrato OULAPLAN en Odoo (skip_no_plan).
         - Deja pasar siempre órdenes BTL (sin exigir OULAPLAN) y TCN con OULAPLAN.
         """
         if resolved_type not in self.ORDER_FILTER_TYPES:
-            return indexed_rows, 0, 0
+            return indexed_rows, 0, 0, 0
 
         cycle_sync = self.env['oulalab.bo.cycle.sync']
         filtered_rows = []
+        skipped_cancelled = 0
         skipped_test = 0
         skipped_no_plan = 0
 
         for idx, row in indexed_rows:
+            status_val = (row.get('Estado') or row.get('status') or '').strip().lower()
+            if status_val in ('cancelled', 'canceled'):
+                skipped_cancelled += 1
+                continue
+
             raw_skus = row.get('SKUs de ítems') or row.get('SKU') or ''
             bo_row = {
                 'email': (row.get('Email del cliente') or row.get('Email') or row.get('email') or '').strip().lower(),
@@ -223,18 +230,22 @@ class OulalabBoImportWizard(models.TransientModel):
                 continue
             filtered_rows.append((idx, row))
 
-        return filtered_rows, skipped_test, skipped_no_plan
+        return filtered_rows, skipped_cancelled, skipped_test, skipped_no_plan
 
     def action_import_csv(self):
         self.ensure_one()
         headers, indexed_rows = self._decode_input_file()
         resolved_type = self._detect_entity_type(headers)
 
-        indexed_rows, skipped_test, skipped_no_plan = self._filter_bo_order_rows(resolved_type, indexed_rows)
+        indexed_rows, skipped_cancelled, skipped_test, skipped_no_plan = self._filter_bo_order_rows(
+            resolved_type, indexed_rows
+        )
         if not indexed_rows:
             raise UserError(
                 f"No quedaron filas válidas para importar después del filtro "
-                f"(Omitidas por prueba/interno: {skipped_test}, Omitidas sin OULAPLAN y no BTL: {skipped_no_plan})."
+                f"(Omitidas canceladas en BO: {skipped_cancelled}, "
+                f"Omitidas por prueba/interno: {skipped_test}, "
+                f"Omitidas sin OULAPLAN y no BTL: {skipped_no_plan})."
             )
 
         model_map = {
@@ -262,10 +273,11 @@ class OulalabBoImportWizard(models.TransientModel):
         target_model = model_map[resolved_type]
 
         filter_note = ''
-        if skipped_test or skipped_no_plan:
+        if skipped_cancelled or skipped_test or skipped_no_plan:
             filter_note = (
-                f" | Filtro BO aplicado -> Omitidas pruebas/internos: {skipped_test}, "
-                f"Omitidas sin OULAPLAN (no BTL): {skipped_no_plan}"
+                f" | Filtro BO aplicado -> Canceladas BO: {skipped_cancelled}, "
+                f"Pruebas/internos: {skipped_test}, "
+                f"Sin OULAPLAN (no BTL): {skipped_no_plan}"
             )
 
         if self.execution_mode == 'review':
