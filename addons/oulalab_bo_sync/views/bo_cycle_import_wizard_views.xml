@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_oulalab_bo_cycle_import_wizard_form" model="ir.ui.view">
+        <field name="name">oulalab.bo.cycle.import.wizard.form</field>
+        <field name="model">oulalab.bo.cycle.import.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Sincronizar Pedidos BO (OULAPLAN + BTL)">
+                <group>
+                    <field name="csv_file" filename="csv_filename"/>
+                    <field name="csv_filename" invisible="1"/>
+                    <field name="include_btl"/>
+                    <field name="filter_email" placeholder="Dejar vacío para todo el archivo"/>
+                </group>
+                <group string="Resumen de Ejecución" invisible="not result_log">
+                    <field name="result_log" nolabel="1" readonly="1"/>
+                </group>
+                <footer>
+                    <button name="action_run_sync" string="Ejecutar Sincronización" type="object" class="btn-primary"/>
+                    <button string="Cerrar" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_oulalab_bo_cycle_import_wizard" model="ir.actions.act_window">
+        <field name="name">Sincronizar Ciclos BO (CSV)</field>
+        <field name="res_model">oulalab.bo.cycle.import.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+
+    <menuitem id="menu_oulalab_bo_cycle_import_wizard"
+              name="Sincronizar Ciclos BO (CSV)"
+              parent="sale.sale_order_menu"
+              action="action_oulalab_bo_cycle_import_wizard"
+              sequence="95"/>
+</odoo>
