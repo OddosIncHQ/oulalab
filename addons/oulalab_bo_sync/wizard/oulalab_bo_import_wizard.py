@@ -192,6 +192,63 @@ class OulalabBoImportWizard(models.TransientModel):
             "Seleccione el 'Tipo de Registro' manualmente."
         )
 
+    def _deduplicate_garment_rows(self, resolved_type, indexed_rows):
+        """
+        El export garments-*.csv del BO incluye tanto el ID de prenda maestra como
+        los IDs de cada variante/talla repetidos con el mismo (Nombre, Marca).
+        Conserva solo 1 fila por prenda maestra, priorizando el ID que ya exista en Odoo.
+        """
+        if resolved_type != 'garments':
+            return indexed_rows, 0
+
+        ProdTmpl = self.env['product.template']
+        id_fields = [f for f in ('bo_garment_id', 'x_bo_garment_id') if f in ProdTmpl._fields]
+        existing_bo_ids = set()
+        if id_fields:
+            all_ids = [
+                (row.get('Id') or row.get('ID') or '').strip()
+                for _idx, row in indexed_rows
+                if (row.get('Id') or row.get('ID') or '').strip()
+            ]
+            if all_ids:
+                for fname in id_fields:
+                    found = ProdTmpl.with_context(active_test=False).search([(fname, 'in', all_ids)])
+                    existing_bo_ids.update(found.mapped(fname))
+
+        grouped = {}
+        order_keys = []
+        unnamed_rows = []
+
+        for idx, row in indexed_rows:
+            name_val = (row.get('Nombre') or '').strip().lower()
+            brand_val = (row.get('Marca') or '').strip().lower()
+            if not name_val:
+                unnamed_rows.append((idx, row))
+                continue
+            key = (name_val, brand_val)
+            if key not in grouped:
+                grouped[key] = []
+                order_keys.append(key)
+            grouped[key].append((idx, row))
+
+        deduped = []
+        skipped_dups = 0
+        for key in order_keys:
+            items = grouped[key]
+            chosen = items[0]
+            if len(items) > 1 and existing_bo_ids:
+                for item in items:
+                    row_id = (item[1].get('Id') or item[1].get('ID') or '').strip()
+                    if row_id in existing_bo_ids:
+                        chosen = item
+                        break
+            deduped.append(chosen)
+            skipped_dups += len(items) - 1
+
+        deduped.extend(unnamed_rows)
+        deduped.sort(key=lambda x: x[0])
+        return deduped, skipped_dups
+
     def _filter_bo_order_rows(self, resolved_type, indexed_rows):
         """
         Filtra filas de pedidos/alquileres antes de crear el lote de Staging:
@@ -237,6 +294,7 @@ class OulalabBoImportWizard(models.TransientModel):
         headers, indexed_rows = self._decode_input_file()
         resolved_type = self._detect_entity_type(headers)
 
+        indexed_rows, skipped_dup_garments = self._deduplicate_garment_rows(resolved_type, indexed_rows)
         indexed_rows, skipped_cancelled, skipped_test, skipped_no_plan = self._filter_bo_order_rows(
             resolved_type, indexed_rows
         )
@@ -272,13 +330,14 @@ class OulalabBoImportWizard(models.TransientModel):
         }
         target_model = model_map[resolved_type]
 
-        filter_note = ''
+        filter_parts = []
+        if skipped_dup_garments:
+            filter_parts.append(f"Variantes/duplicados garments omitidos: {skipped_dup_garments}")
         if skipped_cancelled or skipped_test or skipped_no_plan:
-            filter_note = (
-                f" | Filtro BO aplicado -> Canceladas BO: {skipped_cancelled}, "
-                f"Pruebas/internos: {skipped_test}, "
-                f"Sin OULAPLAN (no BTL): {skipped_no_plan}"
+            filter_parts.append(
+                f"Canceladas BO: {skipped_cancelled}, Pruebas/internos: {skipped_test}, Sin OULAPLAN (no BTL): {skipped_no_plan}"
             )
+        filter_note = f" | Filtro BO aplicado -> {' | '.join(filter_parts)}" if filter_parts else ''
 
         if self.execution_mode == 'review':
             batch = self.env['oulalab.bo.staging.batch'].create({
