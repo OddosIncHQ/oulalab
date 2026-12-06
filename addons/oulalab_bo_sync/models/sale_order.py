@@ -551,7 +551,7 @@ class SaleOrder(models.Model):
             f"(Bruto: ${gross_amt:,.0f} | Comisión: ${fee_amt:,.0f} | Neto: ${net_amt:,.0f})"
         )
 
-        # -------------------------------------------------------------------------
+    # -------------------------------------------------------------------------
     # 4. ÓRDENES DE ALQUILER (rentals-*.csv -> Secuencias parametrizables RO / STKOUT)
     # -------------------------------------------------------------------------
     @api.model
@@ -682,11 +682,13 @@ class SaleOrder(models.Model):
                 fallback_seq = self.env['ir.sequence'].next_by_code('sale.order') or ''
                 if fallback_seq:
                     create_vals['name'] = f"BTL-RO-{fallback_seq}"
-            existing = self.create(self._filter_existing_fields(create_vals))
+            existing = self.with_context(default_plan_id=False).create(
+                self._filter_existing_fields(create_vals)
+            )
             if 'plan_id' in existing._fields and existing.plan_id:
-                existing.write({'plan_id': False})
+                existing.sudo().write({'plan_id': False})
             if status_raw in ('active', 'overdue', 'returned') and existing.state in ('draft', 'sent'):
-                existing.action_confirm()
+                existing.with_context(default_plan_id=False).action_confirm()
             if status_raw == 'returned' and 'rental_status' in existing._fields:
                 existing.rental_status = 'returned'
         return 'created', existing, (
@@ -836,9 +838,9 @@ class SaleOrder(models.Model):
                     vals['order_line'] = new_lines
                     existing.write(self._filter_existing_fields(vals))
                     if 'plan_id' in existing._fields and existing.plan_id:
-                        existing.write({'plan_id': False})
+                        existing.sudo().write({'plan_id': False})
                     if status_raw != 'cancelled':
-                        existing.action_confirm()
+                        existing.with_context(default_plan_id=False).action_confirm()
                         existing._trigger_physical_stock_reservation()
                 else:
                     existing.write(self._filter_existing_fields(vals))
@@ -882,11 +884,13 @@ class SaleOrder(models.Model):
                 fallback_seq = self.env['ir.sequence'].next_by_code('sale.order') or ''
                 if fallback_seq:
                     create_vals['name'] = f"BTL-RO-{fallback_seq}"
-            existing = self.create(self._filter_existing_fields(create_vals))
+            existing = self.with_context(default_plan_id=False).create(
+                self._filter_existing_fields(create_vals)
+            )
             if 'plan_id' in existing._fields and existing.plan_id:
-                existing.write({'plan_id': False})
+                existing.sudo().write({'plan_id': False})
             if status_raw in ('confirmed', 'fulfilled', 'pending') and status_raw != 'cancelled' and existing.state in ('draft', 'sent'):
-                existing.action_confirm()
+                existing.with_context(default_plan_id=False).action_confirm()
                 existing._trigger_physical_stock_reservation()
             if is_btl_order and pay_status == 'paid' and existing.state == 'sale' and existing.invoice_status == 'to invoice':
                 try:
