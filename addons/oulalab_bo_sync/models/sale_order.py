@@ -730,6 +730,10 @@ class SaleOrder(models.Model):
         SeqModel = self.env['oulalab.bo.rental.sequence']
         rental_base_dom = SeqModel.build_rental_order_domain()
 
+        skus = [s.strip() for s in skus_raw.split(';')] if skus_raw else []
+        names = [n.strip() for n in names_raw.split(';')] if names_raw else []
+        prices = [p.strip() for p in prices_raw.split(';')] if prices_raw else []
+
         existing = self.search(
             [
                 ('is_subscription', '=', False),
@@ -739,6 +743,7 @@ class SaleOrder(models.Model):
         ) if order_code else self.browse()
 
         if not existing and partner and created_dt:
+            # 1. Coincidencia exacta por ventana de ±5 minutos
             win_start = created_dt - timedelta(minutes=5)
             win_end = created_dt + timedelta(minutes=5)
             existing = self.search(
@@ -752,9 +757,51 @@ class SaleOrder(models.Model):
                 limit=1,
             )
 
-        skus = [s.strip() for s in skus_raw.split(';')] if skus_raw else []
-        names = [n.strip() for n in names_raw.split(';')] if names_raw else []
-        prices = [p.strip() for p in prices_raw.split(';')] if prices_raw else []
+        if not existing and partner and created_dt and (skus or names):
+            # 2. Coincidencia con orden manual en ventana de ±3 días validando prendas
+            day_start = created_dt - timedelta(days=3)
+            day_end = created_dt + timedelta(days=3)
+            candidates = self.search(
+                rental_base_dom + [
+                    ('is_subscription', '=', False),
+                    ('state', '!=', 'cancel'),
+                    ('partner_id', '=', partner.id),
+                    ('x_bo_order_code', '=', False),
+                    '|',
+                    '&', ('rental_start_date', '>=', day_start), ('rental_start_date', '<=', day_end),
+                    '&', ('date_order', '>=', day_start), ('date_order', '<=', day_end),
+                ],
+                order='id desc',
+                limit=15,
+            )
+            if candidates:
+                cycle_sync = self.env['oulalab.bo.cycle.sync']
+                bo_skus_upper = [s.upper() for s in skus if s]
+                bo_tokens = cycle_sync._norm_tokens(names)
+                best_cand = self.browse()
+                best_score = (0, -999999)
+
+                for cand in candidates:
+                    cand_codes = [(c or '').upper() for c in cand.order_line.mapped('product_id.default_code') if c]
+                    sku_hits = sum(
+                        1 for bs in bo_skus_upper
+                        if any(cc == bs or cc.startswith(bs + '-') for cc in cand_codes)
+                    )
+                    cand_tokens = cycle_sync._norm_tokens(cand.order_line.mapped('product_id.name'))
+                    token_hits = len(bo_tokens & cand_tokens)
+
+                    if sku_hits == 0 and token_hits < 2:
+                        continue
+
+                    cand_dt = getattr(cand, 'rental_start_date', False) or cand.date_order
+                    diff_secs = abs((created_dt - cand_dt).total_seconds()) if cand_dt else 999999
+                    score = (sku_hits * 10 + token_hits, -diff_secs)
+                    if score > best_score:
+                        best_score = score
+                        best_cand = cand
+
+                if best_cand:
+                    existing = best_cand
 
         item_count = max(len(skus), len(names))
         ProductTmpl = self.env['product.template']
