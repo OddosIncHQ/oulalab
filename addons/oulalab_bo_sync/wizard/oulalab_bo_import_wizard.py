@@ -16,6 +16,8 @@ class OulalabBoImportWizard(models.TransientModel):
     _name = 'oulalab.bo.import.wizard'
     _description = 'Asistente de Importación CSV / Excel BackOffice & Mercado Pago OulaLab'
 
+    ORDER_FILTER_TYPES = ('orders', 'rentals', 'inventory_reservations', 'return_orders')
+
     csv_file = fields.Binary(string='Archivo (.csv o .xlsx Mercado Pago)', required=True)
     file_name = fields.Char(string='Nombre del Archivo')
     entity_type = fields.Selection(
@@ -190,10 +192,50 @@ class OulalabBoImportWizard(models.TransientModel):
             "Seleccione el 'Tipo de Registro' manualmente."
         )
 
+    def _filter_bo_order_rows(self, resolved_type, indexed_rows):
+        """
+        Filtra filas de pedidos/alquileres antes de crear el lote de Staging:
+        - Omite correos de prueba/internos (skip_test).
+        - Omite clientes sin contrato OULAPLAN en Odoo (skip_no_plan).
+        - Deja pasar siempre órdenes BTL (sin exigir OULAPLAN) y TCN con OULAPLAN.
+        """
+        if resolved_type not in self.ORDER_FILTER_TYPES:
+            return indexed_rows, 0, 0
+
+        cycle_sync = self.env['oulalab.bo.cycle.sync']
+        filtered_rows = []
+        skipped_test = 0
+        skipped_no_plan = 0
+
+        for idx, row in indexed_rows:
+            raw_skus = row.get('SKUs de ítems') or row.get('SKU') or ''
+            bo_row = {
+                'email': (row.get('Email del cliente') or row.get('Email') or row.get('email') or '').strip().lower(),
+                'bo_channel': (row.get('Canal') or row.get('channel') or '').strip(),
+                'skus': [s.strip() for s in raw_skus.split(';') if s.strip()],
+            }
+            mode, _sub = cycle_sync._classify_bo_order_for_sync(bo_row)
+            if mode == 'skip_test':
+                skipped_test += 1
+                continue
+            if mode == 'skip_no_plan':
+                skipped_no_plan += 1
+                continue
+            filtered_rows.append((idx, row))
+
+        return filtered_rows, skipped_test, skipped_no_plan
+
     def action_import_csv(self):
         self.ensure_one()
         headers, indexed_rows = self._decode_input_file()
         resolved_type = self._detect_entity_type(headers)
+
+        indexed_rows, skipped_test, skipped_no_plan = self._filter_bo_order_rows(resolved_type, indexed_rows)
+        if not indexed_rows:
+            raise UserError(
+                f"No quedaron filas válidas para importar después del filtro "
+                f"(Omitidas por prueba/interno: {skipped_test}, Omitidas sin OULAPLAN y no BTL: {skipped_no_plan})."
+            )
 
         model_map = {
             'plans': 'oulalab.bo.plan.map',
@@ -219,6 +261,13 @@ class OulalabBoImportWizard(models.TransientModel):
         }
         target_model = model_map[resolved_type]
 
+        filter_note = ''
+        if skipped_test or skipped_no_plan:
+            filter_note = (
+                f" | Filtro BO aplicado -> Omitidas pruebas/internos: {skipped_test}, "
+                f"Omitidas sin OULAPLAN (no BTL): {skipped_no_plan}"
+            )
+
         if self.execution_mode == 'review':
             batch = self.env['oulalab.bo.staging.batch'].create({
                 'source_type': 'csv_upload',
@@ -226,7 +275,7 @@ class OulalabBoImportWizard(models.TransientModel):
                 'entity_type': resolved_type,
                 'auto_create_partner_from_lead': self.auto_create_partner_from_lead,
                 'only_update_existing': self.only_update_existing,
-                'notes': f"Encabezados detectados: {', '.join(headers)}",
+                'notes': f"Encabezados detectados: {', '.join(headers)}{filter_note}",
             })
             line_vals_list = []
             for idx, row in indexed_rows:
@@ -270,6 +319,7 @@ class OulalabBoImportWizard(models.TransientModel):
             'entity_type': resolved_type,
             'auto_create_partner_from_lead': self.auto_create_partner_from_lead,
             'only_update_existing': self.only_update_existing,
+            'notes': f"Carga directa{filter_note}" if filter_note else False,
         })
         line_vals_list = []
         for idx, row in indexed_rows:
