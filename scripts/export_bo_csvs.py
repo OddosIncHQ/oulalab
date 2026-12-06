@@ -6,7 +6,6 @@ from playwright.sync_api import sync_playwright
 BO_URL = "https://bo.oulalab.com"
 BO_EMAIL = os.environ["BO_EMAIL"]
 BO_PASSWORD = os.environ["BO_PASSWORD"]
-# Cambia a "true" en GitHub si algún día quieres bajar también el catálogo completo
 INCLUDE_CATALOG = os.environ.get("INCLUDE_CATALOG", "false").lower() == "true"
 
 OUT_DIR = Path("bo_exports")
@@ -14,7 +13,6 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 DEBUG_DIR = Path("bo_debug")
 DEBUG_DIR.mkdir(parents=True, exist_ok=True)
 
-# Secciones diarias con botón directo "Exportar CSV"
 DAILY_STANDARD_SECTIONS = [
     ("customers", "/customers"),
     ("leads", "/leads"),
@@ -26,7 +24,6 @@ DAILY_STANDARD_SECTIONS = [
     ("return_orders", "/return-orders"),
 ]
 
-# Secciones de catálogo (solo cuando INCLUDE_CATALOG=true)
 CATALOG_SECTIONS = [
     ("plans", "/plans"),
     ("categories", "/categories"),
@@ -39,8 +36,7 @@ CATALOG_SECTIONS = [
 
 def _enable_all_toggles_in_modal(page):
     """Activa todos los toggles/switches apagados dentro del modal de exportación."""
-    page.wait_for_timeout(400)
-    # 1. Switches estándar con aria-checked="false" o checkbox sin marcar
+    page.wait_for_timeout(500)
     selectors = [
         '[role="dialog"] [role="switch"][aria-checked="false"]',
         '[role="dialog"] input[type="checkbox"]:not(:checked)',
@@ -63,9 +59,9 @@ def _download_from_modal(page, confirm_labels, fallback_name):
 
     selector = ", ".join(f"button:has-text('{lbl}')" for lbl in confirm_labels)
     confirm_btn = page.locator(selector).last
-    confirm_btn.wait_for(state="visible", timeout=10000)
+    confirm_btn.wait_for(state="visible", timeout=15000)
 
-    with page.expect_download(timeout=45000) as dl_info:
+    with page.expect_download(timeout=60000) as dl_info:
         confirm_btn.click()
 
     download = dl_info.value
@@ -77,11 +73,11 @@ def _download_from_modal(page, confirm_labels, fallback_name):
 
 def _export_standard_section(page, name, path):
     print(f"Procesando {name} ({path})...")
-    page.goto(f"{BO_URL}{path}", wait_until="networkidle", timeout=30000)
-    page.wait_for_timeout(1500)
+    page.goto(f"{BO_URL}{path}", wait_until="domcontentloaded", timeout=60000)
 
     open_btn = page.locator("button:has-text('Exportar CSV')").first
-    open_btn.wait_for(state="visible", timeout=15000)
+    open_btn.wait_for(state="visible", timeout=25000)
+    page.wait_for_timeout(500)
     open_btn.click()
     page.wait_for_timeout(600)
 
@@ -91,8 +87,15 @@ def _export_standard_section(page, name, path):
 def _export_inventory_menu(page):
     """En /inventory abre el menú 'Importar' y descarga 'Exportar stock' y 'Exportar reservas'."""
     print("Procesando /inventory (stock + reservas)...")
-    page.goto(f"{BO_URL}/inventory", wait_until="networkidle", timeout=30000)
-    page.wait_for_timeout(1500)
+    try:
+        page.goto(f"{BO_URL}/inventory", wait_until="domcontentloaded", timeout=60000)
+        dropdown_btn = page.locator("button:has-text('Importar')").first
+        dropdown_btn.wait_for(state="visible", timeout=25000)
+        page.wait_for_timeout(500)
+    except Exception as exc:
+        print(f"  ERROR cargando /inventory: {exc}")
+        page.screenshot(path=str(DEBUG_DIR / "error_inventory_load.png"))
+        return
 
     for key, menu_text, confirm_labels in [
         ("inventory", "Exportar stock", ["Exportar stock", "Exportar CSV"]),
@@ -130,12 +133,13 @@ def run():
 
         # 1. Login en BO
         print("Iniciando sesión en BO...")
-        page.goto(f"{BO_URL}/login", wait_until="networkidle", timeout=30000)
+        page.goto(f"{BO_URL}/login", wait_until="domcontentloaded", timeout=60000)
+        page.locator('input[type="email"], input[name="email"]').first.wait_for(state="visible", timeout=20000)
         page.fill('input[type="email"], input[name="email"]', BO_EMAIL)
         page.fill('input[type="password"], input[name="password"]', BO_PASSWORD)
         page.click('button[type="submit"]')
         page.wait_for_url("**/dashboard**", timeout=30000)
-        page.wait_for_load_state("networkidle", timeout=30000)
+        page.wait_for_timeout(1500)
         print("  Login OK ->", page.url)
 
         # 2. Inventario + Reservas (menú desplegable 'Importar')
