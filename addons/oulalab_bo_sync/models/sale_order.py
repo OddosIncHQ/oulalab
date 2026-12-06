@@ -591,7 +591,10 @@ class SaleOrder(models.Model):
         rental_base_dom = SeqModel.build_rental_order_domain()
 
         existing = self.search(
-            rental_base_dom + ['|', ('x_bo_rental_id', '=', bo_rental_id), ('x_studio_bo_rental_id', '=', bo_rental_id)],
+            rental_base_dom + [
+                ('is_subscription', '=', False),
+                '|', ('x_bo_rental_id', '=', bo_rental_id), ('x_studio_bo_rental_id', '=', bo_rental_id),
+            ],
             limit=1,
         ) if bo_rental_id else self.browse()
 
@@ -618,6 +621,8 @@ class SaleOrder(models.Model):
             'x_bo_last_sync_at': fields.Datetime.now(),
             'bo_last_sync': fields.Datetime.now(),
         }
+        if 'plan_id' in self._fields:
+            vals['plan_id'] = False
         if bo_rental_id and 'x_studio_bo_rental_id' in self._fields:
             vals['x_studio_bo_rental_id'] = bo_rental_id
         if start_dt and 'rental_start_date' in self._fields:
@@ -654,12 +659,20 @@ class SaleOrder(models.Model):
         if 'is_rental' in self.env['sale.order.line']._fields:
             line_vals['is_rental'] = True
 
+        tmpl = self.env['oulalab.bo.cycle.sync']._resolve_order_template(
+            subscription=active_sub, partner=partner, is_btl=is_btl_rental
+        )
         create_vals = {
             'partner_id': partner.id,
             'is_rental_order': True,
+            'is_subscription': False,
+            'plan_id': False,
             'order_line': [(0, 0, line_vals)],
             **vals,
         }
+        if tmpl and 'sale_order_template_id' in self._fields:
+            create_vals['sale_order_template_id'] = tmpl.id
+
         if not dry_run:
             seq_channel = 'btl' if is_btl_rental else 'subscription'
             custom_name = self._resolve_rental_order_name(active_sub=active_sub, channel=seq_channel)
@@ -669,9 +682,13 @@ class SaleOrder(models.Model):
                 fallback_seq = self.env['ir.sequence'].next_by_code('sale.order') or ''
                 if fallback_seq:
                     create_vals['name'] = f"BTL-RO-{fallback_seq}"
-            existing = self.create(self._filter_existing_fields(create_vals))
+            existing = self.with_context(default_plan_id=False).create(
+                self._filter_existing_fields(create_vals)
+            )
+            if 'plan_id' in existing._fields and existing.plan_id:
+                existing.sudo().write({'plan_id': False})
             if status_raw in ('active', 'overdue', 'returned') and existing.state in ('draft', 'sent'):
-                existing.action_confirm()
+                existing.with_context(default_plan_id=False).action_confirm()
             if status_raw == 'returned' and 'rental_status' in existing._fields:
                 existing.rental_status = 'returned'
         return 'created', existing, (
@@ -714,7 +731,11 @@ class SaleOrder(models.Model):
         rental_base_dom = SeqModel.build_rental_order_domain()
 
         existing = self.search(
-            ['|', ('x_bo_order_code', '=', order_code), ('x_studio_bo_order_code', '=', order_code)], limit=1
+            [
+                ('is_subscription', '=', False),
+                '|', ('x_bo_order_code', '=', order_code), ('x_studio_bo_order_code', '=', order_code),
+            ],
+            limit=1,
         ) if order_code else self.browse()
 
         if not existing and partner and created_dt:
@@ -722,6 +743,7 @@ class SaleOrder(models.Model):
             win_end = created_dt + timedelta(minutes=5)
             existing = self.search(
                 rental_base_dom + [
+                    ('is_subscription', '=', False),
                     ('partner_id', '=', partner.id),
                     ('rental_start_date', '>=', win_start),
                     ('rental_start_date', '<=', win_end),
@@ -796,6 +818,8 @@ class SaleOrder(models.Model):
             'x_bo_last_sync_at': fields.Datetime.now(),
             'bo_last_sync': fields.Datetime.now(),
         }
+        if 'plan_id' in self._fields:
+            vals['plan_id'] = False
         if is_btl_order and 'x_studio_ciclo' in self._fields:
             vals['x_studio_ciclo'] = 'BLT'
         if order_code and 'x_studio_bo_order_code' in self._fields:
@@ -813,8 +837,10 @@ class SaleOrder(models.Model):
                     existing.order_line.unlink()
                     vals['order_line'] = new_lines
                     existing.write(self._filter_existing_fields(vals))
+                    if 'plan_id' in existing._fields and existing.plan_id:
+                        existing.sudo().write({'plan_id': False})
                     if status_raw != 'cancelled':
-                        existing.action_confirm()
+                        existing.with_context(default_plan_id=False).action_confirm()
                         existing._trigger_physical_stock_reservation()
                 else:
                     existing.write(self._filter_existing_fields(vals))
@@ -827,12 +853,20 @@ class SaleOrder(models.Model):
                         pass
             return 'updated', existing, f"Pedido {order_code} -> {existing.name}: {' | '.join(selection_notes)}"
 
+        tmpl = self.env['oulalab.bo.cycle.sync']._resolve_order_template(
+            subscription=active_sub, partner=partner, is_btl=is_btl_order
+        )
         create_vals = {
             'partner_id': partner.id,
             'is_rental_order': True,
+            'is_subscription': False,
+            'plan_id': False,
             'order_line': new_lines or [(0, 0, {'product_id': fallback_prod.id, 'product_uom_qty': 1.0})],
             **vals,
         }
+        if tmpl and 'sale_order_template_id' in self._fields:
+            create_vals['sale_order_template_id'] = tmpl.id
+
         if created_dt:
             create_vals['date_order'] = created_dt
             if 'rental_start_date' in self._fields:
@@ -850,9 +884,13 @@ class SaleOrder(models.Model):
                 fallback_seq = self.env['ir.sequence'].next_by_code('sale.order') or ''
                 if fallback_seq:
                     create_vals['name'] = f"BTL-RO-{fallback_seq}"
-            existing = self.create(self._filter_existing_fields(create_vals))
+            existing = self.with_context(default_plan_id=False).create(
+                self._filter_existing_fields(create_vals)
+            )
+            if 'plan_id' in existing._fields and existing.plan_id:
+                existing.sudo().write({'plan_id': False})
             if status_raw in ('confirmed', 'fulfilled', 'pending') and status_raw != 'cancelled' and existing.state in ('draft', 'sent'):
-                existing.action_confirm()
+                existing.with_context(default_plan_id=False).action_confirm()
                 existing._trigger_physical_stock_reservation()
             if is_btl_order and pay_status == 'paid' and existing.state == 'sale' and existing.invoice_status == 'to invoice':
                 try:
