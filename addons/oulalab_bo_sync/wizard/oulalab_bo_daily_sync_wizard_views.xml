@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_oulalab_bo_daily_sync_wizard_form" model="ir.ui.view">
+        <field name="name">oulalab.bo.daily.sync.wizard.form</field>
+        <field name="model">oulalab.bo.daily.sync.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Sincronización Diaria BO / Mercado Pago">
+                <div class="alert alert-info" role="status">
+                    <strong>Checklist de Archivos Diarios (puedes subirlos todos juntos):</strong>
+                    <ol class="mb-0 mt-1">
+                        <li><strong>Inventario:</strong> <code>inventory-*.csv</code> (y <code>garments-*.csv</code> si hubo fotos nuevas)</li>
+                        <li><strong>Clientes y Suscripciones:</strong> <code>customers-*.csv</code>, <code>subscriptions-*.csv</code>, <code>payments-*.csv</code>, <code>MercadoPago.xlsx</code></li>
+                        <li><strong>Operación Arriendos:</strong> <code>rentals-*.csv</code>, <code>orders-*.csv</code>, <code>inventory-reservations-*.csv</code>, <code>return-orders-*.csv</code></li>
+                    </ol>
+                    <small class="d-block mt-1">Odoo detectará cada archivo y los ejecutará automáticamente en el orden correcto.</small>
+                </div>
+                <group>
+                    <field name="attachment_ids" widget="many2many_binary" nolabel="0"/>
+                </group>
+                <group>
+                    <group string="Modo de Procesamiento">
+                        <field name="execution_mode" widget="radio"/>
+                    </group>
+                    <group string="Protección de Datos">
+                        <field name="garments_only_update"/>
+                        <field name="only_update_existing"/>
+                    </group>
+                </group>
+                <footer>
+                    <button name="action_run_daily_sync" string="Procesar Sincronización Diaria" type="object" class="btn-primary"/>
+                    <button string="Cancelar" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_oulalab_bo_daily_sync_wizard" model="ir.actions.act_window">
+        <field name="name">Sincronización Diaria (Carga Múltiple)</field>
+        <field name="res_model">oulalab.bo.daily.sync.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+</odoo>
