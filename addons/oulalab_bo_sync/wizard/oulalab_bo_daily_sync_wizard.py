@@ -1,10 +1,12 @@
 import base64
 import io
+import logging
 import os
 import zipfile
 from odoo import fields, models
 from odoo.exceptions import UserError
 
+_logger = logging.getLogger(__name__)
 
 ENTITY_PRIORITY = {
     'plans': 10,
@@ -107,7 +109,9 @@ class OulalabBoDailySyncWizard(models.TransientModel):
 
         ImportWiz = self.env['oulalab.bo.import.wizard']
         classified = []
+        skipped_files = []
 
+        # 1. Clasificar archivos por prioridad sin bloquear si uno no es reconocido
         for file_name, b64_datas in files_to_process:
             probe_wiz = ImportWiz.create({
                 'csv_file': b64_datas,
@@ -116,27 +120,47 @@ class OulalabBoDailySyncWizard(models.TransientModel):
                 'execution_mode': self.execution_mode,
                 'only_update_existing': self.only_update_existing,
             })
-            headers, _rows = probe_wiz._decode_input_file()
-            resolved_type = probe_wiz._detect_entity_type(headers)
+            try:
+                headers, _rows = probe_wiz._decode_input_file()
+                resolved_type = probe_wiz._detect_entity_type(headers)
+            except Exception as exc:
+                _logger.warning("OulaLab Daily Sync: archivo omitido '%s': %s", file_name, exc)
+                skipped_files.append(f"{file_name}: {exc}")
+                probe_wiz.unlink()
+                continue
+
             priority = ENTITY_PRIORITY.get(resolved_type, 999)
-            classified.append((priority, resolved_type, file_name, probe_wiz))
+            classified.append((priority, resolved_type, file_name, probe_wiz.id))
 
         classified.sort(key=lambda item: (item[0], item[2] or ''))
 
         created_batch_ids = []
         created_log_ids = []
 
-        for _prio, resolved_type, _file_name, wiz in classified:
-            wiz.write({
-                'entity_type': resolved_type,
-                'only_update_existing': True if (resolved_type == 'garments' and self.garments_only_update) else self.only_update_existing,
-            })
-            res = wiz.action_import_csv()
-            if isinstance(res, dict) and res.get('res_id'):
-                if res.get('res_model') == 'oulalab.bo.staging.batch':
-                    created_batch_ids.append(res['res_id'])
-                elif res.get('res_model') == 'oulalab.bo.sync.log':
-                    created_log_ids.append(res['res_id'])
+        # 2. Procesar cada archivo en orden, haciendo commit individual para evitar timeouts/rollbacks
+        for _prio, resolved_type, file_name, wiz_id in classified:
+            wiz = ImportWiz.browse(wiz_id)
+            if not wiz.exists():
+                continue
+            try:
+                wiz.write({
+                    'entity_type': resolved_type,
+                    'only_update_existing': (
+                        True if (resolved_type == 'garments' and self.garments_only_update)
+                        else self.only_update_existing
+                    ),
+                })
+                res = wiz.action_import_csv()
+                if isinstance(res, dict) and res.get('res_id'):
+                    if res.get('res_model') == 'oulalab.bo.staging.batch':
+                        created_batch_ids.append(res['res_id'])
+                    elif res.get('res_model') == 'oulalab.bo.sync.log':
+                        created_log_ids.append(res['res_id'])
+                self.env.cr.commit()
+            except Exception as exc:
+                self.env.cr.rollback()
+                _logger.warning("OulaLab Daily Sync: error/omitido en '%s' (%s): %s", file_name, resolved_type, exc)
+                skipped_files.append(f"{file_name}: {exc}")
 
         if self.execution_mode == 'review' and created_batch_ids:
             return {
@@ -157,5 +181,11 @@ class OulalabBoDailySyncWizard(models.TransientModel):
                 'domain': [('id', 'in', created_log_ids)],
                 'target': 'current',
             }
+
+        if skipped_files:
+            raise UserError(
+                "No se generó ningún lote. Detalle de archivos omitidos:\n- "
+                + "\n- ".join(skipped_files[:10])
+            )
 
         return {'type': 'ir.actions.act_window_close'}
