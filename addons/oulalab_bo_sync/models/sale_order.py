@@ -649,6 +649,9 @@ class SaleOrder(models.Model):
                 f"Orden {existing.name} actualizada ({email} | Contrato: {active_sub.name if active_sub else 'N/A'} | {ciclo})"
             )
 
+        if status_raw in ('cancelled', 'canceled'):
+            return 'skipped', self.browse(), f"Alquiler cancelado {bo_rental_id} omitido (no se crea en Odoo)."
+
         fallback_prod = self._get_fallback_rental_product()
         line_vals = {
             'product_id': fallback_prod.id,
@@ -899,6 +902,9 @@ class SaleOrder(models.Model):
                     except Exception:
                         pass
             return 'updated', existing, f"Pedido {order_code} -> {existing.name}: {' | '.join(selection_notes)}"
+
+        if status_raw in ('cancelled', 'canceled'):
+            return 'skipped', self.browse(), f"Pedido cancelado {order_code} omitido (no se crea en Odoo)."
 
         tmpl = self.env['oulalab.bo.cycle.sync']._resolve_order_template(
             subscription=active_sub, partner=partner, is_btl=is_btl_order
