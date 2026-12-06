@@ -242,6 +242,19 @@ class SaleOrder(models.Model):
         )
         return any(tok in combined for tok in test_tokens)
 
+    @api.model
+    def _is_short_lived_cancelled_test(self, is_cancelled, start_dt, next_dt, min_days=3):
+        """
+        Detecta suscripciones canceladas con vigencia muy corta (típico de pruebas
+        que se crean y cancelan de inmediato), sin afectar ciclos reales.
+        """
+        if not is_cancelled:
+            return False
+        if not start_dt or not next_dt:
+            return True
+        delta_days = (next_dt.date() - start_dt.date()).days
+        return delta_days < min_days
+
     # -------------------------------------------------------------------------
     # 1. SUSCRIPCIONES (subscriptions-*.csv -> 1 Contrato OULAPLAN por cliente/plan)
     # -------------------------------------------------------------------------
@@ -262,6 +275,12 @@ class SaleOrder(models.Model):
         partner = Partner._find_bo_partner(email=email, name=client_name)
         existing = self._find_oulaplan_contract(bo_sub_id=bo_sub_id, partner=partner)
 
+        start_dt, _ = parse_bo_iso_datetime(start_str)
+        next_dt, _ = parse_bo_iso_datetime(next_inv_str)
+
+        is_cancelled = status_raw in ('cancelled', 'canceled', 'churned')
+        is_paused = status_raw in ('paused',)
+
         has_invoice = self._has_billing_invoice_in_odoo(
             partner=partner,
             contract=existing,
@@ -278,6 +297,20 @@ class SaleOrder(models.Model):
             plan_code=plan_code,
             bo_sub_id=bo_sub_id,
         )
+        is_short_cancelled_test = self._is_short_lived_cancelled_test(
+            is_cancelled=is_cancelled,
+            start_dt=start_dt,
+            next_dt=next_dt,
+            min_days=3,
+        )
+
+        # Omitir altas nuevas canceladas de vigencia corta sin contrato ni factura/orden previa
+        if not existing and not has_invoice and is_short_cancelled_test:
+            days_span = (next_dt.date() - start_dt.date()).days if (start_dt and next_dt) else 0
+            return 'skipped', self.browse(), (
+                f"Suscripción cancelada de vigencia corta omitida ({days_span} días) sin contrato ni factura en Odoo "
+                f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
+            )
 
         # Si parece prueba y NO tiene contrato previo ni factura/orden en Odoo, omitir sin crear nada
         if looks_like_test and not existing and not has_prior_activity:
@@ -315,12 +348,6 @@ class SaleOrder(models.Model):
                 f"No hay producto recurrente configurado para el plan '{plan_code}'. "
                 "Importe primero plans-*.csv."
             )
-
-        start_dt, _ = parse_bo_iso_datetime(start_str)
-        next_dt, _ = parse_bo_iso_datetime(next_inv_str)
-
-        is_cancelled = status_raw in ('cancelled', 'canceled', 'churned')
-        is_paused = status_raw in ('paused',)
 
         # Proteger contrato activo contra ciclos históricos de 30 días más antiguos
         if existing and next_dt and 'next_invoice_date' in existing._fields and existing.next_invoice_date:
