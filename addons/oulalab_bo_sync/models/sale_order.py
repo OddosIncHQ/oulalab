@@ -152,6 +152,96 @@ class SaleOrder(models.Model):
                 return pmap.rental_sequence_id.ir_sequence_id.next_by_id()
         return SeqModel.get_next_order_name(channel=channel)
 
+    @api.model
+    def _has_billing_invoice_in_odoo(self, partner=None, contract=None, bo_sub_id=None):
+        """Verifica si existe al menos una factura de venta publicada en Odoo para el cliente o contrato."""
+        Move = self.env['account.move']
+        if 'move_type' not in Move._fields:
+            return False
+
+        domains = []
+        if contract:
+            so_ids = contract.ids
+            if 'invoice_ids' in contract._fields and contract.invoice_ids:
+                posted_linked = contract.invoice_ids.filtered(
+                    lambda m: m.move_type == 'out_invoice' and m.state == 'posted'
+                )
+                if posted_linked:
+                    return True
+            if contract.name:
+                domains.append([
+                    ('move_type', '=', 'out_invoice'),
+                    ('state', '=', 'posted'),
+                    ('invoice_origin', 'ilike', contract.name),
+                ])
+            if so_ids and 'sale_line_ids' in Move._fields:
+                domains.append([
+                    ('move_type', '=', 'out_invoice'),
+                    ('state', '=', 'posted'),
+                    ('invoice_line_ids.sale_line_ids.order_id', 'in', so_ids),
+                ])
+
+        if bo_sub_id:
+            domains.append([
+                ('move_type', '=', 'out_invoice'),
+                ('state', '=', 'posted'),
+                '|',
+                ('invoice_origin', 'ilike', str(bo_sub_id).strip()),
+                ('ref', 'ilike', str(bo_sub_id).strip()),
+            ])
+
+        if partner:
+            domains.append([
+                ('move_type', '=', 'out_invoice'),
+                ('state', '=', 'posted'),
+                ('partner_id', '=', partner.id),
+            ])
+
+        for dom in domains:
+            if Move.search_count(dom):
+                return True
+        return False
+
+    @api.model
+    def _has_prior_order_or_invoice(self, partner=None, contract=None, bo_sub_id=None):
+        """Verifica si el cliente/suscripción ya tiene factura publicada o alguna orden/alquiler en Odoo."""
+        if self._has_billing_invoice_in_odoo(partner=partner, contract=contract, bo_sub_id=bo_sub_id):
+            return True
+
+        domain_clauses = []
+        if bo_sub_id:
+            sub_clean = str(bo_sub_id).strip()
+            domain_clauses.append(('x_bo_subscription_id', '=', sub_clean))
+            domain_clauses.append(('x_bo_order_code', '=', sub_clean))
+            domain_clauses.append(('bo_order_ref', '=', sub_clean))
+            if 'x_studio_bo_order_code' in self._fields:
+                domain_clauses.append(('x_studio_bo_order_code', '=', sub_clean))
+
+        if partner:
+            domain_clauses.append(('partner_id', '=', partner.id))
+
+        if not domain_clauses:
+            return False
+
+        dom = [('id', '!=', contract.id)] if contract else []
+        if len(domain_clauses) == 1:
+            dom.append(domain_clauses[0])
+        else:
+            dom.extend(['|'] * (len(domain_clauses) - 1))
+            dom.extend(domain_clauses)
+
+        return bool(self.search_count(dom))
+
+    @api.model
+    def _is_test_subscription_row(self, client_name='', email='', plan_code='', bo_sub_id=''):
+        """Detecta nombres, correos o referencias típicas de pruebas/internos."""
+        combined = f"{client_name or ''} {email or ''} {plan_code or ''} {bo_sub_id or ''}".lower()
+        test_tokens = (
+            'prueba', 'test', 'acidlabs', 'acid', 'demo', 'dummy',
+            'qa', 'sandbox', 'fake', 'ejemplo', 'sample', 'oulalab.com',
+        )
+        return any(tok in combined for tok in test_tokens)
+
     # -------------------------------------------------------------------------
     # 1. SUSCRIPCIONES (subscriptions-*.csv -> 1 Contrato OULAPLAN por cliente/plan)
     # -------------------------------------------------------------------------
@@ -170,6 +260,39 @@ class SaleOrder(models.Model):
 
         Partner = self.env['res.partner']
         partner = Partner._find_bo_partner(email=email, name=client_name)
+        existing = self._find_oulaplan_contract(bo_sub_id=bo_sub_id, partner=partner)
+
+        has_invoice = self._has_billing_invoice_in_odoo(
+            partner=partner,
+            contract=existing,
+            bo_sub_id=bo_sub_id,
+        )
+        has_prior_activity = self._has_prior_order_or_invoice(
+            partner=partner,
+            contract=existing,
+            bo_sub_id=bo_sub_id,
+        )
+        looks_like_test = self._is_test_subscription_row(
+            client_name=client_name,
+            email=email,
+            plan_code=plan_code,
+            bo_sub_id=bo_sub_id,
+        )
+
+        # Si parece prueba y NO tiene contrato previo ni factura/orden en Odoo, omitir sin crear nada
+        if looks_like_test and not existing and not has_prior_activity:
+            return 'skipped', self.browse(), (
+                f"Suscripción de prueba omitida sin contrato, orden ni factura en Odoo "
+                f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
+            )
+
+        # Para altas nuevas de contrato, exigir factura u orden/historial previo en Odoo
+        if not existing and not has_prior_activity:
+            return 'skipped', self.browse(), (
+                f"Alta nueva omitida por no existir orden ni factura previa en Odoo "
+                f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
+            )
+
         if not partner and not dry_run:
             chile = self.env.ref('base.cl', raise_if_not_found=False)
             partner = Partner.create({
@@ -195,8 +318,6 @@ class SaleOrder(models.Model):
 
         start_dt, _ = parse_bo_iso_datetime(start_str)
         next_dt, _ = parse_bo_iso_datetime(next_inv_str)
-
-        existing = self._find_oulaplan_contract(bo_sub_id=bo_sub_id, partner=partner)
 
         is_cancelled = status_raw in ('cancelled', 'canceled', 'churned')
         is_paused = status_raw in ('paused',)
@@ -258,11 +379,9 @@ class SaleOrder(models.Model):
             vals['plan_id'] = plan_map.subscription_plan_id.id
 
         if existing:
-            # Odoo es la fuente de verdad para fechas: NO sobrescribir start_date, next_invoice_date ni end_date
             plan_changed_msg = ''
             if not dry_run:
                 existing.write(self._filter_existing_fields(vals))
-                # Si el cliente cambió de plan en el BO (ej. Básico -> Premium), actualizar la línea del contrato OULAPLAN-*
                 if product and existing.order_line:
                     sub_line = existing.order_line[0]
                     if sub_line.product_id != product:
@@ -273,7 +392,10 @@ class SaleOrder(models.Model):
                         sub_line.write(line_update)
                         plan_changed_msg = f" | Cambio de plan: {old_plan_name} -> {product.display_name}"
                         existing.message_post(
-                            body=Markup(f"<b>Cambio de Plan desde BO:</b> {old_plan_name} → <b>{product.display_name}</b> (Tope prendas: {plan_map.garment_limit if plan_map else 'N/A'})")
+                            body=Markup(
+                                f"<b>Cambio de Plan desde BO:</b> {old_plan_name} → <b>{product.display_name}</b> "
+                                f"(Tope prendas: {plan_map.garment_limit if plan_map else 'N/A'})"
+                            )
                         )
 
                 if is_cancelled and 'subscription_state' in existing._fields:
@@ -282,11 +404,17 @@ class SaleOrder(models.Model):
                 elif is_paused and 'subscription_state' in existing._fields:
                     existing.subscription_state = '4_paused'
                     existing.message_post(body=Markup("<b>Suscripción Pausada desde BO.</b>"))
-                elif status_raw in ('active', 'trial') and 'subscription_state' in existing._fields and existing.subscription_state in ('4_paused', '6_churn', '1_draft'):
+                elif (
+                    status_raw in ('active', 'trial')
+                    and 'subscription_state' in existing._fields
+                    and existing.subscription_state in ('4_paused', '6_churn', '1_draft')
+                ):
                     existing.subscription_state = '3_progress'
                     existing.message_post(body=Markup(f"<b>Suscripción Activada desde BO ({status_raw}).</b>"))
+
+            inv_tag = 'Factura OK' if has_invoice else 'Con orden/historial previo'
             return 'updated', existing, (
-                f"Contrato {existing.name} consolidado sin alterar fechas Odoo ({client_name} | Plan: {plan_code} | Estado: {status_raw}{plan_changed_msg})"
+                f"Contrato {existing.name} consolidado [{inv_tag}] ({client_name} | Plan: {plan_code} | Estado: {status_raw}{plan_changed_msg})"
             )
 
         line_vals = {
