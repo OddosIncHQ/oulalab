@@ -66,7 +66,50 @@ class OulalabBoCycleSync(models.AbstractModel):
         return 'skip_no_plan', False
 
     # -------------------------------------------------------------------------
-    # 2. SINCRONIZACIÓN DIRECTA DE ÓRDENES BTL (SIN EXIGIR OULAPLAN)
+    # 2. RESOLUCIÓN DE PLANTILLA DE COTIZACIÓN (sale.order.template)
+    # -------------------------------------------------------------------------
+    @api.model
+    def _resolve_order_template(self, subscription=False, partner=False, is_btl=False):
+        """
+        Resuelve la plantilla exacta de sale.order.template en OulaLab:
+        - BTL Empresa  -> 'Pedidos BLT Empresas'
+        - BTL Persona  -> 'Pedidos BLT'
+        - TCN Basico   -> 'Pedidos Basico'
+        - TCN Premium  -> 'Pedidos Premium'
+        """
+        Template = self.env['sale.order.template']
+
+        if is_btl:
+            is_company = bool(partner and (partner.is_company or partner.commercial_partner_id.is_company))
+            if is_company:
+                tmpl = Template.search([('name', '=ilike', 'Pedidos BLT Empresas')], limit=1)
+                if tmpl:
+                    return tmpl
+            return Template.search([('name', '=ilike', 'Pedidos BLT')], limit=1)
+
+        plan_text = ''
+        if subscription:
+            parts = [
+                subscription.name or '',
+                subscription.sale_order_template_id.name if getattr(subscription, 'sale_order_template_id', False) else '',
+                ' '.join(subscription.order_line.mapped('product_id.name')),
+            ]
+            plan_text = ' '.join(parts).lower()
+
+        if 'basico' in plan_text or 'básico' in plan_text:
+            tmpl = Template.search([('name', '=ilike', 'Pedidos Basico')], limit=1)
+            if tmpl:
+                return tmpl
+
+        if 'premium' in plan_text:
+            tmpl = Template.search([('name', '=ilike', 'Pedidos Premium')], limit=1)
+            if tmpl:
+                return tmpl
+
+        return Template.search([('name', '=ilike', 'Pedidos Premium')], limit=1)
+
+    # -------------------------------------------------------------------------
+    # 3. SINCRONIZACIÓN DIRECTA DE ÓRDENES BTL (SIN EXIGIR OULAPLAN)
     # -------------------------------------------------------------------------
     @api.model
     def _norm_tokens(self, text_list):
@@ -88,7 +131,8 @@ class OulalabBoCycleSync(models.AbstractModel):
         Sincroniza una orden BTL de BO sin exigir suscripción OULAPLAN:
         1. Si ya existe por bo_internal_id / bo_order_ref -> la mantiene.
         2. Si existe una orden manual en Odoo del mismo cliente (±14 días) -> vincula IDs BO.
-        3. Si no existe -> crea la orden BTL en borrador con sus prendas encontradas.
+        3. Si no existe -> crea la orden BTL con plantilla 'Pedidos BLT' / 'Pedidos BLT Empresas'
+           y luego agrega las prendas encontradas.
         """
         SaleOrder = self.env['sale.order']
         bo_id = (bo_row.get('bo_internal_id') or '').strip()
@@ -155,7 +199,7 @@ class OulalabBoCycleSync(models.AbstractModel):
                 best_order.write(upd)
             return 'btl_linked'
 
-        # 3. Crear nueva orden BTL en Odoo
+        # 3. Crear nueva orden BTL en Odoo con plantilla aplicada antes de las líneas
         vals = {
             'partner_id': partner.id,
             'date_order': bo_dt,
@@ -171,6 +215,10 @@ class OulalabBoCycleSync(models.AbstractModel):
         if 'bo_channel' in SaleOrder._fields and bo_row.get('bo_channel'):
             vals['bo_channel'] = bo_row.get('bo_channel')
         self._set_field_safe(vals, SaleOrder, 'x_studio_ciclo', 'BLT')
+
+        tmpl = self._resolve_order_template(partner=partner, is_btl=True)
+        if tmpl and 'sale_order_template_id' in SaleOrder._fields:
+            vals['sale_order_template_id'] = tmpl.id
 
         line_cmds = []
         skus = bo_row.get('skus') or []
@@ -193,14 +241,16 @@ class OulalabBoCycleSync(models.AbstractModel):
                 'price_unit': price,
             }))
 
+        order = SaleOrder.create(vals)
+        if tmpl and hasattr(order, '_onchange_sale_order_template_id'):
+            order._onchange_sale_order_template_id()
         if line_cmds:
-            vals['order_line'] = line_cmds
+            order.write({'order_line': line_cmds})
 
-        SaleOrder.create(vals)
         return 'btl_created'
 
     # -------------------------------------------------------------------------
-    # 3. MALLA CONTRACTUAL DE CICLOS (2 BLOQUES POR MES)
+    # 4. MALLA CONTRACTUAL DE CICLOS (2 BLOQUES POR MES)
     # -------------------------------------------------------------------------
     @api.model
     def _generate_subscription_slots(self, first_payment_date, up_to_date=None):
@@ -256,7 +306,7 @@ class OulalabBoCycleSync(models.AbstractModel):
         return slots
 
     # -------------------------------------------------------------------------
-    # 4. HELPERS DE ASIGNACIÓN Y CRUCE
+    # 5. HELPERS DE ASIGNACIÓN Y CRUCE
     # -------------------------------------------------------------------------
     @api.model
     def _set_field_safe(self, vals, model_obj, field_name, record_or_value):
@@ -331,13 +381,18 @@ class OulalabBoCycleSync(models.AbstractModel):
         return prev_return_d >= (slot['start_date'] + timedelta(days=3))
 
     # -------------------------------------------------------------------------
-    # 5. SINCRONIZACIÓN CONTINUA DE UNA SUSCRIPCIÓN OULAPLAN-... (OPCIÓN A)
+    # 6. SINCRONIZACIÓN CONTINUA DE UNA SUSCRIPCIÓN OULAPLAN-... (OPCIÓN A)
     # -------------------------------------------------------------------------
     @api.model
     def sync_subscription_continuity(self, subscription, first_payment_date, bo_rows=None, up_to_date=None):
         SaleOrder = self.env['sale.order']
         bo_rows = bo_rows or []
         slots = self._generate_subscription_slots(first_payment_date, up_to_date=up_to_date)
+        tcn_tmpl = self._resolve_order_template(
+            subscription=subscription,
+            partner=subscription.partner_id,
+            is_btl=False,
+        )
 
         domain = [('partner_id', '=', subscription.partner_id.id)]
         if 'x_studio_suscripcion_id' in SaleOrder._fields:
@@ -429,6 +484,8 @@ class OulalabBoCycleSync(models.AbstractModel):
                 'is_rental_order': True,
                 'origin': origin_label,
             }
+            if tcn_tmpl and 'sale_order_template_id' in SaleOrder._fields:
+                vals['sale_order_template_id'] = tcn_tmpl.id
             if 'rental_start_date' in SaleOrder._fields:
                 vals['rental_start_date'] = start_dt
             if 'rental_return_date' in SaleOrder._fields:
@@ -463,7 +520,7 @@ class OulalabBoCycleSync(models.AbstractModel):
         return stats
 
     # -------------------------------------------------------------------------
-    # 6. ORQUESTADOR PARA EL WIZARD CSV (BTL + TCN)
+    # 7. ORQUESTADOR PARA EL WIZARD CSV (BTL + TCN)
     # -------------------------------------------------------------------------
     @api.model
     def process_bo_csv_rows(self, bo_rows, filter_email=False, include_btl=True, up_to_date=None):
@@ -521,42 +578,3 @@ class OulalabBoCycleSync(models.AbstractModel):
             summary['tcn_aux_unused'] += st['created_unused_aux']
 
         return summary
-
-    @api.model
-    def _resolve_order_template(self, subscription=False, bo_row=None, is_btl=False):
-        """
-        Determina la plantilla (sale.order.template) según el plan OULAPLAN o tipo de importación.
-        """
-        Template = self.env['sale.order.template']
-        bo_row = bo_row or {}
-
-        # 1. Si es BTL
-        if is_btl:
-            return Template.search([('name', 'ilike', 'Pedido BTL')], limit=1) or \
-                   Template.search([('name', 'ilike', 'BTL')], limit=1)
-
-        # 2. Detectar nivel del plan desde la suscripción OULAPLAN en Odoo
-        plan_text = ''
-        if subscription:
-            parts = [
-                subscription.name or '',
-                subscription.sale_order_template_id.name if getattr(subscription, 'sale_order_template_id', False) else '',
-                ' '.join(subscription.order_line.mapped('product_id.name')),
-            ]
-            plan_text = ' '.join(parts).lower()
-
-        # Mapeo de palabras clave -> nombre de plantilla en Odoo
-        keyword_map = [
-            ('premium', 'Pedido Premium'),
-            ('classic', 'Pedido Classic'),
-            ('esencial', 'Pedido Esencial'),
-            ('basic', 'Pedido Basic'),
-        ]
-        for kw, tmpl_name in keyword_map:
-            if kw in plan_text:
-                tmpl = Template.search([('name', 'ilike', tmpl_name)], limit=1)
-                if tmpl:
-                    return tmpl
-
-        # 3. Respaldo: cualquier plantilla que comience con "Pedido "
-        return Template.search([('name', 'ilike', 'Pedido ')], order='id asc', limit=1)
