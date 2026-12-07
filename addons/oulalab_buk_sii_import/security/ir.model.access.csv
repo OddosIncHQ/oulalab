@@ -5,3 +5,4 @@ access_buk_import_wizard_user,buk.import.wizard user,model_buk_import_wizard,acc
 access_sii_rcv_import_wizard_user,sii.rcv.import.wizard user,model_sii_rcv_import_wizard,account.group_account_invoice,1,1,1,1
 access_dte_xml_import_wizard_user,dte.xml.import.wizard user,model_dte_xml_import_wizard,account.group_account_invoice,1,1,1,1
 access_mp_settlement_import_wizard_user,mp.settlement.import.wizard user,model_mp_settlement_import_wizard,account.group_account_invoice,1,1,1,1
+access_account_daily_import_wizard_user,account.daily.import.wizard user,model_account_daily_import_wizard,account.group_account_invoice,1,1,1,1
