@@ -3,7 +3,7 @@ name: Exportar CSVs Diarios BO
 on:
   workflow_dispatch: # Permite ejecutarlo manualmente con 1 toque desde el iPad
   schedule:
-    - cron: '0 11 * * *' # Todos los días a las 08:00 AM hora Chile (UTC-3)
+    - cron: '0 11 * * *' # 08:00 Chile en horario de verano (UTC-3); 07:00 en invierno (UTC-4)
 
 jobs:
   export-bo:
@@ -17,9 +17,9 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Instalar Playwright y Chromium
+      - name: Instalar dependencias
         run: |
-          pip install playwright
+          pip install playwright requests
           playwright install chromium
           playwright install-deps chromium
 
@@ -29,6 +29,22 @@ jobs:
           BO_PASSWORD: ${{ secrets.BO_PASSWORD }}
         run: python scripts/export_bo_csvs.py
 
+      - name: Exportar settlement de Mercado Pago (API, sin Google Auth)
+        env:
+          MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
+          MP_REPORT_DAYS: '45'
+        run: python scripts/export_mp_settlement.py
+
+      - name: Exportar RCV del SII (Compras y Ventas, Playwright)
+        # continue-on-error: un fallo del SII no debe tumbar BO ni MP; los debug se suben igual.
+        continue-on-error: true
+        env:
+          SII_RUT: ${{ secrets.SII_RUT }}
+          SII_CLAVE: ${{ secrets.SII_CLAVE }}
+          SII_RUT_EMPRESA: ${{ secrets.SII_RUT_EMPRESA }}
+          SII_MONTHS: '2'
+        run: python scripts/export_sii_rcv.py
+
       - name: Subir ZIP con los CSVs del día
         uses: actions/upload-artifact@v4
         if: always()
@@ -36,5 +52,6 @@ jobs:
           name: bo-csvs-${{ github.run_id }}
           path: |
             bo_exports/*.csv
+            bo_exports/*.csv.gz
             bo_debug/*.png
           retention-days: 7
