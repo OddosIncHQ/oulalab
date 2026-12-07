@@ -131,19 +131,26 @@ class SaleOrderRentalOps(models.Model):
             status = 'active_rent'
             next_task = 'En poder del cliente'
 
+            has_done_outbound = bool(
+                active_pickings.filtered(
+                    lambda p: p.state == 'done'
+                    and 'alquileres' in (p.location_dest_id.complete_name or '').lower()
+                )
+            )
+
             if _has_loc(open_pickings, ('reparaciones',), dest=False) or _has_loc(open_pickings, ('reparaciones',), dest=True):
                 status = 'repair'
                 next_task = 'Seguimiento Reparación'
             elif _has_loc(open_pickings, ('5asec', 'sanitize', 'lavado'), dest=False) or _has_loc(open_pickings, ('5asec', 'sanitize', 'lavado'), dest=True):
                 status = 'laundry'
                 next_task = 'Seguimiento Lavandería / Sanitización'
-            elif _has_loc(open_pickings, ('prep. orders',), dest=True):
+            elif not has_done_outbound and _has_loc(open_pickings, ('prep. orders',), dest=True):
                 status = 'picking'
                 next_task = 'Recolectar en Showroom'
-            elif _has_loc(open_pickings, ('packing zone',), dest=True):
+            elif not has_done_outbound and _has_loc(open_pickings, ('packing zone',), dest=True):
                 status = 'packing'
                 next_task = 'Empacar Oulabag'
-            elif _has_loc(open_pickings, ('alquileres',), dest=True):
+            elif not has_done_outbound and _has_loc(open_pickings, ('alquileres',), dest=True):
                 status = 'ready_dispatch'
                 next_task = 'Despachar pedido'
             else:
