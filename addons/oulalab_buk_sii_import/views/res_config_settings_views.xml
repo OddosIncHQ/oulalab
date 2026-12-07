@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="res_config_settings_view_form_buk_sii" model="ir.ui.view">
+        <field name="name">res.config.settings.view.form.inherit.buk.sii</field>
+        <field name="model">res.config.settings</field>
+        <field name="inherit_id" ref="account.res_config_settings_view_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//app[@name='account']" position="inside">
+                <block title="Importación BUK y SII (Chile)" name="oulalab_buk_sii_block">
+                    <setting string="Remuneraciones BUK" help="Diario por defecto para asientos de centralización de BUK.">
+                        <field name="buk_salary_journal_id"/>
+                    </setting>
+                    <setting string="Diarios SII (RCV y BHE)" help="Diarios donde se crearán las facturas y boletas de honorarios.">
+                        <div class="content-group">
+                            <div class="row mt8">
+                                <label for="sii_purchase_journal_id" class="col-lg-4 o_light_label"/>
+                                <field name="sii_purchase_journal_id"/>
+                            </div>
+                            <div class="row mt8">
+                                <label for="sii_sale_journal_id" class="col-lg-4 o_light_label"/>
+                                <field name="sii_sale_journal_id"/>
+                            </div>
+                            <div class="row mt8">
+                                <label for="sii_bhe_journal_id" class="col-lg-4 o_light_label"/>
+                                <field name="sii_bhe_journal_id"/>
+                            </div>
+                        </div>
+                    </setting>
+                    <setting string="Cuentas e Impuestos SII por Defecto" help="Cuentas contables e impuestos usados en las líneas importadas.">
+                        <div class="content-group">
+                            <div class="row mt8">
+                                <label for="sii_default_expense_account_id" class="col-lg-5 o_light_label"/>
+                                <field name="sii_default_expense_account_id"/>
+                            </div>
+                            <div class="row mt8">
+                                <label for="sii_default_income_account_id" class="col-lg-5 o_light_label"/>
+                                <field name="sii_default_income_account_id"/>
+                            </div>
+                            <div class="row mt8">
+                                <label for="sii_default_bhe_account_id" class="col-lg-5 o_light_label"/>
+                                <field name="sii_default_bhe_account_id"/>
+                            </div>
+                            <div class="row mt8">
+                                <label for="sii_purchase_vat_tax_id" class="col-lg-5 o_light_label"/>
+                                <field name="sii_purchase_vat_tax_id"/>
+                            </div>
+                            <div class="row mt8">
+                                <label for="sii_sale_vat_tax_id" class="col-lg-5 o_light_label"/>
+                                <field name="sii_sale_vat_tax_id"/>
+                            </div>
+                            <div class="row mt8">
+                                <label for="sii_bhe_retention_tax_id" class="col-lg-5 o_light_label"/>
+                                <field name="sii_bhe_retention_tax_id"/>
+                            </div>
+                        </div>
+                    </setting>
+                    <setting string="Mercado Pago (settlement_v2)" help="Diario bancario para importar liquidaciones, devoluciones y comisiones de Mercado Pago.">
+                        <field name="mp_bank_journal_id"/>
+                    </setting>
+                    <setting string="Integración API SII (SimpleAPI-RCV)" help="Opcional: descarga automática del RCV sin exportar CSV manualmente.">
+                        <div class="content-group">
+                            <div class="row mt8">
+                                <label for="sii_api_provider" class="col-lg-4 o_light_label"/>
+                                <field name="sii_api_provider"/>
+                            </div>
+                            <div class="row mt8" invisible="sii_api_provider == 'none'">
+                                <label for="sii_api_base_url" class="col-lg-4 o_light_label"/>
+                                <field name="sii_api_base_url"/>
+                            </div>
+                            <div class="row mt8" invisible="sii_api_provider == 'none'">
+                                <label for="sii_api_key" class="col-lg-4 o_light_label"/>
+                                <field name="sii_api_key" password="True"/>
+                            </div>
+                            <div class="row mt8" invisible="sii_api_provider == 'none'">
+                                <label for="sii_auth_rut" class="col-lg-4 o_light_label"/>
+                                <field name="sii_auth_rut"/>
+                            </div>
+                            <div class="row mt8" invisible="sii_api_provider == 'none'">
+                                <label for="sii_auth_password" class="col-lg-4 o_light_label"/>
+                                <field name="sii_auth_password" password="True"/>
+                            </div>
+                        </div>
+                    </setting>
+                </block>
+            </xpath>
+        </field>
+    </record>
+</odoo>

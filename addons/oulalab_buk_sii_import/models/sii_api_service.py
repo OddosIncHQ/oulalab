@@ -1,0 +1,326 @@
+import logging
+import re
+from datetime import datetime
+import requests
+
+from odoo import Command, api, fields, models, _
+from odoo.exceptions import UserError
+
+_logger = logging.getLogger(__name__)
+
+# Mapeo de código SII (Tipo Doc) a move_type de Odoo según dirección
+SII_PURCHASE_DOC_MAP = {
+    '33': 'in_invoice',   # Factura Electrónica
+    '34': 'in_invoice',   # Factura No Afecta o Exenta Electrónica
+    '46': 'in_invoice',   # Factura de Compra Electrónica
+    '56': 'in_invoice',   # Nota de Débito Electrónica
+    '61': 'in_refund',    # Nota de Crédito Electrónica
+    '71': 'in_invoice',   # Boleta de Honorarios Electrónica (BHE)
+}
+
+SII_SALE_DOC_MAP = {
+    '33': 'out_invoice',  # Factura Electrónica
+    '34': 'out_invoice',  # Factura No Afecta o Exenta Electrónica
+    '39': 'out_invoice',  # Boleta Electrónica
+    '41': 'out_invoice',  # Boleta Exenta Electrónica
+    '56': 'out_invoice',  # Nota de Débito Electrónica
+    '61': 'out_refund',   # Nota de Crédito Electrónica
+}
+
+
+class SiiImportService(models.AbstractModel):
+    _name = 'sii.import.service'
+    _description = 'Servicio de Importación SII (CSV y API)'
+
+    @api.model
+    def normalize_rut(self, rut):
+        """Normaliza RUT chileno al formato XXXXXXXX-K (sin puntos, DV mayúscula)."""
+        if not rut:
+            return ''
+        clean = re.sub(r'[^0-9kK]', '', str(rut)).upper()
+        if len(clean) < 2:
+            return clean
+        return f'{clean[:-1]}-{clean[-1]}'
+
+    @api.model
+    def parse_sii_date(self, date_str):
+        """Convierte fechas del SII (DD/MM/YYYY, YYYY-MM-DD o DD-MM-YYYY) a date."""
+        if not date_str:
+            return fields.Date.context_today(self)
+        raw = str(date_str).strip().split(' ')[0]
+        for fmt in ('%d/%m/%Y', '%Y-%m-%d', '%d-%m-%Y'):
+            try:
+                return datetime.strptime(raw, fmt).date()
+            except ValueError:
+                continue
+        return fields.Date.context_today(self)
+
+    @api.model
+    def parse_amount(self, val):
+        if val is None or val == '':
+            return 0.0
+        if isinstance(val, (int, float)):
+            return float(val)
+        cleaned = str(val).strip().replace('.', '').replace(',', '.')
+        try:
+            return float(cleaned)
+        except ValueError:
+            return 0.0
+
+    @api.model
+    def find_or_create_partner(self, rut, name, is_supplier=True):
+        """Busca un contacto por RUT (con o sin prefijo CL / puntos) o lo crea."""
+        Partner = self.env['res.partner']
+        norm_rut = self.normalize_rut(rut)
+        if not norm_rut:
+            raise UserError(_('Registro sin RUT válido para %s.') % (name or 'Desconocido'))
+
+        # Buscar por varias variantes comunes en l10n_cl
+        rut_no_dash = norm_rut.replace('-', '')
+        candidates = [norm_rut, f'CL{rut_no_dash}', rut_no_dash, str(rut).strip()]
+        partner = Partner.search([('vat', 'in', candidates)], limit=1)
+
+        if not partner:
+            # Búsqueda fallback normalizando vat existentes si es necesario
+            cl_country = self.env.ref('base.cl', raise_if_not_found=False)
+            rut_id_type = self.env.ref('l10n_cl.it_RUT', raise_if_not_found=False)
+            vals = {
+                'name': (name or f'RUT {norm_rut}').strip(),
+                'vat': norm_rut,
+                'country_id': cl_country.id if cl_country else False,
+                'company_type': 'company',
+                'supplier_rank': 1 if is_supplier else 0,
+                'customer_rank': 0 if is_supplier else 1,
+            }
+            if rut_id_type and 'l10n_latam_identification_type_id' in Partner._fields:
+                vals['l10n_latam_identification_type_id'] = rut_id_type.id
+            partner = Partner.create(vals)
+        return partner
+
+    @api.model
+    def get_document_type(self, code):
+        code_str = str(code).strip()
+        doc_type = self.env['l10n_latam.document.type'].search([
+            ('code', '=', code_str),
+            ('country_id.code', '=', 'CL'),
+        ], limit=1)
+        if not doc_type:
+            raise UserError(
+                _('No se encontró el tipo de documento SII código "%s" en Odoo (l10n_latam.document.type).') % code_str
+            )
+        return doc_type
+
+    @api.model
+    def create_move_from_sii_dict(self, doc, direction='purchase', auto_post=False):
+        """
+        Crea un account.move a partir de un diccionario normalizado:
+        {
+            'doc_type_code': '33',
+            'folio': '1557',
+            'rut': '76684407-3',
+            'partner_name': 'AIDA DIGITAL SPA',
+            'date': date(2026, 11, 2),
+            'amount_exempt': 0.0,
+            'amount_net': 2227946.0,
+            'amount_tax': 423310.0,
+            'amount_total': 2651256.0,
+            'is_bhe': False,
+        }
+        Retorna tupla: (move_or_False, status_str) donde status_str in ('created', 'skipped_duplicate', 'skipped_zero')
+        """
+        company = self.env.company
+        Move = self.env['account.move']
+
+        code = str(doc.get('doc_type_code', '')).strip()
+        folio = str(doc.get('folio', '')).strip()
+        is_bhe = doc.get('is_bhe', False) or code == '71'
+
+        if is_bhe:
+            move_type = 'in_invoice'
+            journal = company.sii_bhe_journal_id or company.sii_purchase_journal_id
+            default_account = company.sii_default_bhe_account_id or company.sii_default_expense_account_id
+        elif direction == 'purchase':
+            move_type = SII_PURCHASE_DOC_MAP.get(code, 'in_invoice')
+            journal = company.sii_purchase_journal_id
+            default_account = company.sii_default_expense_account_id
+        else:
+            move_type = SII_SALE_DOC_MAP.get(code, 'out_invoice')
+            journal = company.sii_sale_journal_id
+            default_account = company.sii_default_income_account_id
+
+        if not journal:
+            raise UserError(_('Debe configurar el diario SII correspondiente en Ajustes de Contabilidad.'))
+        if not default_account:
+            raise UserError(_('Debe configurar la cuenta contable por defecto SII en Ajustes de Contabilidad.'))
+
+        amount_exempt = abs(self.parse_amount(doc.get('amount_exempt', 0.0)))
+        amount_net = abs(self.parse_amount(doc.get('amount_net', 0.0)))
+        amount_total = abs(self.parse_amount(doc.get('amount_total', 0.0)))
+
+        if amount_exempt == 0.0 and amount_net == 0.0 and amount_total == 0.0:
+            return (False, 'skipped_zero')
+
+        partner = self.find_or_create_partner(
+            doc.get('rut'),
+            doc.get('partner_name'),
+            is_supplier=(direction == 'purchase' or is_bhe),
+        )
+        doc_type = self.get_document_type(code)
+        formatted_number = folio.zfill(6) if folio.isdigit() and len(folio) < 6 else folio
+
+        # Validar duplicados (por partner + tipo doc + folio)
+        existing = Move.search([
+            ('company_id', '=', company.id),
+            ('partner_id', '=', partner.id),
+            ('l10n_latam_document_type_id', '=', doc_type.id),
+            ('l10n_latam_document_number', 'in', [folio, formatted_number]),
+            ('state', '!=', 'cancel'),
+        ], limit=1)
+        if existing:
+            # Si existe oulalab_bo_sync, marcamos como cuadrado con SII si corresponde
+            if 'x_bo_sii_status' in existing._fields and existing.x_bo_sii_status == 'pending':
+                existing.write({
+                    'x_bo_sii_status': 'matched_sii',
+                    'x_bo_tax_last_sync_at': fields.Datetime.now(),
+                })
+            return (existing, 'skipped_duplicate')
+
+        invoice_lines = []
+        if is_bhe:
+            # En BHE, el monto bruto es amount_net y la retención viene en amount_tax
+            gross_amount = amount_net or amount_total
+            amount_retained = abs(self.parse_amount(doc.get('amount_tax', 0.0)))
+            # Aplicar impuesto de retención SOLO cuando la boleta efectivamente tiene monto retenido > 0
+            # (ej: Conservador de Bienes Raíces o prestadores sin retención vienen con Retenido = 0)
+            if amount_retained > 0 and company.sii_bhe_retention_tax_id:
+                bhe_taxes = [Command.set([company.sii_bhe_retention_tax_id.id])]
+            else:
+                bhe_taxes = [Command.clear()]
+            invoice_lines.append(Command.create({
+                'name': f'Boleta de Honorarios N° {folio} - {partner.name}',
+                'account_id': default_account.id,
+                'quantity': 1.0,
+                'price_unit': gross_amount,
+                'tax_ids': bhe_taxes,
+            }))
+        else:
+            vat_tax = company.sii_purchase_vat_tax_id if direction == 'purchase' else company.sii_sale_vat_tax_id
+            if amount_net > 0:
+                tax_cmds = [Command.set([vat_tax.id])] if vat_tax else []
+                invoice_lines.append(Command.create({
+                    'name': f'Doc SII {code} Folio {folio} (Monto Afecto)',
+                    'account_id': default_account.id,
+                    'quantity': 1.0,
+                    'price_unit': amount_net,
+                    'tax_ids': tax_cmds,
+                }))
+            if amount_exempt > 0:
+                invoice_lines.append(Command.create({
+                    'name': f'Doc SII {code} Folio {folio} (Monto Exento)',
+                    'account_id': default_account.id,
+                    'quantity': 1.0,
+                    'price_unit': amount_exempt,
+                    'tax_ids': [Command.clear()],
+                }))
+
+        inv_date = doc.get('date') or fields.Date.context_today(self)
+        move_vals = {
+            'move_type': move_type,
+            'company_id': company.id,
+            'journal_id': journal.id,
+            'partner_id': partner.id,
+            'invoice_date': inv_date,
+            'date': inv_date,
+            'l10n_latam_document_type_id': doc_type.id,
+            'l10n_latam_document_number': folio,
+            'ref': f'SII {code}-{folio}',
+            'invoice_line_ids': invoice_lines,
+        }
+
+        # Compatibilidad con campo custom de oulalab_bo_sync si está instalado
+        if 'x_bo_sii_status' in Move._fields:
+            move_vals['x_bo_sii_status'] = 'matched_sii'
+            move_vals['x_bo_tax_last_sync_at'] = fields.Datetime.now()
+
+        move = Move.create(move_vals)
+        if auto_post:
+            move.action_post()
+        return (move, 'created')
+
+    @api.model
+    def fetch_simpleapi_rcv(self, direction, month, year):
+        """
+        Consulta el RCV mensual usando SimpleAPI-RCV (variante Clave SII).
+        Endpoint: POST {base_url}/api/RCVEmpresas/{compras|ventas}/{mes}/{anio}
+        """
+        company = self.env.company
+        if company.sii_api_provider != 'simpleapi':
+            raise UserError(_('Configure SimpleAPI-RCV en Ajustes de Contabilidad para usar la sincronización por API.'))
+        if not all([company.sii_api_key, company.sii_auth_rut, company.sii_auth_password, company.vat]):
+            raise UserError(_('Faltan credenciales de SimpleAPI / SII o el RUT de la compañía en Ajustes.'))
+
+        endpoint_type = 'compras' if direction == 'purchase' else 'ventas'
+        url = f"{company.sii_api_base_url.rstrip('/')}/api/RCVEmpresas/{endpoint_type}/{int(month):02d}/{int(year)}"
+
+        payload = {
+            'RutUsuario': self.normalize_rut(company.sii_auth_rut),
+            'PasswordSII': company.sii_auth_password,
+            'RutEmpresa': self.normalize_rut(company.vat),
+            'Ambiente': 1,
+        }
+        headers = {
+            'Authorization': company.sii_api_key,
+            'Content-Type': 'application/json',
+        }
+
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.RequestException as exc:
+            _logger.exception('Error consultando SimpleAPI-RCV: %s', exc)
+            raise UserError(_('Error al conectar con SimpleAPI-RCV: %s') % str(exc))
+
+        # SimpleAPI retorna bloques como compras.detalleCompras o ventas.detalleVentas
+        items = []
+        if direction == 'purchase':
+            raw_list = (data.get('compras') or {}).get('detalleCompras') or data.get('detalleCompras') or []
+        else:
+            raw_list = (data.get('ventas') or {}).get('detalleVentas') or data.get('detalleVentas') or []
+
+        for row in raw_list:
+            items.append({
+                'doc_type_code': str(row.get('tipoDTEString') or row.get('tipoDoc') or ''),
+                'folio': str(row.get('folio') or ''),
+                'rut': row.get('rutProveedor') or row.get('rutCliente') or '',
+                'partner_name': row.get('razonSocial') or '',
+                'date': self.parse_sii_date(row.get('fechaDocto')),
+                'amount_exempt': row.get('montoExento', 0),
+                'amount_net': row.get('montoNeto', 0),
+                'amount_tax': row.get('montoIvaRecuperable') or row.get('montoIva', 0),
+                'amount_total': row.get('montoTotal', 0),
+                'is_bhe': False,
+            })
+        return items
+
+    @api.model
+    def _cron_sync_sii_rcv_current_month(self):
+        """Acción planificada para descargar RCV de Compras y Ventas del mes en curso vía SimpleAPI."""
+        today = fields.Date.context_today(self)
+        companies = self.env['res.company'].search([('sii_api_provider', '=', 'simpleapi')])
+        for company in companies:
+            svc = self.with_company(company)
+            for direction in ('purchase', 'sale'):
+                try:
+                    docs = svc.fetch_simpleapi_rcv(direction, today.month, today.year)
+                    created = 0
+                    for d in docs:
+                        _, status = svc.create_move_from_sii_dict(d, direction=direction, auto_post=False)
+                        if status == 'created':
+                            created += 1
+                    _logger.info(
+                        'Cron SII RCV (%s) compañía %s: %d documentos creados.',
+                        direction, company.name, created,
+                    )
+                except Exception as exc:
+                    _logger.error('Error en cron SII RCV (%s) para %s: %s', direction, company.name, exc)

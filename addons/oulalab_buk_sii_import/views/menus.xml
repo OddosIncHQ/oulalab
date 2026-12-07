@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <menuitem id="menu_buk_sii_root"
+              name="Importación BUK / SII / MP"
+              parent="account.menu_finance_entries"
+              sequence="90"/>
+
+    <menuitem id="menu_buk_import_action"
+              name="Importar Remuneraciones BUK"
+              parent="menu_buk_sii_root"
+              action="action_buk_import_wizard"
+              sequence="10"/>
+
+    <menuitem id="menu_sii_rcv_import_action"
+              name="Importar SII (RCV / BHE)"
+              parent="menu_buk_sii_root"
+              action="action_sii_rcv_import_wizard"
+              sequence="20"/>
+
+    <menuitem id="menu_mp_settlement_import_action"
+              name="Importar Liquidación Mercado Pago"
+              parent="menu_buk_sii_root"
+              action="action_mp_settlement_import_wizard"
+              sequence="30"/>
+
+    <menuitem id="menu_buk_sii_config_root"
+              name="Mapeos BUK"
+              parent="account.menu_finance_configuration"
+              sequence="95"/>
+
+    <menuitem id="menu_buk_account_mapping"
+              name="Mapeo Cuentas BUK"
+              parent="menu_buk_sii_config_root"
+              action="action_buk_account_mapping"
+              sequence="10"/>
+
+    <menuitem id="menu_buk_analytic_mapping"
+              name="Mapeo Analítico Trabajadores"
+              parent="menu_buk_sii_config_root"
+              action="action_buk_analytic_mapping"
+              sequence="20"/>
+</odoo>

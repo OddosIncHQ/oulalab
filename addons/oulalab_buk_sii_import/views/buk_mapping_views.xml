@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_buk_account_mapping_list" model="ir.ui.view">
+        <field name="name">buk.account.mapping.list</field>
+        <field name="model">buk.account.mapping</field>
+        <field name="arch" type="xml">
+            <list editable="bottom">
+                <field name="buk_account_code"/>
+                <field name="concept_pattern"/>
+                <field name="account_id"/>
+                <field name="apply_analytic"/>
+                <field name="company_id" groups="base.group_multi_company"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_buk_account_mapping" model="ir.actions.act_window">
+        <field name="name">Mapeo de Cuentas BUK</field>
+        <field name="res_model">buk.account.mapping</field>
+        <field name="view_mode">list</field>
+    </record>
+
+    <record id="view_buk_analytic_mapping_list" model="ir.ui.view">
+        <field name="name">buk.analytic.mapping.list</field>
+        <field name="model">buk.analytic.mapping</field>
+        <field name="arch" type="xml">
+            <list editable="bottom">
+                <field name="employee_rut"/>
+                <field name="partner_id"/>
+                <field name="cost_center"/>
+                <field name="analytic_account_id"/>
+                <field name="company_id" groups="base.group_multi_company"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_buk_analytic_mapping" model="ir.actions.act_window">
+        <field name="name">Mapeo Analítico BUK</field>
+        <field name="res_model">buk.analytic.mapping</field>
+        <field name="view_mode">list</field>
+    </record>
+</odoo>

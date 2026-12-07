@@ -1,0 +1,6 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_buk_account_mapping_user,buk.account.mapping user,model_buk_account_mapping,account.group_account_invoice,1,1,1,1
+access_buk_analytic_mapping_user,buk.analytic.mapping user,model_buk_analytic_mapping,account.group_account_invoice,1,1,1,1
+access_buk_import_wizard_user,buk.import.wizard user,model_buk_import_wizard,account.group_account_invoice,1,1,1,1
+access_sii_rcv_import_wizard_user,sii.rcv.import.wizard user,model_sii_rcv_import_wizard,account.group_account_invoice,1,1,1,1
+access_mp_settlement_import_wizard_user,mp.settlement.import.wizard user,model_mp_settlement_import_wizard,account.group_account_invoice,1,1,1,1
