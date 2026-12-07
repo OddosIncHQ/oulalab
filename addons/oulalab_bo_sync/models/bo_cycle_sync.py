@@ -191,6 +191,28 @@ class OulalabBoCycleSync(models.AbstractModel):
         return any(m in p for m in self.TEST_PLAN_MARKERS)
 
     @api.model
+    def _classify_bo_order_for_sync(self, bo_row):
+        """Clasifica una fila de orden / arriendo / devolución / reserva de BO para
+        el filtro previo al staging (wizard oulalab.bo.import.wizard).
+
+        Devuelve una tupla (mode, subscription):
+          - 'skip_test' : correo de prueba / interno -> no se stagea.
+          - 'keep'      : se stagea para Revisión Previa.
+
+        Conservador por diseño: en modo revisión nada se aplica automáticamente
+        (el precheck marca las incongruencias), así que preferimos stagear y dejar
+        que el usuario decida, antes que descartar filas en silencio. Rentals,
+        devoluciones y reservas no traen 'Canal' ni 'SKUs', por lo que nunca se
+        descartan aquí por 'sin plan'. Si en el futuro se quiere volver a filtrar
+        órdenes web sin OULAPLAN ni BTL, este es el punto para devolver
+        'skip_no_plan'.
+        """
+        email = (bo_row.get('email') or '').strip().lower()
+        if email and self._is_test_email(email):
+            return ('skip_test', False)
+        return ('keep', False)
+
+    @api.model
     def _has_real_history(self, partner):
         """A1 excepción: factura publicada u orden/arriendo previo en Odoo."""
         if not partner:
