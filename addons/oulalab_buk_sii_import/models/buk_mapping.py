@@ -34,13 +34,10 @@ class BukAccountMapping(models.Model):
     )
     active = fields.Boolean(default=True)
 
-    _sql_constraints = [
-        (
-            'unique_buk_code_pattern',
-            'unique(company_id, buk_account_code, concept_pattern)',
-            'Ya existe un mapeo para esta Cuenta Contable BUK y patrón de concepto en la compañía.',
-        )
-    ]
+    _unique_buk_code_pattern = models.Constraint(
+        'unique(company_id, buk_account_code, concept_pattern)',
+        'Ya existe un mapeo para esta Cuenta Contable BUK y patrón de concepto en la compañía.',
+    )
 
 
 class BukAnalyticMapping(models.Model):
