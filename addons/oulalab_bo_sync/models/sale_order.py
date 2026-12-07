@@ -239,8 +239,56 @@ class SaleOrder(models.Model):
         test_tokens = (
             'prueba', 'test', 'acidlabs', 'acid', 'demo', 'dummy',
             'qa', 'sandbox', 'fake', 'ejemplo', 'sample', 'oulalab.com',
+            'vilensky', 'aizuriet', 'aizurieta',
         )
         return any(tok in combined for tok in test_tokens)
+
+    @api.model
+    def _has_suspicious_test_signals(self, client_name='', email='', plan_code='', bo_sub_id=''):
+        """
+        Heurística general para detectar registros de prueba futuros sin depender
+        únicamente de palabras clave fijas.
+        """
+        if self._is_test_subscription_row(
+            client_name=client_name,
+            email=email,
+            plan_code=plan_code,
+            bo_sub_id=bo_sub_id,
+        ):
+            return True
+
+        name_clean = re.sub(r'\s+', ' ', (client_name or '').strip())
+        email_clean = (email or '').strip().lower()
+
+        # Nombre vacío o de una sola palabra corta (ej. "asd", "x", "user")
+        if not name_clean:
+            return True
+        parts = [p for p in name_clean.split(' ') if p]
+        if len(parts) == 1 and len(parts[0]) <= 4:
+            return True
+
+        # Caracteres repetidos 3 o más veces seguidas (ej. "aaa", "111", "xxx")
+        combined_alpha = f"{name_clean.lower()} {email_clean}"
+        if re.search(r'(.)\1{2,}', combined_alpha):
+            return True
+
+        # Secuencias numéricas o de teclado obvias
+        if re.search(r'(1234|qwerty|asdf|zxcv)', combined_alpha):
+            return True
+
+        # Correo inexistente, sin '@' o de dominios temporales/desechables conocidos
+        if email_clean:
+            if '@' not in email_clean or '.' not in email_clean.split('@')[-1]:
+                return True
+            domain = email_clean.split('@')[-1]
+            temp_domains = (
+                'mailinator.com', 'guerrillamail.com', 'tempmail.com',
+                '10minutemail.com', 'yopmail.com', 'trashmail.com', 'example.com',
+            )
+            if domain in temp_domains:
+                return True
+
+        return False
 
     @api.model
     def _is_short_lived_cancelled_test(self, is_cancelled, start_dt, next_dt, min_days=3):
@@ -291,7 +339,7 @@ class SaleOrder(models.Model):
             contract=existing,
             bo_sub_id=bo_sub_id,
         )
-        looks_like_test = self._is_test_subscription_row(
+        looks_like_test = self._has_suspicious_test_signals(
             client_name=client_name,
             email=email,
             plan_code=plan_code,
@@ -312,10 +360,10 @@ class SaleOrder(models.Model):
                 f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
             )
 
-        # Omitir suscripciones de prueba sin contrato ni factura/orden previa en Odoo
+        # Omitir suscripciones con señales de prueba sin contrato ni factura/orden previa en Odoo
         if looks_like_test and not existing and not has_prior_activity:
             return 'skipped', self.browse(), (
-                f"Suscripción de prueba omitida sin contrato, orden ni factura en Odoo "
+                f"Suscripción de prueba/sospechosa omitida sin contrato, orden ni factura en Odoo "
                 f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
             )
 
