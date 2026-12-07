@@ -206,6 +206,10 @@ class OulalabBoImportWizard(models.TransientModel):
         hset = {h.strip().lower() for h in headers}
         fname = (self.file_name or '').lower()
 
+        if {'external_reference', 'billing_status'}.issubset(hset) or (
+            'preapproval_plan_id' in hset and ('last_charge_amount' in hset or 'next_payment_date' in hset)
+        ):
+            return 'mercadopago_sales'
         if {'tipo doc', 'rut receptor', 'folio', 'monto total'}.issubset(hset) or 'rcv_venta' in fname:
             return 'sii_rcv_sales'
         if {'folio', 'monto neto', 'monto iva'}.issubset(hset) and (
