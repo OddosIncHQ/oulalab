@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_account_daily_import_wizard_form" model="ir.ui.view">
+        <field name="name">account.daily.import.wizard.form</field>
+        <field name="model">account.daily.import.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Carga Diaria Contable (ZIP del Action)">
+                <sheet>
+                    <div class="oe_title">
+                        <h1>Carga Diaria Contable</h1>
+                        <p>
+                            Sube el <b>.zip del GitHub Action</b> (bo-csvs-...). El asistente
+                            extrae solo el <b>settlement de Mercado Pago</b> y los <b>RCV del SII</b>
+                            y los importa a contabilidad. Los CSV de BackOffice se ignoran aquí.
+                        </p>
+                    </div>
+                    <group>
+                        <field name="attachment_ids" widget="many2many_binary"/>
+                        <field name="auto_post"/>
+                    </group>
+                    <field name="result_log" readonly="1" nolabel="1"
+                           invisible="not result_log"
+                           style="white-space: pre-wrap; font-family: monospace;"/>
+                </sheet>
+                <footer>
+                    <button name="action_run" type="object" string="Importar"
+                            class="btn-primary"/>
+                    <button string="Cerrar" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_account_daily_import_wizard" model="ir.actions.act_window">
+        <field name="name">Carga Diaria Contable (ZIP)</field>
+        <field name="res_model">account.daily.import.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+</odoo>

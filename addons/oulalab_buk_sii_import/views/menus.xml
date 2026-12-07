@@ -5,6 +5,12 @@
               parent="account.menu_finance_entries"
               sequence="90"/>
 
+    <menuitem id="menu_account_daily_import_action"
+              name="Carga Diaria Contable (ZIP del Action)"
+              parent="menu_buk_sii_root"
+              action="action_account_daily_import_wizard"
+              sequence="5"/>
+
     <menuitem id="menu_buk_import_action"
               name="Importar Remuneraciones BUK"
               parent="menu_buk_sii_root"
