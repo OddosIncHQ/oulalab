@@ -145,12 +145,15 @@ class DteXmlImportWizard(models.TransientModel):
                 doc_type = svc.get_document_type(tipo_dte)
                 formatted_number = folio.zfill(6) if folio.isdigit() and len(folio) < 6 else folio
 
-                # Control de duplicados
+                # Control de duplicados por 'ref' (campo almacenado). En Odoo 19
+                # 'l10n_latam_document_number' es computado NO almacenado y no puede
+                # usarse en search() (ValueError SQL). El create fija
+                # ref = 'DTE <tipo>-<folio>'.
                 existing = Move.search([
                     ('company_id', '=', company.id),
                     ('partner_id', '=', partner.id),
                     ('l10n_latam_document_type_id', '=', doc_type.id),
-                    ('l10n_latam_document_number', 'in', [folio, formatted_number]),
+                    ('ref', '=', f'DTE {tipo_dte}-{folio}'),
                     ('state', '!=', 'cancel'),
                 ], limit=1)
                 if existing:
