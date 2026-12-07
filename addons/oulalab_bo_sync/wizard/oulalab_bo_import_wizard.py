@@ -41,8 +41,8 @@ class OulalabBoImportWizard(models.TransientModel):
             ('orders', '16. Detalle Pedidos / Ítems -> RO/STKOUT/BTL (sale.order)'),
             ('inventory_reservations', '17. Reservas de Inventario -> RO/STKOUT/BTL (sale.order)'),
             ('return_orders', '18. Órdenes de Devolución -> RO/STKOUT/BTL (sale.order)'),
-            ('sii_rcv_sales', '19. Registro Ventas SII RCV (.csv / .csv.gz) -> BEL/FAC/NC (account.move)'),
-            ('mp_tax_documents', '20. Facturador / POS Mercado Pago (Emitidos.xlsx / reporte.csv) -> BEL/FAC/NC'),
+            # SII RCV y documentos tributarios MP se importan ahora en el módulo
+            # 'oulalab_buk_sii_import' (una sola capa contable).
         ],
         string='Tipo de Registro',
         default='auto',
@@ -210,12 +210,7 @@ class OulalabBoImportWizard(models.TransientModel):
             'preapproval_plan_id' in hset and ('last_charge_amount' in hset or 'next_payment_date' in hset)
         ):
             return 'mercadopago_sales'
-        if {'tipo doc', 'rut receptor', 'folio', 'monto total'}.issubset(hset) or 'rcv_venta' in fname:
-            return 'sii_rcv_sales'
-        if {'folio', 'monto neto', 'monto iva'}.issubset(hset) and (
-            {'enviado sii', 'origen'}.intersection(hset) or {'id de pago', 'id de dispositivo'}.intersection(hset)
-        ):
-            return 'mp_tax_documents'
+        # SII RCV y documentos tributarios MP -> módulo contable 'oulalab_buk_sii_import'.
         if {'número de operación', 'referencia externa', 'cobro'}.issubset(hset) or 'mercadopago' in fname:
             return 'mercadopago_sales'
         if {'duración (días)', 'máx. prendas'}.issubset(hset) or 'plan' in fname:
@@ -422,6 +417,14 @@ class OulalabBoImportWizard(models.TransientModel):
         headers, indexed_rows = self._decode_input_file()
         resolved_type = self._detect_entity_type(headers)
 
+        # Capa contable movida a 'oulalab_buk_sii_import' (un solo importador).
+        if resolved_type in ('sii_rcv_sales', 'mp_tax_documents'):
+            raise UserError(
+                "La importación contable (SII RCV / documentos tributarios MP) ahora "
+                "se realiza en el módulo 'Importador BUK, SII y Mercado Pago'. "
+                "Usa sus asistentes en Contabilidad."
+            )
+
         indexed_rows, skipped_dup_garments = self._deduplicate_garment_rows(resolved_type, indexed_rows)
         indexed_rows, skipped_zero_stock = self._filter_inventory_zero_stock_rows(resolved_type, indexed_rows)
         indexed_rows, skipped_cancelled, skipped_test, skipped_no_plan = self._filter_bo_order_rows(
@@ -455,8 +458,6 @@ class OulalabBoImportWizard(models.TransientModel):
             'orders': 'sale.order',
             'inventory_reservations': 'sale.order',
             'return_orders': 'sale.order',
-            'sii_rcv_sales': 'account.move',
-            'mp_tax_documents': 'account.move',
         }
         target_model = model_map[resolved_type]
 

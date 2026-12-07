@@ -23,8 +23,7 @@ ENTITY_SELECTION = [
     ('orders', 'Detalle Pedidos / Ítems -> RO/STKOUT/BTL (sale.order)'),
     ('inventory_reservations', 'Reservas Inventario -> RO/STKOUT/BTL (sale.order)'),
     ('return_orders', 'Órdenes de Devolución -> RO/STKOUT/BTL (sale.order)'),
-    ('sii_rcv_sales', 'Registro Ventas SII RCV -> BEL/FAC/NC (account.move)'),
-    ('mp_tax_documents', 'Facturador / POS Mercado Pago -> BEL/FAC/NC (account.move)'),
+    # SII RCV y documentos tributarios MP -> módulo 'oulalab_buk_sii_import'.
     ('webhook_event', 'Evento Webhook BO'),
 ]
 
@@ -340,10 +339,12 @@ class OulalabBoStagingLine(models.Model):
             return env['sale.order'].upsert_from_bo_inventory_reservation(row, dry_run=dry_run)
         elif resolved_type == 'return_orders':
             return env['sale.order'].upsert_from_bo_return_order(row, dry_run=dry_run)
-        elif resolved_type == 'sii_rcv_sales':
-            return env['account.move'].upsert_from_sii_rcv_row(row, dry_run=dry_run)
-        elif resolved_type == 'mp_tax_documents':
-            return env['account.move'].upsert_from_mp_tax_row(row, dry_run=dry_run)
+        elif resolved_type in ('sii_rcv_sales', 'mp_tax_documents'):
+            # Capa contable movida a 'oulalab_buk_sii_import'. No se crean asientos aquí.
+            raise UserError(
+                "La importación contable se realiza ahora en el módulo "
+                "'Importador BUK, SII y Mercado Pago', no en el sync de BO."
+            )
         raise UserError(f'Tipo de entidad no soportado: {resolved_type}')
 
     def _detect_business_inconsistencies(self, resolved_type, row, action, rec, dry_msg):

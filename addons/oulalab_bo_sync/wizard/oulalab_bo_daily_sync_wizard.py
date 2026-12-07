@@ -27,8 +27,7 @@ ENTITY_PRIORITY = {
     'orders': 160,
     'inventory_reservations': 170,
     'return_orders': 180,
-    'sii_rcv_sales': 190,
-    'mp_tax_documents': 200,
+    # 'sii_rcv_sales' / 'mp_tax_documents' se importan en 'oulalab_buk_sii_import'.
 }
 
 SUPPORTED_EXTENSIONS = ('.csv', '.xlsx', '.gz')
