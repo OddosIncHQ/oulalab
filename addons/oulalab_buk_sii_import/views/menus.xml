@@ -17,6 +17,12 @@
               action="action_sii_rcv_import_wizard"
               sequence="20"/>
 
+    <menuitem id="menu_dte_xml_import_action"
+              name="Recibir DTEs (XML / ZIP)"
+              parent="menu_buk_sii_root"
+              action="action_dte_xml_import_wizard"
+              sequence="25"/>
+
     <menuitem id="menu_mp_settlement_import_action"
               name="Importar Liquidación Mercado Pago"
               parent="menu_buk_sii_root"

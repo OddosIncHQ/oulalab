@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_dte_xml_import_wizard_form" model="ir.ui.view">
+        <field name="name">dte.xml.import.wizard.form</field>
+        <field name="model">dte.xml.import.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Recibir DTE desde XML (EnvioDTE / DTE / ZIP)">
+                <group>
+                    <group>
+                        <field name="file_data" filename="file_name"/>
+                        <field name="file_name" invisible="1"/>
+                    </group>
+                    <group>
+                        <field name="validate_receiver_rut"/>
+                        <field name="auto_post"/>
+                    </group>
+                </group>
+                <footer>
+                    <button name="action_import_dte_xml" string="Importar DTEs" type="object" class="btn-primary"/>
+                    <button string="Cancelar" special="cancel" class="btn-secondary"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_dte_xml_import_wizard" model="ir.actions.act_window">
+        <field name="name">Recibir DTEs (XML / ZIP)</field>
+        <field name="res_model">dte.xml.import.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+</odoo>

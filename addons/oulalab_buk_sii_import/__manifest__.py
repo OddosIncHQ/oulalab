@@ -1,17 +1,17 @@
 {
-    'name': 'Oulalab - Importador BUK, SII y Mercado Pago',
-    'version': '1.2.0',
+    'name': 'Oulalab - Importador BUK, SII (RCV/BHE/DTE XML) y Mercado Pago',
+    'version': '1.3.0',
     'category': 'Accounting/Localizations',
-    'summary': 'Importa remuneraciones BUK (.xlsx), SII RCV (.csv) / BHE (.xls HTML) y Liquidaciones Mercado Pago (settlement_v2.csv)',
+    'summary': 'Importa remuneraciones BUK (.xlsx), SII RCV (.csv) / BHE (.xls) / DTE recibidos (.xml/.zip) y Mercado Pago (settlement_v2.csv)',
     'description': '''
         Módulo para automatizar la contabilidad en Chile:
         - Importación de Centralización Contable exportada desde BUK (.xlsx), generando un asiento contable por trabajador.
         - Importación de Registros de Compra y Venta (RCV) del SII (.csv).
         - Importación del Informe Mensual de Boletas de Honorarios Recibidas del SII (.xls en formato HTML),
           omitiendo boletas anuladas y aplicando retención solo cuando Retenido > 0.
-        - Importación de Reporte de Liquidaciones Mercado Pago (settlement_v2-*.csv) para:
-          * Complementar datos de pago en facturas/boletas (ID Pago MP, Medio de Pago, N° Operación, Referencia, Suscripción, POS).
-          * Crear líneas de extracto bancario en el diario Mercado Pago (con opción de separar comisiones MP para conciliación 1:1).
+        - Recepción e importación de DTE recibidos en formato XML (EnvioDTE / DTE individual o .zip con múltiples XML),
+          creando facturas/notas de crédito de proveedor con detalle línea por línea y adjuntando el XML original.
+        - Importación de Reporte de Liquidaciones Mercado Pago (settlement_v2-*.csv) para complementar pagos y conciliar.
         - Integración opcional vía API (SimpleAPI-RCV) con sincronización manual y automática (cron).
         - Compatible con localización chilena (l10n_cl, l10n_cl_edi) y campos de oulalab_bo_sync / Odoo Studio.
     ''',
@@ -32,6 +32,7 @@
         'views/res_config_settings_views.xml',
         'views/buk_import_wizard_views.xml',
         'views/sii_rcv_import_wizard_views.xml',
+        'views/dte_xml_import_wizard_views.xml',
         'views/mp_settlement_import_wizard_views.xml',
         'views/menus.xml',
         'data/ir_cron_data.xml',
