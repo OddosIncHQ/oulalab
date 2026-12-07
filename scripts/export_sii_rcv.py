@@ -134,31 +134,78 @@ def sii_login(page):
 # --------------------------------------------------------------------------- #
 # Selección de periodo + consulta
 # --------------------------------------------------------------------------- #
-def select_with_option(page, label):
-    """Selecciona, entre todos los <select>, el que contenga esa opción visible."""
+def _dump_selects(page):
+    """Vuelca al log cada <select> y sus opciones (value + texto) para depurar."""
+    selects = page.locator("select")
+    n = selects.count()
+    log(f"  DIAG: {n} <select> detectados:")
+    for i in range(n):
+        opts = selects.nth(i).locator("option")
+        muestra = []
+        for j in range(min(opts.count(), 25)):
+            val = (opts.nth(j).get_attribute("value") or "").strip()
+            txt = (opts.nth(j).inner_text() or "").strip()
+            muestra.append(f"[{val}]{txt}")
+        log(f"    select#{i} ({opts.count()} opts): {muestra}")
+
+
+def _digits(s):
+    return re.sub(r"[^0-9kK]", "", str(s or "")).upper()
+
+
+def select_match(page, texts=None, numeric=None, rut=None):
+    """
+    Selecciona, entre TODOS los <select>, la opción que calce por:
+    - texto exacto / mayúsc-minúsc / 'contiene'   (texts)
+    - value numérico (numeric, p.ej. mes '12' o año '2026')
+    - igualdad por dígitos de RUT                 (rut)
+    """
     selects = page.locator("select")
     for i in range(selects.count()):
         sel = selects.nth(i)
         opts = sel.locator("option")
         for j in range(opts.count()):
-            if opts.nth(j).inner_text().strip() == label:
-                sel.select_option(label=label)
-                return True
+            txt = (opts.nth(j).inner_text() or "").strip()
+            val = (opts.nth(j).get_attribute("value") or "").strip()
+            if rut and _digits(txt) == _digits(rut):
+                sel.select_option(index=j); return True
+            if numeric and val in (str(numeric), str(int(numeric))):
+                sel.select_option(index=j); return True
+            if texts:
+                for c in texts:
+                    if txt.lower() == c.lower() or (len(c) > 2 and c.lower() in txt.lower()):
+                        sel.select_option(index=j); return True
     return False
 
 
 def consultar_periodo(page, anio, mes_num):
     page.goto(RCV_URL, wait_until="domcontentloaded", timeout=60000)
-    # Dar tiempo a que la SPA cargue la barra de consulta.
     page.wait_for_selector("select", timeout=30000)
+    # CLAVE: la SPA (AngularJS) llena las <option> por AJAX DESPUÉS de crear el <select>.
+    # Esperar hasta que alguna opción contenga un mes o un año (no solo a que exista el select).
+    try:
+        page.wait_for_function(
+            """() => {
+                const sels=[...document.querySelectorAll('select')];
+                const re=/enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|20\\d\\d/i;
+                return sels.some(s => [...s.options].some(o => re.test((o.textContent||'')+' '+(o.value||''))));
+            }""",
+            timeout=30000,
+        )
+    except PWTimeout:
+        log("  (aviso: las opciones de periodo no se poblaron en 30s; intento igual)")
+    page.wait_for_timeout(1000)
 
-    # RUT de la empresa (si el login puede actuar por varias). Si no está, sigue con default.
-    if not select_with_option(page, rut_digits(SII_RUT_EMPRESA)):
+    mes_nombre = MESES[mes_num]
+    # RUT empresa: por dígitos (el option puede venir con puntos o como razón social).
+    if not select_match(page, rut=rut_digits(SII_RUT_EMPRESA)):
         log(f"  (RUT empresa {rut_digits(SII_RUT_EMPRESA)} no está en el selector; uso el que trae)")
 
-    if not select_with_option(page, MESES[mes_num]):
-        raise RuntimeError(f"No encontré el mes '{MESES[mes_num]}' en el selector de periodo.")
-    if not select_with_option(page, str(anio)):
+    if not select_match(page, texts=[mes_nombre], numeric=mes_num):
+        _dump_selects(page)
+        raise RuntimeError(f"No encontré el mes '{mes_nombre}' (ni value '{mes_num}') en el selector.")
+    if not select_match(page, texts=[str(anio)], numeric=anio):
+        _dump_selects(page)
         raise RuntimeError(f"No encontré el año '{anio}' en el selector de periodo.")
 
     page.get_by_role("button", name=re.compile("Consultar", re.I)).first.click()
