@@ -168,12 +168,19 @@ class SiiImportService(models.AbstractModel):
         doc_type = self.get_document_type(code)
         formatted_number = folio.zfill(6) if folio.isdigit() and len(folio) < 6 else folio
 
-        # Validar duplicados (por partner + tipo doc + folio)
+        # Validar duplicados por partner + tipo doc + referencia SII.
+        # NOTA: en Odoo 19 'l10n_latam_document_number' es un campo COMPUTADO NO
+        # ALMACENADO, por lo que NO puede usarse en un search() (ValueError:
+        # "Cannot convert ... to SQL because it is not stored"). Deduplicamos por
+        # 'ref', que este importador fija como 'SII <code>-<folio>' y sí está
+        # almacenado. (Cubre re-importaciones de este módulo; documentos cargados
+        # por otra vía con otro 'ref' no se detectan aquí.)
+        sii_ref = f'SII {code}-{folio}'
         existing = Move.search([
             ('company_id', '=', company.id),
             ('partner_id', '=', partner.id),
             ('l10n_latam_document_type_id', '=', doc_type.id),
-            ('l10n_latam_document_number', 'in', [folio, formatted_number]),
+            ('ref', '=', sii_ref),
             ('state', '!=', 'cancel'),
         ], limit=1)
         if existing:
