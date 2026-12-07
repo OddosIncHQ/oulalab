@@ -22,6 +22,7 @@
         'analytic',
         'l10n_cl',
         'l10n_latam_invoice_document',
+        'oulalab_bo_sync',  # define los campos x_bo_* de account.move que este módulo completa
     ],
     'external_dependencies': {
         'python': ['openpyxl', 'requests'],
