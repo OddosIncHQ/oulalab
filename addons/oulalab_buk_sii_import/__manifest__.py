@@ -1,6 +1,6 @@
 {
     'name': 'Oulalab - Importador BUK, SII (RCV/BHE/DTE XML) y Mercado Pago',
-    'version': '1.3.1',
+    'version': '1.3.2',
     'category': 'Accounting/Localizations',
     'summary': 'Importa remuneraciones BUK (.xlsx), SII RCV (.csv) / BHE (.xls) / DTE recibidos (.xml/.zip) y Mercado Pago (settlement_v2.csv)',
     'description': '''
@@ -35,6 +35,7 @@
         'views/sii_rcv_import_wizard_views.xml',
         'views/dte_xml_import_wizard_views.xml',
         'views/mp_settlement_import_wizard_views.xml',
+        'views/account_daily_import_wizard_views.xml',
         'views/menus.xml',
         'data/ir_cron_data.xml',
     ],
