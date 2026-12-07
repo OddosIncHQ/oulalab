@@ -1,6 +1,6 @@
 {
     'name': 'Oulalab - Importador BUK, SII y Mercado Pago',
-    'version': '18.0.1.2.0',
+    'version': '1.2.0',
     'category': 'Accounting/Localizations',
     'summary': 'Importa remuneraciones BUK (.xlsx), SII RCV (.csv) / BHE (.xls HTML) y Liquidaciones Mercado Pago (settlement_v2.csv)',
     'description': '''
