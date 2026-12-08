@@ -158,6 +158,64 @@ class MpSettlementService(models.AbstractModel):
         return bool(vals)
 
     @api.model
+    def find_settlement_partner(self, source_id, external_ref, subscription_id=None):
+        """Detecta el contacto/empresa de una transacción MP desde la ORDEN DE VENTA
+        (contrato) usando los identificadores MP, cuando no hay factura/boleta
+        matcheada. Devuelve el res.partner o False.
+
+        Orden de confianza: ID de pago/operación MP -> referencia externa MP ->
+        ID de suscripción (preapproval_id, enganche 100% con x_bo_subscription_id).
+        Todas las órdenes de una misma suscripción comparten el mismo partner, así
+        que para detectar el contacto cualquiera sirve.
+        """
+        Order = self.env['sale.order']
+        company_id = self.env.company.id
+        source_str = str(source_id or '').strip()
+        ext_str = str(external_ref or '').strip().strip('"')
+        sub_str = str(subscription_id or '').strip()
+
+        def _partner_from(clauses):
+            clauses = [c for c in clauses if c]
+            if not clauses:
+                return False
+            domain = [('company_id', '=', company_id)]
+            if len(clauses) > 1:
+                domain += ['|'] * (len(clauses) - 1) + clauses
+            else:
+                domain += clauses
+            order = Order.search(domain, limit=1)
+            return order.partner_id if order and order.partner_id else False
+
+        if source_str:
+            clauses = []
+            for f in ('x_bo_mp_payment_id', 'x_bo_mp_operation_id',
+                      'x_studio_payment_id', 'x_studio_numero_de_operacion'):
+                if f in Order._fields:
+                    clauses.append((f, '=', source_str))
+            partner = _partner_from(clauses)
+            if partner:
+                return partner
+
+        if ext_str and ext_str.lower() not in ('venta presencial', '1234567890'):
+            clauses = []
+            for f in ('x_bo_mp_external_ref', 'x_studio_referencia_externa_mercado_pago'):
+                if f in Order._fields:
+                    clauses.append((f, '=', ext_str))
+            partner = _partner_from(clauses)
+            if partner:
+                return partner
+
+        if sub_str:
+            clauses = []
+            for f in ('x_bo_subscription_id', 'x_studio_suscripcion_id'):
+                if f in Order._fields:
+                    clauses.append((f, '=', sub_str))
+            partner = _partner_from(clauses)
+            if partner:
+                return partner
+
+        return False
+
     def create_bank_statement_lines(self, journal, row_data, matched_move=False, split_fee=True):
         """
         Crea líneas de extracto bancario (account.bank.statement.line) en el diario de Mercado Pago
@@ -182,7 +240,16 @@ class MpSettlementService(models.AbstractModel):
         fee = row_data.get('fee_amount', 0.0)
         real_amount = row_data.get('real_amount', 0.0)
 
-        partner_id = matched_move.partner_id.id if matched_move and matched_move.partner_id else False
+        # Partner: primero desde la factura/boleta matcheada; si no hay, se detecta
+        # desde la orden de venta por los identificadores MP (pago/operación/
+        # referencia externa/suscripción).
+        if matched_move and matched_move.partner_id:
+            partner = matched_move.partner_id
+        else:
+            partner = self.find_settlement_partner(
+                source_id, ext_ref, row_data.get('subscription_id'),
+            )
+        partner_id = partner.id if partner else False
         base_uid = f'MP-{source_id}-{tx_type}-{settle_ts}'
 
         lines_to_create = []
