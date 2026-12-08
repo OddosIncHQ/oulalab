@@ -163,8 +163,13 @@ class MpSettlementService(models.AbstractModel):
         (contrato) usando los identificadores MP, cuando no hay factura/boleta
         matcheada. Devuelve el res.partner o False.
 
-        Orden de confianza: ID de pago/operación MP -> referencia externa MP ->
-        ID de suscripción (preapproval_id, enganche 100% con x_bo_subscription_id).
+        Orden de confianza:
+          1) SOURCE_ID (id de pago MP) -> x_bo_mp_operation_id / numero de operacion.
+          2) EXTERNAL_REFERENCE pelado (UUID checkout / ULID suscripcion de Medusa)
+             -> x_bo_subscription_id (y fallback por nombre de orden para refs
+             internas tipo OULAPLAN-.../LIQ...).
+          3) preapproval_id del METADATA -> x_bo_mp_operation_id (donde lo guarda
+             la rama de Suscriptores del sync).
         Todas las órdenes de una misma suscripción comparten el mismo partner, así
         que para detectar el contacto cualquiera sirve.
         """
@@ -197,17 +202,47 @@ class MpSettlementService(models.AbstractModel):
                 return partner
 
         if ext_str and ext_str.lower() not in ('venta presencial', '1234567890'):
+            # El settlement de MP trae EXTERNAL_REFERENCE PELADO (UUID de checkout o
+            # ULID de suscripcion de Medusa), que en Odoo vive en x_bo_subscription_id.
+            # Los campos *_external_ref guardan la forma prefijada
+            # ('checkout:<uuid>:<ts>' / 'mp-recurring:<id>:<n>'), por eso tambien
+            # extraemos el nucleo del id por si alguna fila viniera prefijada.
+            ext_core = ext_str
+            m = re.match(r'(?:checkout|mp-recurring|medusa:subscription_payment):([^:]+)', ext_str)
+            if m:
+                ext_core = m.group(1)
+            ext_candidates = [ext_str] + ([ext_core] if ext_core != ext_str else [])
             clauses = []
-            for f in ('x_bo_mp_external_ref', 'x_studio_referencia_externa_mercado_pago'):
+            for f in ('x_bo_subscription_id', 'x_bo_order_code', 'x_bo_mp_external_ref',
+                      'x_studio_referencia_externa_mercado_pago'):
                 if f in Order._fields:
-                    clauses.append((f, '=', ext_str))
+                    for val in ext_candidates:
+                        clauses.append((f, '=', val))
             partner = _partner_from(clauses)
             if partner:
                 return partner
+            # Respaldo: referencias internas (OULAPLAN-..., LIQVTA-..., LIQSUB-...)
+            # calzan con el nombre/referencia del cliente de la orden. Se omite para
+            # ids tipo UUID/ULID, que nunca son nombres de orden.
+            is_uuid = bool(re.fullmatch(r'[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}', ext_str))
+            is_ulid = bool(re.fullmatch(r'[0-9A-Za-z]{26}', ext_str))
+            if not is_uuid and not is_ulid:
+                order = Order.search(
+                    ['&', ('company_id', '=', company_id),
+                     '|', ('name', '=ilike', ext_str),
+                          ('client_order_ref', '=ilike', ext_str)],
+                    limit=1)
+                if order and order.partner_id:
+                    return order.partner_id
 
         if sub_str:
+            # El preapproval_id (hex de 32) del METADATA aterriza en Odoo en
+            # x_bo_mp_operation_id (rama de Suscriptores: op_num = row['id']).
+            # x_bo_subscription_id guarda el ULID/UUID de BO (no el preapproval) y
+            # x_studio_suscripcion_id es un Many2one, por lo que ninguno de esos dos
+            # calza contra un preapproval en texto.
             clauses = []
-            for f in ('x_bo_subscription_id', 'x_studio_suscripcion_id'):
+            for f in ('x_bo_mp_operation_id', 'x_studio_numero_operacion_mercado_pago'):
                 if f in Order._fields:
                     clauses.append((f, '=', sub_str))
             partner = _partner_from(clauses)
