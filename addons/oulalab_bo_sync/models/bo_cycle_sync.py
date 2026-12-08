@@ -215,20 +215,14 @@ class OulalabBoCycleSync(models.AbstractModel):
     @api.model
     def _norm_tokens(self, names):
         """Normaliza una lista de nombres de producto a un SET de tokens (palabras)
-        para comparar por similitud mediante intersección de conjuntos.
-
-        Pasa a minúsculas, quita acentos y puntuación, descarta palabras muy
-        cortas y genéricas. Devuelve un set, de modo que `tokens_a & tokens_b`
-        da las palabras en común (usado para elegir la orden candidata que mejor
-        calza por nombre de prenda).
+        para comparar por similitud mediante intersección de conjuntos
+        (tokens_a & tokens_b = palabras en común). Reutiliza _norm_name (minúsculas
+        sin acentos), tokeniza, y descarta palabras muy cortas o genéricas. Se usa
+        para elegir la orden candidata que mejor calza por nombre de prenda.
         """
-        import re as _re
-        import unicodedata as _ud
-
         stop = {
             'de', 'la', 'el', 'los', 'las', 'un', 'una', 'unos', 'unas', 'y', 'o',
-            'con', 'sin', 'para', 'por', 'del', 'al', 'the', 'talla', 'color',
-            'tamano', 'tamano', 'size',
+            'con', 'sin', 'para', 'por', 'del', 'al', 'the', 'talla', 'color', 'size',
         }
         tokens = set()
         if not names:
@@ -238,8 +232,7 @@ class OulalabBoCycleSync(models.AbstractModel):
         for name in names:
             if not name:
                 continue
-            txt = _ud.normalize('NFKD', str(name)).encode('ascii', 'ignore').decode('ascii').lower()
-            for word in _re.split(r'[^a-z0-9]+', txt):
+            for word in re.split(r'[^a-z0-9]+', self._norm_name(name)):
                 if len(word) >= 3 and word not in stop:
                     tokens.add(word)
         return tokens
