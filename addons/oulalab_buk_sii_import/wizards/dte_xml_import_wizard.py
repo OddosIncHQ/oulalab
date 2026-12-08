@@ -87,6 +87,43 @@ class DteXmlImportWizard(models.TransientModel):
                 dtes.append(elem)
         return dtes
 
+    def _bhe_doc_from_datos(self, root, svc):
+        """BHE individual del SII (raíz <datos>, tipodoc 66): devuelve el dict
+        normalizado para create_move_from_sii_dict, o None si el XML no es una BHE.
+
+        La retención la aplica el RECEPTOR (nosotros) solo cuando el emisor NO
+        retuvo (retieneEmisor = 'N'); si retuvo ('S'), no se contabiliza retención
+        de nuestro lado.
+        """
+        if _strip_ns(root.tag) != 'datos':
+            return None
+        folio = _get_text(root, 'numeroBoleta')
+        rut_emisor = _get_text(root, 'rutEmisor')
+        dv_emisor = _get_text(root, 'dvEmisor')
+        if not folio or not rut_emisor:
+            return None
+        rut = f'{rut_emisor}-{dv_emisor}' if dv_emisor != '' else rut_emisor
+        retiene_emisor = _get_text(root, 'retieneEmisor').strip().upper()
+        bruto = _get_text(root, 'totalHonorarios')
+        retencion = _get_text(root, 'impuestoHonorarios')
+        liquido = _get_text(root, 'liquidoHonorarios')
+        amount_tax = retencion if retiene_emisor == 'N' else '0'
+        fecha = _get_text(root, 'fechaBoleta')
+        if len(fecha) == 8 and fecha.isdigit():
+            fecha = f'{fecha[:4]}-{fecha[4:6]}-{fecha[6:8]}'
+        return {
+            'doc_type_code': '71',
+            'folio': folio,
+            'rut': rut,
+            'partner_name': _get_text(root, 'nombreEmisor'),
+            'date': svc.parse_sii_date(fecha),
+            'amount_exempt': 0.0,
+            'amount_net': bruto,
+            'amount_tax': amount_tax,
+            'amount_total': bruto or liquido,
+            'is_bhe': True,
+        }
+
     def action_import_dte_xml(self):
         self.ensure_one()
         company = self.env.company
@@ -110,6 +147,26 @@ class DteXmlImportWizard(models.TransientModel):
 
         for fname, xbytes in xml_files:
             root = self._parse_xml_root(xbytes)
+
+            # BHE individual (raíz <datos>, honorarios): ruta distinta a la de DTE.
+            bhe_doc = self._bhe_doc_from_datos(root, svc)
+            if bhe_doc is not None:
+                if self.validate_receiver_rut:
+                    rut_recep = svc.normalize_rut(
+                        f"{_get_text(root, 'rutReceptor')}-{_get_text(root, 'dvReceptor')}"
+                    )
+                    if company_rut and rut_recep and rut_recep != company_rut:
+                        skipped_wrong_rut += 1
+                        continue
+                move, status = svc.create_move_from_sii_dict(
+                    bhe_doc, direction='purchase', auto_post=self.auto_post
+                )
+                if status == 'created' and move:
+                    created_moves |= move
+                elif status == 'skipped_duplicate':
+                    skipped_dup += 1
+                continue
+
             dte_nodes = self._iter_dte_elements(root)
 
             for dte in dte_nodes:
