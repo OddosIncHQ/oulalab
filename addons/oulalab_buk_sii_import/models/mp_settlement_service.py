@@ -211,7 +211,13 @@ class MpSettlementService(models.AbstractModel):
             m = re.match(r'(?:checkout|mp-recurring|medusa:subscription_payment):([^:]+)', ext_str)
             if m:
                 ext_core = m.group(1)
-            ext_candidates = [ext_str] + ([ext_core] if ext_core != ext_str else [])
+            # Algunas refs vienen como '<uuid>-<timestamp>' sin prefijo; el id de BO
+            # es el uuid sin ese sufijo numerico.
+            ext_core2 = re.sub(r'-\d{10,}$', '', ext_core)
+            ext_candidates = [ext_str]
+            for _c in (ext_core, ext_core2):
+                if _c and _c not in ext_candidates:
+                    ext_candidates.append(_c)
             clauses = []
             for f in ('x_bo_subscription_id', 'x_bo_order_code', 'x_bo_mp_external_ref',
                       'x_studio_referencia_externa_mercado_pago'):
