@@ -213,6 +213,38 @@ class OulalabBoCycleSync(models.AbstractModel):
         return ('keep', False)
 
     @api.model
+    def _norm_tokens(self, names):
+        """Normaliza una lista de nombres de producto a un SET de tokens (palabras)
+        para comparar por similitud mediante intersección de conjuntos.
+
+        Pasa a minúsculas, quita acentos y puntuación, descarta palabras muy
+        cortas y genéricas. Devuelve un set, de modo que `tokens_a & tokens_b`
+        da las palabras en común (usado para elegir la orden candidata que mejor
+        calza por nombre de prenda).
+        """
+        import re as _re
+        import unicodedata as _ud
+
+        stop = {
+            'de', 'la', 'el', 'los', 'las', 'un', 'una', 'unos', 'unas', 'y', 'o',
+            'con', 'sin', 'para', 'por', 'del', 'al', 'the', 'talla', 'color',
+            'tamano', 'tamano', 'size',
+        }
+        tokens = set()
+        if not names:
+            return tokens
+        if isinstance(names, str):
+            names = [names]
+        for name in names:
+            if not name:
+                continue
+            txt = _ud.normalize('NFKD', str(name)).encode('ascii', 'ignore').decode('ascii').lower()
+            for word in _re.split(r'[^a-z0-9]+', txt):
+                if len(word) >= 3 and word not in stop:
+                    tokens.add(word)
+        return tokens
+
+    @api.model
     def _has_real_history(self, partner):
         """A1 excepción: factura publicada u orden/arriendo previo en Odoo."""
         if not partner:
