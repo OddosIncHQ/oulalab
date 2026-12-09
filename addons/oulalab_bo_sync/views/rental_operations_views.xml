@@ -141,12 +141,7 @@
         <field name="name">Operaciones del Día (TCN)</field>
         <field name="res_model">stock.picking</field>
         <field name="view_mode">list,kanban,map,calendar,form</field>
-        <field name="domain">[
-            ('state', 'in', ('confirmed', 'waiting', 'assigned')),
-            ('sale_id.is_rental_order', '=', True),
-            ('sale_id.x_rental_business_line', '=', 'tcn'),
-            ('scheduled_date', '&lt;=', (context_today() + relativedelta(days=1)).strftime('%Y-%m-%d 23:59:59'))
-        ]</field>
+        <field name="domain">[('state', 'in', ('confirmed', 'waiting', 'assigned')), ('sale_id.is_rental_order', '=', True), ('sale_id.x_rental_business_line', '=', 'tcn'), ('scheduled_date', '&lt;=', '+1d')]</field>
         <field name="context">{'group_by': ['picking_type_id']}</field>
     </record>
 
@@ -154,12 +149,7 @@
         <field name="name">Operaciones del Día (BTL)</field>
         <field name="res_model">stock.picking</field>
         <field name="view_mode">list,kanban,map,calendar,form</field>
-        <field name="domain">[
-            ('state', 'in', ('confirmed', 'waiting', 'assigned')),
-            ('sale_id.is_rental_order', '=', True),
-            ('sale_id.x_rental_business_line', '=', 'btl'),
-            ('scheduled_date', '&lt;=', (context_today() + relativedelta(days=1)).strftime('%Y-%m-%d 23:59:59'))
-        ]</field>
+        <field name="domain">[('state', 'in', ('confirmed', 'waiting', 'assigned')), ('sale_id.is_rental_order', '=', True), ('sale_id.x_rental_business_line', '=', 'btl'), ('scheduled_date', '&lt;=', '+1d')]</field>
         <field name="context">{'group_by': ['picking_type_id']}</field>
     </record>
 
