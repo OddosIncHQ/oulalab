@@ -157,7 +157,7 @@ class SiiRcvImportWizard(models.TransientModel):
         que el portal del SII agrega en las filas de datos.
         """
         svc = self.env['sii.import.service']
-        reader = csv.reader(io.StringIO(text), delimiter=';')
+        reader = csv.reader(io.StringIO(text, newline=''), delimiter=';')
         rows = list(reader)
         if len(rows) < 2:
             raise UserError(_('El archivo CSV no contiene registros.'))

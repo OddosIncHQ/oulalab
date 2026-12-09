@@ -71,7 +71,7 @@ class OulalabBoCycleImportWizard(models.TransientModel):
         # settlement usa ';'; los exports BO usan ','. Detectar por la cabecera.
         head = text.split('\n', 1)[0]
         delim = ';' if head.count(';') > head.count(',') else ','
-        return list(csv.DictReader(io.StringIO(text), delimiter=delim))
+        return list(csv.DictReader(io.StringIO(text, newline=''), delimiter=delim))
 
     # --------------------------------------------- settlement vía módulo contable
     def _settlement_service(self):
