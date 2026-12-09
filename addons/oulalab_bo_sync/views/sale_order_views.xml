@@ -22,7 +22,25 @@
                     <field name="x_bo_last_payment_date" invisible="not x_bo_last_payment_date"/>
                     <field name="x_bo_mp_operation_id" invisible="not x_bo_mp_operation_id"/>
                     <field name="x_bo_mp_external_ref" invisible="not x_bo_mp_external_ref"/>
+                    <field name="x_bo_review_pending"/>
                 </group>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="view_order_search_inherit_oulalab_bo_review" model="ir.ui.view">
+        <field name="name">sale.order.search.inherit.oulalab.bo.review</field>
+        <field name="model">sale.order</field>
+        <field name="inherit_id" ref="sale.view_sales_order_filter"/>
+        <field name="arch" type="xml">
+            <xpath expr="//search" position="inside">
+                <separator/>
+                <filter name="x_bo_review_pending"
+                        string="Por revisar (sin arriendo)"
+                        domain="[('x_bo_review_pending', '=', True)]"/>
+                <filter name="x_bo_review_ok"
+                        string="Suscripciones con arriendo"
+                        domain="[('x_bo_review_pending', '=', False), ('x_bo_channel', '=', 'subscription')]"/>
             </xpath>
         </field>
     </record>
