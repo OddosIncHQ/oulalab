@@ -3,7 +3,7 @@
 #
 #    Odoo, Open Source Management Solution Chilean Payroll
 #
-#    Copyright (c) 2015 Blanco Martin y Asociados - Nelson Ramírez Sánchez
+#    Copyright (c) 2015 Blanco Martin y Asociados - Nelson RamÃ­rez SÃ¡nchez
 #    Daniel Blanco
 #    http://blancomartin.cl
 #
