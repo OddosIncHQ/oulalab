@@ -258,7 +258,7 @@
                     name="Indicadores"
                     res_model="hr.indicadores"
                     view_type="form"
-                    view_mode="tree,form"
+                    view_mode="list,form"
         />
 
         <menuitem id="hr_indicadores_previsionales_menu"
@@ -272,7 +272,7 @@
                     name="Isapres"
                     res_model="hr.isapre"
                     view_type="form"
-                    view_mode="tree,form"
+                    view_mode="list,form"
         />
 
         <menuitem id="hr_isapres_menu"
@@ -285,7 +285,7 @@
                     name="Fondos de Pensión"
                     res_model="hr.afp"
                     view_type="form"
-                    view_mode="tree,form"
+                    view_mode="list,form"
         />
 
         <menuitem id="hr_afp_menu"
