@@ -24,7 +24,7 @@ def _decode_uploaded_csv(binary_data, filename=''):
 
     sample = text[:2048]
     delimiter = ';' if sample.count(';') > sample.count(',') else ','
-    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+    reader = csv.DictReader(io.StringIO(text, newline=''), delimiter=delimiter)
     rows = []
     for row in reader:
         clean = {(k or '').strip(): (v or '').strip() for k, v in row.items() if k is not None}
