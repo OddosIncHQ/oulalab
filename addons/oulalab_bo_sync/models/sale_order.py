@@ -619,6 +619,13 @@ class SaleOrder(models.Model):
             vals['x_bo_last_payment_date'] = paid_dt
         if sub_uuid:
             vals['x_bo_subscription_id'] = sub_uuid
+            # Si el contrato queda identificado como suscripción por un pago pero aún
+            # no tiene canal, estampar 'subscription' para que filtros/reportes por
+            # x_bo_channel lo incluyan. Solo si está vacío: no pisar 'btl' ni un valor ya puesto.
+            if not sub.x_bo_channel:
+                vals['x_bo_channel'] = 'subscription'
+            if not sub.bo_channel:
+                vals['bo_channel'] = 'subscription'
             if not sub.x_bo_order_code:
                 vals['x_bo_order_code'] = sub_uuid
                 vals['bo_order_ref'] = sub_uuid
