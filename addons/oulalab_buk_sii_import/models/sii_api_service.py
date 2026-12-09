@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 from datetime import datetime
@@ -269,19 +270,23 @@ class SiiImportService(models.AbstractModel):
         endpoint_type = 'compras' if direction == 'purchase' else 'ventas'
         url = f"{company.sii_api_base_url.rstrip('/')}/api/RCVEmpresas/{endpoint_type}/{int(month):02d}/{int(year)}"
 
-        payload = {
+        config = {
+            'RutEmpresa': self.normalize_rut(company.vat),
             'RutUsuario': self.normalize_rut(company.sii_auth_rut),
             'PasswordSII': company.sii_auth_password,
-            'RutEmpresa': self.normalize_rut(company.vat),
-            'Ambiente': 1,
+            'Ambiente': 1,            # 1 = producción, 0 = certificación
+            'ProcesaBoletas': True,
         }
-        headers = {
-            'Authorization': company.sii_api_key,
-            'Content-Type': 'application/json',
+        # SimpleAPI-RCV espera multipart/form-data: la API Key y el JSON de la
+        # consulta (campo 'input') van como campos del formulario, no como header
+        # Authorization ni cuerpo application/json. Pasar files= fuerza multipart.
+        files = {
+            'apikey': (None, company.sii_api_key),
+            'input': (None, json.dumps(config)),
         }
 
         try:
-            resp = requests.post(url, json=payload, headers=headers, timeout=60)
+            resp = requests.post(url, files=files, timeout=60)
             resp.raise_for_status()
             data = resp.json()
         except requests.RequestException as exc:
