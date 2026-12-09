@@ -45,7 +45,7 @@ class BoBackfillWizard(models.TransientModel):
 
         if fname.endswith('.csv'):
             text = raw.decode('utf-8-sig')
-            reader = csv.DictReader(io.StringIO(text))
+            reader = csv.DictReader(io.StringIO(text, newline=''))
             return list(reader)
 
         if fname.endswith('.xlsx'):

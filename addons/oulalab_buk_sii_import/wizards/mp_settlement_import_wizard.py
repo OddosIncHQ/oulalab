@@ -62,7 +62,7 @@ class MpSettlementImportWizard(models.TransientModel):
         first_line = text.splitlines()[0] if text.splitlines() else ''
         delimiter = ';' if first_line.count(';') >= first_line.count(',') else ','
 
-        reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+        reader = csv.DictReader(io.StringIO(text, newline=''), delimiter=delimiter)
         if not reader.fieldnames or 'SOURCE_ID' not in [f.strip() for f in reader.fieldnames]:
             raise UserError(_('El archivo no tiene el formato esperado de Mercado Pago (falta columna SOURCE_ID).'))
 

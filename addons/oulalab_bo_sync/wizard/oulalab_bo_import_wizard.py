@@ -137,7 +137,7 @@ class OulalabBoImportWizard(models.TransientModel):
                 dialect = csv.Sniffer().sniff(sample, delimiters=',;\t|')
             except csv.Error:
                 dialect = csv.excel
-            reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+            reader = csv.DictReader(io.StringIO(text, newline=''), dialect=dialect)
             if reader.fieldnames:
                 headers = [h.strip() for h in reader.fieldnames if h and h.strip()]
                 parsed_rows = []
@@ -182,7 +182,7 @@ class OulalabBoImportWizard(models.TransientModel):
                 break
 
         delimiter = ';' if first_line.count(';') > first_line.count(',') else ','
-        reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+        reader = csv.DictReader(io.StringIO(text, newline=''), delimiter=delimiter)
         if not reader.fieldnames:
             raise UserError('El archivo CSV no contiene encabezados.')
 
