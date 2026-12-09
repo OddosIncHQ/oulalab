@@ -62,6 +62,11 @@ class SaleOrder(models.Model):
     x_bo_last_payment_date = fields.Datetime(string='Fecha Último Pago BO', copy=False, readonly=True)
     x_bo_mp_operation_id = fields.Char(string='N° Operación Mercado Pago', index=True, copy=False, readonly=True)
     x_bo_mp_external_ref = fields.Char(string='Referencia Externa MP (Sync)', index=True, copy=False, readonly=True)
+    x_bo_review_pending = fields.Boolean(
+        string='Por revisar (sin arriendo)', default=False, copy=False, index=True,
+        help='Contrato de suscripción con pago pero sin orden de arriendo (RO) vinculada. '
+             'Queda en Presupuesto y fuera de reportes hasta que se vincule un arriendo; '
+             'el sync lo limpia solo cuando aparece el RO.')
 
     @api.model
     def _filter_existing_fields(self, vals):
@@ -367,6 +372,22 @@ class SaleOrder(models.Model):
                 f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
             )
 
+        # Guarda "opción simple": un contrato de suscripción sin arriendo (RO) solo se
+        # crea/mantiene si hay evidencia de pago. Sin pago ni RO -> se omite (evita
+        # suscripciones de prueba). Con pago pero sin RO -> queda "Por revisar" y en
+        # estado Presupuesto (no se confirma) hasta que se vincule un arriendo. El sync
+        # recalcula el flag en cada corrida, así que se limpia solo al aparecer el RO.
+        has_rental_order = bool(partner) and self.search_count([
+            ('partner_id', '=', partner.id), ('x_bo_rental_id', '!=', False),
+        ]) > 0
+        has_payment_evidence = bool(has_invoice or has_prior_activity)
+        review_pending = not has_rental_order
+        if not existing and not has_rental_order and not has_payment_evidence:
+            return 'skipped', self.browse(), (
+                f"Suscripción sin pago ni arriendo en Odoo omitida "
+                f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
+            )
+
         if not partner and not dry_run:
             chile = self.env.ref('base.cl', raise_if_not_found=False)
             partner = Partner.create({
@@ -437,6 +458,7 @@ class SaleOrder(models.Model):
             'x_bo_order_code': bo_sub_id or False,
             'x_bo_channel': 'subscription',
             'x_bo_last_sync_at': now_dt,
+            'x_bo_review_pending': review_pending,
             'bo_order_ref': bo_sub_id or False,
             'bo_channel': 'subscription',
             'bo_last_sync': now_dt,
@@ -504,7 +526,7 @@ class SaleOrder(models.Model):
             create_vals['next_invoice_date'] = next_dt.date()
         if not dry_run:
             existing = self.create(self._filter_existing_fields(create_vals))
-            if existing.state in ('draft', 'sent') and not is_cancelled:
+            if existing.state in ('draft', 'sent') and not is_cancelled and not review_pending:
                 existing.action_confirm()
             if is_cancelled and 'subscription_state' in existing._fields:
                 existing.subscription_state = '6_churn'

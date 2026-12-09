@@ -173,7 +173,9 @@ class MpSettlementService(models.AbstractModel):
         Todas las órdenes de una misma suscripción comparten el mismo partner, así
         que para detectar el contacto cualquiera sirve.
         """
-        Order = self.env['sale.order']
+        # active_test=False: un contrato archivado (p.ej. duplicado de suscripcion
+        # consolidado) sigue teniendo el partner correcto, asi que debe resolver.
+        Order = self.env['sale.order'].with_context(active_test=False)
         company_id = self.env.company.id
         source_str = str(source_id or '').strip()
         ext_str = str(external_ref or '').strip().strip('"')
