@@ -6,9 +6,14 @@
   "Arriendo vinculado" para obtener código de pedido y prendas.
 * ``sale.order``: helpers de calce arriendo BO -> orden Odoo (ver ``bo_rental_matching``)
   y la acción de reparación de órdenes creadas con una prenda real como relleno.
+
+Odoo es la fuente de verdad de suscripciones y arriendos: estos helpers vinculan arriendos BO
+a órdenes reales sin cambiar sus fechas, prendas ni estado. Solo las órdenes de relleno
+(creadas por la sincronización, sin prendas reales) se completan o cancelan.
 """
 
 import json
+import logging
 from collections import defaultdict
 from datetime import timedelta
 
@@ -18,6 +23,8 @@ from odoo import api, fields, models
 
 from . import bo_rental_matching as brm
 from .res_partner import parse_bo_iso_datetime
+
+_logger = logging.getLogger(__name__)
 
 FALLBACK_PRODUCT_NAME = 'Cupo de Prenda Arriendo BO'
 
@@ -279,6 +286,21 @@ class SaleOrderBoRentals(models.Model):
         return cfg
 
     @api.model
+    def _bo_policy_start(self):
+        """Desde cuándo BO aplica las reglas de los planes (parámetro del sistema)."""
+        raw = self.env['ir.config_parameter'].sudo().get_param(brm.POLICY_PARAM)
+        return brm.parse_policy_date(raw)
+
+    @api.model
+    def _bo_is_legacy_rental(self, start_dt):
+        return brm.is_legacy(start_dt, self._bo_policy_start())
+
+    @api.model
+    def _bo_matching_cfg(self, contract, legacy):
+        """Ventanas de calce: las del plan solo para arriendos desde la fecha de la política."""
+        return brm.matching_cfg(None if legacy else self._bo_plan_cfg(contract), legacy)
+
+    @api.model
     def _bo_orders_linked_to_rental(self, rental_id):
         """Órdenes (incluidas canceladas) que ya tienen este arriendo BO."""
         if not rental_id:
@@ -330,6 +352,44 @@ class SaleOrderBoRentals(models.Model):
         if best_key[0] == 0:
             reason = f"{reason} ({-best_key[1]} SKU)"
         return best, reason
+
+    @api.model
+    def _bo_has_bo_link(self, order):
+        if order.x_bo_rental_links and order._bo_links():
+            return True
+        return any(
+            getattr(order, fname, False)
+            for fname in ('x_bo_rental_id', 'x_studio_bo_rental_id', 'bo_rental_id')
+            if fname in order._fields
+        )
+
+    @api.model
+    def _bo_find_odoo_only_order(self, partner, start_dt, return_dt, exclude_ids=()):
+        """Orden real del cliente, sin ningún arriendo BO, cuyo período se superpone al arriendo.
+
+        Se busca antes de crear una orden nueva o de completar o cancelar una de relleno: si Odoo ya
+        registra un arriendo del cliente en esas fechas (cargado o cambiado en Odoo, p. ej. una
+        influencer), se vincula en vez de duplicarlo. Las órdenes que ya tienen otro arriendo BO no cuentan (así un swap no se
+        confunde con la orden anterior).
+        """
+        if not partner or not start_dt:
+            return self.browse()
+        domain = self._bo_rental_base_domain() + [
+            ('partner_id', '=', partner.id),
+            ('state', '!=', 'cancel'),
+            ('rental_start_date', '<=', return_dt or start_dt),
+            ('rental_return_date', '>=', start_dt),
+        ]
+        if exclude_ids:
+            domain.append(('id', 'not in', list(exclude_ids)))
+        cands = self.search(domain, order='rental_start_date asc, id asc').filtered(
+            lambda o: not self._bo_is_btl_order(o)
+            and not self._bo_has_bo_link(o)
+            and self._bo_garment_lines(o)
+        )
+        if not cands:
+            return self.browse()
+        return min(cands, key=lambda o: abs((o.rental_start_date - start_dt).total_seconds()))
 
     @api.model
     def _bo_prev_rental_order(self, partner, before_dt, exclude_id=0):
@@ -466,13 +526,100 @@ class SaleOrderBoRentals(models.Model):
             line_vals['is_rental'] = True
         order.write({'order_line': [(2, line.id) for line in ph_lines] + [(0, 0, line_vals)]})
 
+    def _bo_post_note(self, body, activity_summary=False):
+        """Nota interna de la sincronización y, si se indica, una actividad para revisar la orden."""
+        self.ensure_one()
+        note = Markup('<b>Sync BO (arriendos):</b> ') + body
+        self.message_post(body=note, message_type='comment', subtype_xmlid='mail.mt_note')
+        if activity_summary:
+            try:
+                with self.env.cr.savepoint():
+                    self.activity_schedule(
+                        'mail.mail_activity_data_todo',
+                        summary=activity_summary,
+                        note=note,
+                        user_id=self.user_id.id or self.env.uid,
+                    )
+            except Exception as err:  # la actividad es un aviso: nunca debe frenar la sincronización
+                _logger.warning("No se pudo crear la actividad en %s: %s", self.name, err)
+
+    def _bo_report_real_order(self, rental_id, status, legacy, how, new_link, prev_status, delivered,
+                              skus, start_dt):
+        """Orden real: Odoo manda. No se cambia nada; solo se informan las diferencias con BO."""
+        self.ensure_one()
+        notes = []
+        missing = brm.missing_skus(skus, self._bo_product_codes(self._bo_garment_lines(self)))
+        if missing:
+            notes.append(f"prendas BO que no están en la orden: {', '.join(missing)}")
+        if start_dt and self.rental_start_date:
+            days = abs((self.rental_start_date - start_dt).total_seconds()) / 86400.0
+            if days > brm.DEFAULT_CFG['same_day_days']:
+                notes.append(f"BO informa inicio {start_dt:%d-%m-%Y}; la orden {self.rental_start_date:%d-%m-%Y}")
+        if status in brm.CANCELLED_STATES:
+            notes.append('BO lo informa cancelado; la orden se mantiene (Odoo manda)')
+        if legacy:
+            return notes
+        if brm.needs_cancel_review(prev_status, status, delivered, self._bo_links()):
+            self._bo_post_note(
+                f"BO informa cancelado el arriendo {rental_id} (calce por {how}). La orden no se ha "
+                "entregado y no se canceló automáticamente porque Odoo es la fuente de verdad: revisar "
+                "si corresponde cancelarla.",
+                activity_summary=f"Revisar: arriendo BO {rental_id} cancelado",
+            )
+            notes.append('se dejó una actividad para revisarla')
+        elif new_link:
+            body = f"Arriendo BO {rental_id} vinculado a esta orden (calce por {how}); estado en BO: {status}."
+            if missing:
+                body += f" Prendas BO que no están en la orden: {', '.join(missing)}."
+            body += " La orden no se modificó."
+            self._bo_post_note(body)
+        return notes
+
+    def _bo_apply_placeholder_action(self, rental_id, status, legacy, line_items, current, delivered, qty):
+        """Orden de relleno (sin prendas reales): se completa, queda en presupuesto o se cancela.
+
+        Devuelve (acción, notas); la acción es la de ``brm.decide_for_placeholder``.
+        """
+        self.ensure_one()
+        action = brm.decide_for_placeholder(status, legacy, bool(line_items), current, delivered)
+        notes = []
+        if action == 'fill':
+            notes = self._bo_add_garments(line_items)
+            if self._bo_garment_lines(self):
+                if self.state in ('draft', 'sent'):
+                    self.with_context(default_plan_id=False).action_confirm()
+                return action, notes + ['orden de relleno completada con las prendas BO']
+            # Sin unidad libre para las prendas: queda como relleno, sin reservar una prenda real.
+            action = 'quotation'
+        if action == 'quotation':
+            if self._bo_has_real_placeholder(self):
+                self._bo_reset_placeholder_to_service(
+                    self, qty,
+                    'Se libera la prenda usada como relleno; la orden queda en presupuesto hasta que '
+                    'BO informe las prendas del arriendo.',
+                )
+                return action, notes + ['prenda de relleno liberada; queda en presupuesto']
+            return 'wait', notes + ['orden de relleno en espera de las prendas BO']
+        if action == 'cancel_gap':
+            why = 'anterior a la fecha de la política de BO' if legacy else f"arriendo en estado {status or '?'}"
+            self._bo_cancel_order(self, (
+                f"Orden de relleno (gap) del arriendo BO {rental_id or ''}: {why} y sin orden real en Odoo; "
+                "queda cancelada para trazabilidad."
+            ))
+            return action, ['orden de relleno cancelada (gap)']
+        return action, []
+
     @api.model
     def _bo_complete_orders_from_snapshot(self, snap):
-        """Cuando llega (o cambia) un pedido BO vinculado a un arriendo, completa su orden."""
+        """Cuando llega (o cambia) un pedido BO vinculado a un arriendo, lo anota en su orden.
+
+        Solo agrega la referencia del pedido. Las prendas de una orden de relleno las completa el
+        importador de arriendos (que corre después de los pedidos y antes busca la orden real del
+        arriendo, para no duplicarla). Las órdenes reales no se tocan: Odoo es la fuente de verdad.
+        """
         if not snap or not snap.rental_id:
             return
         orders = self._bo_orders_linked_to_rental(snap.rental_id).filtered(lambda o: o.state != 'cancel')
-        items = snap._bo_items(confident_only=True)
         for order in orders:
             order._bo_link_rental(snap.rental_id, {'orders': [snap.order_code]})
             if not order.x_bo_order_code:
@@ -480,12 +627,6 @@ class SaleOrderBoRentals(models.Model):
                 if 'bo_order_ref' in order._fields:
                     vals['bo_order_ref'] = snap.order_code
                 order.write(vals)
-            if items and not self._bo_order_delivered(order):
-                order._bo_add_garments(items)
-                status = (order._bo_links().get(snap.rental_id) or {}).get('status', '')
-                if order.state in ('draft', 'sent') and status in brm.CONFIRMABLE_STATES \
-                        and self._bo_garment_lines(order):
-                    order.with_context(default_plan_id=False).action_confirm()
 
     # ------------------------------------------------------------------
     # Reparación de órdenes con prenda real usada como relleno
@@ -494,12 +635,15 @@ class SaleOrderBoRentals(models.Model):
         """Re-vincula los arriendos a su orden real y cancela las órdenes de relleno.
 
         Aplica a las órdenes seleccionadas (o, si no hay selección, a todas) que solo tienen
-        líneas de relleno ("Arriendo BO (N prendas)" o el servicio de relleno):
-          * si existe la orden real del arriendo -> se le pasa el ID y la de relleno se cancela;
+        líneas de relleno ("Arriendo BO (N prendas)" o el servicio de relleno). Las órdenes con
+        prendas reales nunca se tocan (Odoo es la fuente de verdad):
+          * si existe la orden real del arriendo -> se le vincula el arriendo (sin cambiarla) y la
+            de relleno se cancela;
+          * si el arriendo es anterior a la política de BO, está cancelado o terminado -> se
+            cancela (orden gap);
           * si el arriendo está vigente y BO ya trae sus prendas -> se completa con las prendas;
-          * si el arriendo está vigente sin prendas -> se cancela, vuelve a presupuesto y se
-            reemplaza la prenda usada como relleno por el servicio de relleno;
-          * si el arriendo ya terminó y no hay orden real -> se cancela (orden gap).
+          * si está vigente sin prendas (o vencido) -> se cancela, vuelve a presupuesto y se
+            reemplaza la prenda usada como relleno por el servicio de relleno.
         """
         SaleOrder = self.env['sale.order']
         Snapshot = self.env['oulalab.bo.order.snapshot']
@@ -516,10 +660,14 @@ class SaleOrderBoRentals(models.Model):
         )
         stats = defaultdict(int)
         details = []
+        now = fields.Datetime.now()
         for order in orders:
             rid = order.x_bo_rental_id
-            status = ((order._bo_links().get(rid) or {}).get('status')
-                      or (order.x_bo_sync_status or '').split('|')[0] or '').lower()
+            entry = order._bo_links().get(rid) or {}
+            status = (entry.get('status') or (order.x_bo_sync_status or '').split('|')[0] or '').lower()
+            start_dt = fields.Datetime.to_datetime(entry.get('start')) or order.rental_start_date
+            return_dt = fields.Datetime.to_datetime(entry.get('return')) or order.rental_return_date
+            legacy = SaleOrder._bo_is_legacy_rental(start_dt)
             snaps = Snapshot.get_for_rental(rid)
             match_items = snaps._bo_items()
             line_items = snaps._bo_items(confident_only=True)
@@ -527,43 +675,53 @@ class SaleOrderBoRentals(models.Model):
             qty = int(sum(ph_lines.mapped('product_uom_qty'))) or 1
             contract = getattr(order, 'x_studio_suscripcion_id', False) \
                 or SaleOrder._find_oulaplan_contract(partner=order.partner_id)
-            cfg = SaleOrder._bo_plan_cfg(contract)
+            cfg = SaleOrder._bo_matching_cfg(contract, legacy)
             real, why = SaleOrder._bo_find_order_for_rental(
-                order.partner_id, order.rental_start_date,
+                order.partner_id, start_dt,
                 [i['sku'] for i in match_items], qty, cfg, exclude_ids=[order.id],
             )
+            by_period = False
+            if not real and not legacy:
+                real = SaleOrder._bo_find_odoo_only_order(order.partner_id, start_dt, return_dt, exclude_ids=[order.id])
+                why, by_period = (brm.MATCH_REASONS[3], True) if real else ('', False)
             if real:
+                if by_period:
+                    real._bo_post_note(
+                        f"Arriendo BO {rid or ''} vinculado a esta orden desde la orden de relleno {order.name} "
+                        f"({why}): revisar que corresponda. La orden no se modificó."
+                    )
                 if rid:
                     real._bo_link_rental(rid, {
                         'status': status, 'prendas': qty, 'orders': snaps.mapped('order_code'),
+                        'start': fields.Datetime.to_string(start_dt) if start_dt else '',
+                        'return': fields.Datetime.to_string(return_dt) if return_dt else '',
                     })
                     order._bo_unlink_rental(rid)
                 SaleOrder._bo_cancel_order(order, f"Duplicado: el arriendo BO {rid or ''} corresponde a {real.name} ({why}).")
                 stats['merged'] += 1
                 details.append(f"{order.name} -> {real.name}")
                 continue
-            if status in brm.ACTIVE_STATES and line_items and not SaleOrder._bo_order_delivered(order):
-                order._bo_add_garments(line_items)
+            action, _notes = order._bo_apply_placeholder_action(
+                rid, status, legacy, line_items, brm.is_current(return_dt, now),
+                SaleOrder._bo_order_delivered(order), qty,
+            )
+            if action == 'fill':
                 stats['completed'] += 1
                 details.append(f"{order.name}: completada con prendas BO")
-                continue
-            if status in brm.ACTIVE_STATES:
-                SaleOrder._bo_reset_placeholder_to_service(
-                    order, qty,
-                    'Se libera la prenda usada como relleno; la orden queda en presupuesto hasta que BO '
-                    'informe las prendas del arriendo.',
-                )
+            elif action == 'quotation':
                 stats['draft'] += 1
                 details.append(f"{order.name}: a presupuesto (arriendo vigente sin prendas)")
-                continue
-            SaleOrder._bo_cancel_order(order, f"Orden de relleno (gap): el arriendo BO {rid or ''} ya terminó y no "
-                                              f"tiene orden real en Odoo; queda cancelada para trazabilidad.")
-            stats['gap'] += 1
-            details.append(f"{order.name}: cancelada (gap)")
+            elif action == 'cancel_gap':
+                stats['gap'] += 1
+                details.append(f"{order.name}: cancelada (gap{', anterior a la política' if legacy else ''})")
+            else:
+                stats['kept'] += 1
+                details.append(f"{order.name}: sin cambios")
 
         summary = (
             f"Revisadas: {len(orders)} | Duplicadas canceladas: {stats['merged']} | "
-            f"Completadas: {stats['completed']} | A presupuesto: {stats['draft']} | Gap canceladas: {stats['gap']}"
+            f"Completadas: {stats['completed']} | A presupuesto: {stats['draft']} | Gap canceladas: {stats['gap']} | "
+            f"Sin cambios: {stats['kept']}"
         )
         if details:
             summary += "\n" + "\n".join(details[:40])

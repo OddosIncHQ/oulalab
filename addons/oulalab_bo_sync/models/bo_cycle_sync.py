@@ -422,6 +422,34 @@ class OulalabBoCycleSync(models.AbstractModel):
         return best
 
     @api.model
+    def _odoo_order_covering_slot(self, SaleOrder, subscription, slot, used_ids):
+        """Orden real de Odoo del cliente que empieza en la ventana del bloque.
+
+        Odoo es la fuente de verdad de los arriendos: una orden real (no cancelada, no BTL, con
+        prendas) cuenta aunque no esté ligada a la suscripción ni a un arriendo BO, siempre que
+        no sea de otra suscripción. No se le escribe nada: solo evita crear un "beneficio no
+        usado" donde Odoo muestra que sí se usó.
+        """
+        domain = SaleOrder._bo_rental_base_domain() + [
+            ('partner_id', '=', subscription.partner_id.id),
+            ('state', '!=', 'cancel'),
+            ('rental_start_date', '>=', datetime.combine(slot['match_min'], time.min)),
+            ('rental_start_date', '<=', datetime.combine(slot['match_max'], time.max)),
+        ]
+        if used_ids:
+            domain.append(('id', 'not in', list(used_ids)))
+        if 'x_studio_suscripcion_id' in SaleOrder._fields:
+            f_sub = SaleOrder._fields['x_studio_suscripcion_id']
+            sub_val = subscription.id if f_sub.type == 'many2one' else subscription.name
+            domain += ['|', ('x_studio_suscripcion_id', '=', False), ('x_studio_suscripcion_id', '=', sub_val)]
+        for order in SaleOrder.search(domain, order='rental_start_date asc, id asc'):
+            if self._order_cycle(order) in self.EXCLUDED_CYCLES or SaleOrder._bo_is_btl_order(order):
+                continue
+            if SaleOrder._bo_garment_lines(order):
+                return order
+        return SaleOrder.browse()
+
+    @api.model
     def _find_real_rental_for_slot(self, rental_rows, used_rentals, slot):
         """Casa un rental REAL (fechas reales) con el bloque de malla.
         A3: filas sin id no se reutilizan (se marcan por índice)."""
@@ -485,7 +513,10 @@ class OulalabBoCycleSync(models.AbstractModel):
 
             if existing:
                 used_order_ids.add(existing.id)
-                upd = self._build_slot_write(SaleOrder, slot, prev_order, real_row, subscription, existing)
+                # Odoo es la fuente de verdad: a una orden existente solo se le marca la malla. Sus
+                # fechas reales no se reemplazan por las de BO y el arriendo BO lo vincula el
+                # importador de rentals (con calce por ID, prendas y ciclo), no la cercanía de fechas.
+                upd = self._build_slot_write(SaleOrder, slot, prev_order, None, subscription, existing)
                 if upd:
                     existing.write(upd)
                 if real_key:
@@ -519,8 +550,23 @@ class OulalabBoCycleSync(models.AbstractModel):
                         by_rental.write(upd)
                     stats['kept'] += 1
                     prev_order = last_active = by_rental
+                    continue
+                covering = self._odoo_order_covering_slot(SaleOrder, subscription, slot, used_order_ids)
+                if covering:
+                    used_order_ids.add(covering.id)
+                    stats['covered_in_odoo'] += 1
+                    prev_order = last_active = covering
                 else:
                     stats['real_pending_rental_sync'] += 1
+                continue
+
+            # Beneficio expirado sin arriendo en BO: si Odoo tiene una orden real del cliente en esa
+            # ventana (creada o cambiada en Odoo, p. ej. una influencer), el beneficio sí se usó.
+            covering = self._odoo_order_covering_slot(SaleOrder, subscription, slot, used_order_ids)
+            if covering:
+                used_order_ids.add(covering.id)
+                stats['covered_in_odoo'] += 1
+                prev_order = last_active = covering
                 continue
 
             vals = self._build_slot_create(SaleOrder, slot, prev_order, real_row,
@@ -541,7 +587,8 @@ class OulalabBoCycleSync(models.AbstractModel):
         upd = {}
         # Malla teórica (siempre refrescamos el rango calculado).
         self._write_malla_range(upd, SaleOrder, slot)
-        # Fechas REALES desde el rental (nunca sintéticas) — "las fechas deben ser las reales".
+        # Fechas REALES desde el rental solo para órdenes que crea la malla. A las órdenes
+        # existentes se les pasa real_row=None: Odoo es la fuente de verdad de sus fechas.
         if real_row:
             self._write_real_dates(upd, SaleOrder, real_row)
         # Ciclo: solo si aún no está puesto (no pisar curaduría manual).

@@ -41,6 +41,7 @@ Auditoría Cross-Sistema (Odoo / BO / SII / Mercado Pago).
         'data/ir_cron_data.xml',
         'data/rental_fee_products_data.xml',
         'data/bo_rental_repair_action.xml',
+        'data/bo_sync_params.xml',
         'views/oulalab_bo_mapping_views.xml',
         'views/oulalab_bo_outbound_views.xml',
         'views/oulalab_bo_staging_views.xml',

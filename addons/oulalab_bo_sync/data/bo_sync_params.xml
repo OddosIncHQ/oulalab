@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo noupdate="1">
+    <!-- Desde esta fecha BO aplica las reglas de los planes (ventana de swap día 5-20, prendas por
+         entrega). Para arriendos anteriores, Odoo es la fuente de verdad: la sincronización solo los
+         vincula a órdenes existentes y nunca crea órdenes. Formato AAAA-MM-DD. -->
+    <record id="param_bo_policy_start_date" model="ir.config_parameter">
+        <field name="key">oulalab_bo_sync.bo_policy_start_date</field>
+        <field name="value">2026-10-01</field>
+    </record>
+</odoo>

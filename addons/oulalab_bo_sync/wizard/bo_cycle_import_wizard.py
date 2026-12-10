@@ -279,7 +279,9 @@ class OulalabBoCycleImportWizard(models.TransientModel):
             f"Procesadas: {summary.get('subs', 0)} | Canje: {summary.get('canje', 0)}\n"
             f"Omitidas prueba: {summary.get('skip_test', 0)} | sin pago válido: {summary.get('skip_no_payment', 0)}\n"
             f"Órdenes mantenidas: {summary.get('kept', 0)}\n"
-            f"Rental real sin orden (la crea el importador de rentals): {summary.get('real_pending_rental_sync', 0)}\n"
+            f"Cubiertas por una orden de Odoo sin vínculo BO (Odoo manda): {summary.get('covered_in_odoo', 0)}\n"
+            f"Rental BO sin orden en Odoo (la crea el importador si está vigente; si no, revisar): "
+            f"{summary.get('real_pending_rental_sync', 0)}\n"
             f"Creadas beneficio no usado (canceladas): {summary.get('created_unused', 0)}\n"
             f"Beneficios vigentes pendientes: {summary.get('open_pending', 0)}\n"
         )
