@@ -296,6 +296,24 @@ class OulalabBoCycleSync(models.AbstractModel):
         return {'kind': 'other', 'ext_ref': ref, 'mp_payment_id': ''}
 
     @api.model
+    def _payment_is_real(self, row):
+        """Un pago cuenta como real para anclar la malla solo si su monto es > 0.
+
+        Los checkouts abandonados/superseded quedan en BO marcados 'paid' pero con
+        Monto 0 (abandoned -> paid, superseded_by_newer_checkout). Sin este filtro
+        inflan la malla con bloques fantasma (Orden Inicial + Swap de más).
+        Si el monto viene vacío (orígenes sintéticos que no lo informan), no se
+        descarta.
+        """
+        amt_raw = row.get('amount')
+        if amt_raw in (None, ''):
+            return True
+        try:
+            return float(str(amt_raw).replace('.', '').replace(',', '.')) > 0
+        except (TypeError, ValueError):
+            return True
+
+    @api.model
     def _first_paid_date(self, payment_rows, partner=False):
         """D1/D2: fecha del primer pago 'paid' de la suscripción.
         Devuelve (fecha, info) o (None, info).
@@ -316,6 +334,8 @@ class OulalabBoCycleSync(models.AbstractModel):
         for r in rows:
             if self._is_test_plan(r.get('plan')):
                 info['test_plan'] = True
+                continue
+            if not self._payment_is_real(r):
                 continue
             state = (r.get('state') or '').strip().lower()
             if state in self.PAID_STATES:
@@ -714,6 +734,7 @@ class OulalabBoCycleSync(models.AbstractModel):
                     for r in pays
                     if (r.get('state') or '').lower() in self.PAID_STATES
                     and not self._is_test_plan(r.get('plan'))
+                    and self._payment_is_real(r)
                     and self._parse_date(r.get('pay_date'))
                 })
 
