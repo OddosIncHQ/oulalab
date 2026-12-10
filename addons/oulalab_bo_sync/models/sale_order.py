@@ -1059,6 +1059,22 @@ class SaleOrder(models.Model):
         if not order_code and not internal_id:
             return 'skipped', self.browse(), 'Fila de pedido sin Código ni ID interno.'
 
+        # Checkout abandonado / superseded: pedido ni pagado ni despachado.
+        # BO deja estos como 'pending' tras ser supersedidos por un checkout más
+        # reciente (abandoned_reason: superseded_by_newer_checkout), con frecuencia
+        # en Total $0. Crearlos genera arriendos fantasma. Si el pago fue
+        # capturado/autorizado/reembolsado, o el pedido ya se despachó, es real y
+        # se procesa normalmente; si más tarde se concreta, un sync posterior lo crea.
+        REAL_PAY = ('captured', 'paid', 'authorized', 'partially_captured',
+                    'refunded', 'partially_refunded')
+        REAL_FULFILL = ('fulfilled', 'partially_fulfilled', 'shipped', 'delivered')
+        if pay_status not in REAL_PAY and fulfill_status not in REAL_FULFILL:
+            return 'skipped', self.browse(), (
+                f"Pedido omitido: checkout no consumado / abandonado "
+                f"({order_code or internal_id} | Estado: {status_raw or 'N/A'} | "
+                f"Pago: {pay_status or 'N/A'} | Despacho: {fulfill_status or 'N/A'})."
+            )
+
         Partner = self.env['res.partner']
         partner = Partner._find_bo_partner(email=email, name=client_name)
         if not partner and not dry_run:
