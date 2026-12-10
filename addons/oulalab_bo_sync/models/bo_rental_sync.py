@@ -603,8 +603,8 @@ class SaleOrderBoRentals(models.Model):
         if action == 'cancel_gap':
             why = 'anterior a la fecha de la política de BO' if legacy else f"arriendo en estado {status or '?'}"
             self._bo_cancel_order(self, (
-                f"Orden de relleno (gap) del arriendo BO {rental_id or ''}: {why} y sin orden real en Odoo; "
-                "queda cancelada para trazabilidad."
+                f"Orden de relleno (gap) del arriendo BO {rental_id or ''}: {why} y no se encontró su orden "
+                "real en Odoo; queda cancelada para trazabilidad."
             ))
             return action, ['orden de relleno cancelada (gap)']
         return action, []
