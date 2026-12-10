@@ -157,6 +157,47 @@ class ResPartner(models.Model):
         return self.browse()
 
     @api.model
+    def _bo_identity_siblings(self, partner):
+        """Otros contactos que son la misma persona que `partner` (mismo RUT o
+        mismo nombre+apellido), para consolidar datos repartidos por duplicados
+        de email. Solo lectura; no fusiona. Devuelve un recordset sin `partner`.
+
+        Se usa para sanar casos ya existentes: un pedido ligado al contacto sin
+        contrato puede así encontrar el contrato en el contacto hermano con RUT.
+        """
+        if not partner:
+            return self.browse()
+        sibs = self.browse()
+        # Por RUT (fuerte).
+        vat_clean = re.sub(r'[.\s]', '', (partner.vat or '')).strip().upper()
+        if vat_clean:
+            compact = vat_clean[2:] if vat_clean.startswith('CL') else vat_clean
+            if compact:
+                sibs |= self.search([
+                    ('id', '!=', partner.id),
+                    '|', '|',
+                    ('vat', '=ilike', vat_clean),
+                    ('vat', '=ilike', compact),
+                    ('vat', '=ilike', 'CL%s' % compact),
+                ])
+        # Por nombre (bidireccional, >=2 tokens compartidos).
+        target = normalize_text(partner.name or '')
+        tokens = [t for t in target.split(' ') if len(t) >= 2]
+        if tokens:
+            inc_set = set(tokens)
+            for cand in self.search(
+                [('id', '!=', partner.id), ('name', 'ilike', tokens[0]), ('is_company', '=', False)],
+                limit=60,
+            ):
+                cand_norm = normalize_text(cand.name)
+                cand_set = {t for t in cand_norm.split(' ') if len(t) >= 2}
+                if (cand_norm == target
+                        or all(t in cand_set for t in tokens)
+                        or (len(cand_set) >= 2 and cand_set <= inc_set)):
+                    sibs |= cand
+        return sibs
+
+    @api.model
     def _filter_existing_fields(self, vals):
         return {k: v for k, v in vals.items() if k in self._fields}
 
