@@ -2,7 +2,21 @@ from datetime import datetime, timedelta
 import re
 from markupsafe import Markup
 from odoo import api, fields, models
-from .res_partner import parse_bo_iso_datetime
+from .res_partner import parse_bo_iso_datetime, normalize_text
+
+
+# Estados BO que indican un pedido consumado (para elegir el representante al
+# deduplicar pedidos repetidos del mismo cliente).
+BO_REAL_PAY_STATES = (
+    'captured', 'paid', 'authorized', 'partially_captured', 'refunded', 'partially_refunded',
+)
+BO_REAL_FULFILL_STATES = (
+    'fulfilled', 'partially_fulfilled', 'shipped', 'delivered',
+)
+# Ventana (días) dentro de la cual pedidos del mismo cliente se consideran el
+# mismo pedido (reintentos del día + hasta N días), sin colapsar el pedido del
+# siguiente ciclo/swap.
+BO_ORDER_DEDUP_WINDOW_DAYS = 5
 
 
 SPANISH_MONTHS = {
@@ -915,6 +929,113 @@ class SaleOrder(models.Model):
         return 'created', existing, (
             f"Orden {existing.name if existing else 'Alquiler'} creada ({email} | Contrato: {active_sub.name if active_sub else 'N/A'} | {ciclo})"
         )
+
+    # -------------------------------------------------------------------------
+    # Dedupe de pedidos BO repetidos del mismo cliente (pre-pass de importación)
+    # -------------------------------------------------------------------------
+    @api.model
+    def _dedup_bo_order_rows(self, indexed_rows, window_days=BO_ORDER_DEDUP_WINDOW_DAYS):
+        """Colapsa pedidos BO duplicados del mismo cliente.
+
+        BO registra varios pedidos el mismo día (reintentos / checkouts
+        sucesivos). Regla, según lo pedido:
+          - Se consideran EL MISMO pedido los del mismo cliente con el MISMO
+            carrito (idéntico conjunto de SKUs) dentro de `window_days` días; de
+            cada grupo se conserva solo el representante.
+          - Un carrito DISTINTO (aunque comparta alguna prenda, o sea el mismo
+            día) NO se fusiona: es otro swap/ciclo de la malla. Así no se asume el
+            pedido del siguiente ciclo/swap como el mismo.
+          - Pedidos sin SKUs no se deduplican (no hay evidencia de que sean el
+            mismo pedido).
+        El representante es el que refleja el estado real: primero el CONSUMADO
+        (pago/despacho real), luego el más reciente y de mayor total.
+
+        `indexed_rows` es una lista de tuplas (idx, row). Devuelve
+        (conservadas, n_descartadas, detalle) donde detalle es una lista de
+        (idx_descartada, idx_conservada, motivo). Filas sin fecha válida no se
+        tocan.
+        """
+        def _dt(row):
+            parsed, _h = parse_bo_iso_datetime(_pick(row, ['Fecha de creación']))
+            return parsed or None
+
+        def _cust_key(row):
+            email = (_pick(row, ['Email del cliente']) or '').strip().lower()
+            if email:
+                return ('e', email)
+            return ('n', normalize_text(_pick(row, ['Nombre del cliente'])))
+
+        def _skus(row):
+            raw = _pick(row, ['SKUs de ítems']) or ''
+            return frozenset(s.strip().upper() for s in raw.split(';') if s.strip())
+
+        def _consummated(row):
+            pay = (_pick(row, ['Estado de pago']) or '').lower()
+            ful = (_pick(row, ['Estado de despacho']) or '').lower()
+            return pay in BO_REAL_PAY_STATES or ful in BO_REAL_FULFILL_STATES
+
+        def _total(row):
+            raw = _pick(row, ['Total CLP']) or '0'
+            try:
+                return float(str(raw).replace('.', '').replace(',', '.'))
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _rank(item):
+            # Representante = el que refleja el estado real/actual del pedido.
+            # Prioriza CONSUMADO (pago/despacho real) sobre un reintento pending
+            # posterior; a igualdad, el más reciente y de mayor total.
+            idx, row = item
+            return (1 if _consummated(row) else 0, _dt(row) or datetime.min, _total(row), idx)
+
+        # Agrupar por (cliente, carrito idéntico). Carrito distinto o sin SKUs no
+        # entra al mismo grupo -> no se fusionan swaps/ciclos distintos.
+        by_key = {}
+        kept = []
+        for idx, row in indexed_rows:
+            if _dt(row) is None:
+                kept.append((idx, row))  # sin fecha: no se deduplica
+                continue
+            skus = _skus(row)
+            if not skus:
+                kept.append((idx, row))  # sin SKUs: no se deduplica
+                continue
+            by_key.setdefault((_cust_key(row), skus), []).append((idx, row))
+
+        dropped = 0
+        detail = []
+        window = timedelta(days=window_days)
+
+        for _key, items in by_key.items():
+            items.sort(key=lambda it: _dt(it[1]))
+            # Sub-cluster por ventana: un pedido se une si está dentro de
+            # `window_days` del ancla del sub-grupo; si no, abre otro (p. ej. el
+            # mismo carrito re-arrendado en otro ciclo, a más de N días).
+            subs = []  # [{'anchor': dt, 'members': [item, ...]}]
+            for it in items:
+                placed = False
+                for sub in subs:
+                    if (_dt(it[1]) - sub['anchor']) <= window:
+                        sub['members'].append(it)
+                        placed = True
+                        break
+                if not placed:
+                    subs.append({'anchor': _dt(it[1]), 'members': [it]})
+
+            for sub in subs:
+                members = sub['members']
+                if len(members) > 1:
+                    members.sort(key=_rank)
+                    winner = members[-1]
+                    for loser in members[:-1]:
+                        dropped += 1
+                        detail.append((loser[0], winner[0], 'mismo pedido (carrito idéntico)'))
+                    kept.append(winner)
+                else:
+                    kept.append(members[0])
+
+        kept.sort(key=lambda x: x[0])
+        return kept, dropped, detail
 
     # -------------------------------------------------------------------------
     # 5. DETALLE DE PEDIDOS / ÍTEMS (orders-*.csv -> Líneas unitarias en RO / STKOUT)

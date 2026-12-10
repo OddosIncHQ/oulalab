@@ -430,6 +430,14 @@ class OulalabBoImportWizard(models.TransientModel):
         indexed_rows, skipped_cancelled, skipped_test, skipped_no_plan = self._filter_bo_order_rows(
             resolved_type, indexed_rows
         )
+        # Dedupe de pedidos BO repetidos del mismo cliente (mismo día / <=5 días
+        # con mismos ítems), conservando el más actualizado y sin colapsar el
+        # pedido del siguiente ciclo/swap. Solo aplica a 'orders'.
+        skipped_dup_orders = 0
+        if resolved_type == 'orders':
+            indexed_rows, skipped_dup_orders, _dup_order_detail = (
+                self.env['sale.order']._dedup_bo_order_rows(indexed_rows)
+            )
         if not indexed_rows:
             raise UserError(
                 f"No quedaron filas válidas para importar después del filtro "
@@ -470,6 +478,8 @@ class OulalabBoImportWizard(models.TransientModel):
             filter_parts.append(
                 f"Canceladas BO: {skipped_cancelled}, Pruebas/internos: {skipped_test}, Sin OULAPLAN (no BTL): {skipped_no_plan}"
             )
+        if skipped_dup_orders:
+            filter_parts.append(f"Pedidos duplicados del mismo cliente omitidos (día/<=5d): {skipped_dup_orders}")
         filter_note = f" | Filtro BO aplicado -> {' | '.join(filter_parts)}" if filter_parts else ''
 
         if self.execution_mode == 'review':
