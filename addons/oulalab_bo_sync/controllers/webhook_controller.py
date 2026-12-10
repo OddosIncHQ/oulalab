@@ -118,7 +118,8 @@ class OulalabBoWebhookController(http.Controller):
                 res_model = 'sale.order'
             elif event_type in ('order.created', 'order.updated'):
                 action, rec, msg = env['sale.order'].upsert_from_bo_order(data)
-                res_model = 'sale.order'
+                # Pedidos de suscripción quedan como referencia (oulalab.bo.order.snapshot).
+                res_model = rec._name if rec else 'sale.order'
             elif event_type in ('rental.created', 'rental.updated'):
                 action, rec, msg = env['sale.order'].upsert_from_bo_rental(data)
                 res_model = 'sale.order'

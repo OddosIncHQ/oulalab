@@ -1,6 +1,6 @@
 {
     'name': 'OulaLab BackOffice CSV & Webhook Sync',
-    'version': '19.0.16.6.5',
+    'version': '19.0.16.7.0',
     'category': 'Sales/CRM',
     'summary': 'Sincronización BO OulaLab <-> Odoo 19 con Staging, Operaciones TCN/BTL, Mapa de Rutas, Consola QR Móvil, Investor Dashboard y Auditoría Cross-Sistema',
     'description': '''
@@ -40,6 +40,7 @@ Auditoría Cross-Sistema (Odoo / BO / SII / Mercado Pago).
         'data/oulalab_bo_mapping_data.xml',
         'data/ir_cron_data.xml',
         'data/rental_fee_products_data.xml',
+        'data/bo_rental_repair_action.xml',
         'views/oulalab_bo_mapping_views.xml',
         'views/oulalab_bo_outbound_views.xml',
         'views/oulalab_bo_staging_views.xml',

@@ -5,6 +5,7 @@ from . import crm_lead
 from . import appointment_calendar
 from . import product_catalog
 from . import sale_order
+from . import bo_rental_sync
 from . import oulalab_bo_outbound
 from . import oulalab_bo_staging
 from . import account_move

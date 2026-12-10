@@ -133,6 +133,7 @@ class OulalabBoStagingBatch(models.Model):
         for idx_apply, line in enumerate(approved, start=1):
             row = json.loads(line.raw_payload_json or '{}')
             eff_type = line.effective_entity_type or self.entity_type
+            rec = None
             try:
                 with self.env.cr.savepoint():
                     if self.only_update_existing:
@@ -173,9 +174,12 @@ class OulalabBoStagingBatch(models.Model):
                 else:
                     skipped += 1
 
+                # El registro aplicado puede ser de otro modelo (p. ej. pedidos BO de suscripción
+                # se guardan en oulalab.bo.order.snapshot).
+                applied_model = rec._name if rec else line.target_res_model
                 line.write({
                     'review_decision': 'applied' if action in ('created', 'updated', 'skipped') else 'pending',
-                    'applied_res_model': line.target_res_model,
+                    'applied_res_model': applied_model,
                     'applied_res_id': rec_id,
                     'apply_result_message': msg,
                 })
@@ -183,7 +187,7 @@ class OulalabBoStagingBatch(models.Model):
                     'row_number': line.row_number,
                     'external_key': line.external_key,
                     'action': action,
-                    'res_model': line.target_res_model,
+                    'res_model': applied_model,
                     'res_id': rec_id,
                     'message': msg,
                 }))
@@ -431,6 +435,13 @@ class OulalabBoStagingLine(models.Model):
             skus = [s.strip() for s in skus_raw.split(';') if s.strip()]
             names = [n.strip() for n in names_raw.split(';') if n.strip()]
             is_btl = any('-btl-' in s.lower() for s in skus) or 'btl' in channel.lower()
+            if resolved_type == 'orders' and not is_btl and not any(
+                str(k).lstrip('﻿').strip().lower() == 'arriendo vinculado' for k in row.keys() if k
+            ):
+                warnings.append(
+                    "El archivo de pedidos no trae la columna 'Arriendo vinculado': los arriendos no podrán "
+                    "completarse con sus prendas (revisar la exportación de BO)."
+                )
 
             resolved_prods = []
             premium_in_order = 0

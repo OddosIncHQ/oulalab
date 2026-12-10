@@ -502,16 +502,33 @@ class OulalabBoCycleSync(models.AbstractModel):
                 stats['open_pending'] += 1
                 continue
 
+            if real_row:
+                # Regla dic-2026: las órdenes reales de arriendo SOLO las crea el importador de
+                # rentals (upsert_from_bo_rental). La malla no crea órdenes 'BO-REAL': si el
+                # importador ya la creó (cualquier suscripción/fecha), solo se le marca la malla.
+                rid = (real_row.get('rental_id') or '').strip()
+                by_rental = SaleOrder._bo_orders_linked_to_rental(rid).filtered(
+                    lambda o: o.state != 'cancel' and o.id not in used_order_ids
+                )[:1] if rid else SaleOrder.browse()
+                if real_key:
+                    used_rentals.add(real_key)
+                if by_rental:
+                    used_order_ids.add(by_rental.id)
+                    upd = self._build_slot_write(SaleOrder, slot, prev_order, None, subscription, by_rental)
+                    if upd:
+                        by_rental.write(upd)
+                    stats['kept'] += 1
+                    prev_order = last_active = by_rental
+                else:
+                    stats['real_pending_rental_sync'] += 1
+                continue
+
             vals = self._build_slot_create(SaleOrder, slot, prev_order, real_row,
                                            subscription, tcn_tmpl, start_dt, end_dt)
             order = SaleOrder.create(vals)
-            if real_key:
-                used_rentals.add(real_key)
-                stats['created_real'] += 1
-            else:
-                # Beneficio no usado (expirado): se registra cancelada para trazabilidad.
-                order.with_context(disable_cancel_warning=True).action_cancel()
-                stats['created_unused'] += 1
+            # Beneficio no usado (expirado): orden "gap" que se registra cancelada para trazabilidad.
+            order.with_context(disable_cancel_warning=True).action_cancel()
+            stats['created_unused'] += 1
             prev_order = order
             if order.state != 'cancel':
                 last_active = order
