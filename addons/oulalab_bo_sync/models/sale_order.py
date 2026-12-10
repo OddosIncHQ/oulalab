@@ -140,6 +140,34 @@ class SaleOrder(models.Model):
             if sub:
                 return sub
 
+            # Sanar duplicados: si el partner del pedido no tiene contrato, buscar
+            # el contrato en contactos de la MISMA identidad (mismo RUT o nombre),
+            # p. ej. cuando el cliente cambió de email y el contrato quedó en el
+            # contacto anterior (caso Magdalena Rodriguez: pedido en 2297 sin
+            # contrato, OULAPLAN en 734).
+            siblings = partner._bo_identity_siblings(partner)
+            if siblings:
+                sub = self.search(
+                    base_dom + [
+                        ('partner_id', 'in', siblings.ids),
+                        ('subscription_state', 'in', ('3_progress', '4_paused', '2_renewal')),
+                    ],
+                    order='id desc',
+                    limit=1,
+                )
+                if sub:
+                    return sub
+                sub = self.search(
+                    base_dom + [
+                        ('partner_id', 'in', siblings.ids),
+                        ('state', '=', 'sale'),
+                    ],
+                    order='id desc',
+                    limit=1,
+                )
+                if sub:
+                    return sub
+
         return self.browse()
 
     def _resolve_rental_order_name(self, active_sub=None, channel='subscription'):
