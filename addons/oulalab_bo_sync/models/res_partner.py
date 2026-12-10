@@ -79,7 +79,33 @@ class ResPartner(models.Model):
         return '', '', fallback
 
     @api.model
-    def _find_bo_partner(self, email=None, phone=None, name=None):
+    def _find_bo_partner(self, email=None, phone=None, name=None, vat=None):
+        """Localiza el contacto BO existente para evitar duplicarlo.
+
+        Orden de match, del más fuerte al más débil:
+          0. RUT (vat): si el cliente actualizó su email, un registro con el
+             mismo RUT reutiliza su contacto en vez de crear uno nuevo.
+          1. email (email_normalized / email / x_studio_bo_client_email).
+          2. teléfono (últimos 8 dígitos).
+          3. nombre: exacto; luego subconjunto de tokens en cualquier dirección
+             ("Magdalena Rodriguez" <-> "Magdalena Rodriguez Garces"), de modo
+             que un email distinto del mismo cliente no genere un duplicado.
+        Devuelve un recordset vacío si no hay coincidencia.
+        """
+        # 0. RUT (identidad fuerte). Normaliza "76.123.456-7" / "CL761234567".
+        vat_clean = re.sub(r'[.\s]', '', (vat or '')).strip().upper()
+        if vat_clean:
+            compact = vat_clean[2:] if vat_clean.startswith('CL') else vat_clean
+            if compact:
+                partner = self.search([
+                    '|', '|',
+                    ('vat', '=ilike', vat_clean),
+                    ('vat', '=ilike', compact),
+                    ('vat', '=ilike', 'CL%s' % compact),
+                ], limit=1)
+                if partner:
+                    return partner
+
         email_clean = (email or '').strip().lower()
         if email_clean:
             partner = self.search(
@@ -108,9 +134,19 @@ class ResPartner(models.Model):
             tokens = [t for t in target_norm.split(' ') if len(t) >= 2]
             if tokens:
                 candidates = self.search([('name', 'ilike', tokens[0]), ('is_company', '=', False)], limit=40)
+                inc_set = set(tokens)
                 for cand in candidates:
                     cand_norm = normalize_text(cand.name)
-                    if cand_norm == target_norm or all(tok in cand_norm.split(' ') for tok in tokens):
+                    cand_set = {t for t in cand_norm.split(' ') if len(t) >= 2}
+                    # Mismo contacto si: los nombres son idénticos; el nombre
+                    # entrante es subconjunto del candidato (comportamiento previo);
+                    # o el nombre del candidato (>=2 tokens: nombre + apellido) es
+                    # subconjunto del entrante. Este último caso evita duplicar a
+                    # quien cambió de email: "Magdalena Rodriguez" (existente) vs
+                    # "Magdalena Rodriguez Garces" (registro nuevo con otro correo).
+                    if (cand_norm == target_norm
+                            or all(tok in cand_set for tok in tokens)
+                            or (len(cand_set) >= 2 and cand_set <= inc_set)):
                         return cand
                 if 'x_studio_bo_client_name' in self._fields:
                     bo_cands = self.search([('x_studio_bo_client_name', 'ilike', tokens[0])], limit=40)
