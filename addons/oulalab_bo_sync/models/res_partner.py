@@ -79,12 +79,29 @@ class ResPartner(models.Model):
         return '', '', fallback
 
     @api.model
+    def _is_personal_rut(self, vat):
+        """True solo para RUT de persona natural (cuerpo < 50.000.000).
+
+        Un RUT de empresa (>=50M) NO identifica a una persona: dos contactos que
+        trabajan en la misma empresa comparten ese RUT (p. ej. Olga y Margarita
+        con el RUT de su empleador) y no deben tratarse como la misma persona.
+        """
+        raw = re.sub(r'[^0-9kK]', '', (vat or '').upper())
+        body = raw[:-1] if len(raw) > 1 else raw  # quitar dígito verificador
+        body = re.sub(r'\D', '', body)
+        try:
+            return bool(body) and int(body) < 50_000_000
+        except ValueError:
+            return False
+
+    @api.model
     def _find_bo_partner(self, email=None, phone=None, name=None, vat=None):
         """Localiza el contacto BO existente para evitar duplicarlo.
 
         Orden de match, del más fuerte al más débil:
-          0. RUT (vat): si el cliente actualizó su email, un registro con el
-             mismo RUT reutiliza su contacto en vez de crear uno nuevo.
+          0. RUT (vat) de persona natural: si el cliente actualizó su email, un
+             registro con el mismo RUT reutiliza su contacto. Los RUT de empresa
+             se ignoran (varios contactos los comparten).
           1. email (email_normalized / email / x_studio_bo_client_email).
           2. teléfono (últimos 8 dígitos).
           3. nombre: exacto; luego subconjunto de tokens en cualquier dirección
@@ -92,12 +109,14 @@ class ResPartner(models.Model):
              que un email distinto del mismo cliente no genere un duplicado.
         Devuelve un recordset vacío si no hay coincidencia.
         """
-        # 0. RUT (identidad fuerte). Normaliza "76.123.456-7" / "CL761234567".
+        # 0. RUT de persona natural (identidad fuerte). "76.123.456-7" / "CL...".
+        #    Solo contactos principales (type='contact'), no sub-direcciones.
         vat_clean = re.sub(r'[.\s]', '', (vat or '')).strip().upper()
-        if vat_clean:
+        if vat_clean and self._is_personal_rut(vat_clean):
             compact = vat_clean[2:] if vat_clean.startswith('CL') else vat_clean
             if compact:
                 partner = self.search([
+                    ('type', '=', 'contact'),
                     '|', '|',
                     ('vat', '=ilike', vat_clean),
                     ('vat', '=ilike', compact),
@@ -168,13 +187,15 @@ class ResPartner(models.Model):
         if not partner:
             return self.browse()
         sibs = self.browse()
-        # Por RUT (fuerte).
+        # Por RUT de persona natural (fuerte). Se ignoran RUT de empresa, que
+        # varios contactos comparten, y las sub-direcciones (type!='contact').
         vat_clean = re.sub(r'[.\s]', '', (partner.vat or '')).strip().upper()
-        if vat_clean:
+        if vat_clean and self._is_personal_rut(vat_clean):
             compact = vat_clean[2:] if vat_clean.startswith('CL') else vat_clean
             if compact:
                 sibs |= self.search([
                     ('id', '!=', partner.id),
+                    ('type', '=', 'contact'),
                     '|', '|',
                     ('vat', '=ilike', vat_clean),
                     ('vat', '=ilike', compact),
@@ -186,7 +207,8 @@ class ResPartner(models.Model):
         if tokens:
             inc_set = set(tokens)
             for cand in self.search(
-                [('id', '!=', partner.id), ('name', 'ilike', tokens[0]), ('is_company', '=', False)],
+                [('id', '!=', partner.id), ('name', 'ilike', tokens[0]),
+                 ('is_company', '=', False), ('type', '=', 'contact')],
                 limit=60,
             ):
                 cand_norm = normalize_text(cand.name)
