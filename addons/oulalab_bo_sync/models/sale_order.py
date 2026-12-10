@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 import re
 from markupsafe import Markup
 from odoo import api, fields, models
+from . import bo_rental_matching as brm
 from .res_partner import parse_bo_iso_datetime
 
 
@@ -74,19 +75,12 @@ class SaleOrder(models.Model):
 
     @api.model
     def _get_fallback_rental_product(self):
-        Product = self.env['product.product']
-        prod = Product.search([('name', '=ilike', 'Cupo de Prenda Arriendo BO')], limit=1)
-        if not prod:
-            prod = Product.search([('rent_ok', '=', True)], limit=1)
-        if not prod:
-            prod = Product.create({
-                'name': 'Cupo de Prenda Arriendo BO',
-                'type': 'service',
-                'sale_ok': True,
-                'rent_ok': True,
-                'list_price': 0.0,
-            })
-        return prod
+        """Servicio 'Cupo de Prenda Arriendo BO' (se crea o reactiva si falta).
+
+        Antes, si no existía, se tomaba el primer producto arrendable: una prenda real (p. ej.
+        el bolso Coosy Aila) terminaba en órdenes de relleno y reservaba stock. Nunca más.
+        """
+        return self._bo_fallback_product(create=True)
 
     def _trigger_physical_stock_reservation(self):
         for order in self:
@@ -145,6 +139,34 @@ class SaleOrder(models.Model):
             )
             if sub:
                 return sub
+
+            # Sanar duplicados: si el partner del pedido no tiene contrato, buscar
+            # el contrato en contactos de la MISMA identidad (mismo RUT o nombre),
+            # p. ej. cuando el cliente cambió de email y el contrato quedó en el
+            # contacto anterior (caso Magdalena Rodriguez: pedido en 2297 sin
+            # contrato, OULAPLAN en 734).
+            siblings = partner._bo_identity_siblings(partner)
+            if siblings:
+                sub = self.search(
+                    base_dom + [
+                        ('partner_id', 'in', siblings.ids),
+                        ('subscription_state', 'in', ('3_progress', '4_paused', '2_renewal')),
+                    ],
+                    order='id desc',
+                    limit=1,
+                )
+                if sub:
+                    return sub
+                sub = self.search(
+                    base_dom + [
+                        ('partner_id', 'in', siblings.ids),
+                        ('state', '=', 'sale'),
+                    ],
+                    order='id desc',
+                    limit=1,
+                )
+                if sub:
+                    return sub
 
         return self.browse()
 
@@ -777,10 +799,32 @@ class SaleOrder(models.Model):
         )
 
     # -------------------------------------------------------------------------
-    # 4. ÓRDENES DE ALQUILER (rentals-*.csv -> Secuencias parametrizables RO / STKOUT)
+    # 4. ÓRDENES DE ALQUILER (rentals-*.csv: única fuente de arriendos de suscripción)
     # -------------------------------------------------------------------------
     @api.model
     def upsert_from_bo_rental(self, row, dry_run=False):
+        """Sincroniza una fila de ``rentals-*.csv`` con las órdenes de alquiler de suscripción.
+
+        Reglas (dic-2026):
+          * Odoo es la fuente de verdad de suscripciones y arriendos. Antes de octubre de 2026 las
+            órdenes se creaban o cambiaban en Odoo y no en BO, y hay arriendos que solo están en
+            Odoo (p. ej. influencers). La sincronización nunca cambia fechas, prendas ni estado de
+            una orden real, ni la cancela: solo la vincula al arriendo BO e informa diferencias.
+          * Solo este archivo crea órdenes de arriendo de suscripción, y solo para arriendos
+            vigentes ('active') desde la fecha de la política de BO (parámetro del sistema
+            ``oulalab_bo_sync.bo_policy_start_date``), cuando Odoo no tiene ninguna orden que les
+            corresponda. El archivo de pedidos (orders) es una consulta: por "Arriendo vinculado"
+            se obtienen el código de pedido y las prendas.
+          * Calce: 1) por ID de arriendo; 2) con órdenes del mismo cliente: mismas prendas (SKU)
+            dentro del ciclo; sin prendas en común, complemento antes de que corresponda el swap si
+            la suma cabe en el plan (reglas del plan solo desde la fecha de la política); sin datos
+            de prendas, fechas casi iguales; 3) antes de crear, una orden de Odoo del cliente sin
+            arriendo BO en el mismo período. Ver ``bo_rental_matching``.
+          * Varios arriendos del mismo ciclo quedan vinculados a la misma orden (``x_bo_rental_links``).
+          * Órdenes de relleno creadas por la sincronización (sin prendas reales): se completan con
+            las prendas de BO, quedan en presupuesto o se cancelan (gap) según el arriendo.
+          * Los arriendos BTL no vienen en este archivo.
+        """
         bo_rental_id = _pick(row, ['ID'])
         email = _pick(row, ['Email']).lower()
         qty_raw = _pick(row, ['Prendas']) or '1'
@@ -790,138 +834,254 @@ class SaleOrder(models.Model):
 
         if not bo_rental_id and not email:
             return 'skipped', self.browse(), 'Fila de alquiler sin ID ni Email.'
+        if 'btl' in (bo_rental_id or '').lower():
+            return 'skipped', self.browse(), (
+                f"Arriendo {bo_rental_id} es BTL: las órdenes BTL se sincronizan desde su propio archivo."
+            )
+
+        start_dt, _ = parse_bo_iso_datetime(start_str)
+        return_dt, _ = parse_bo_iso_datetime(return_str)
+        stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
+        if start_dt and not return_dt:
+            return_dt = start_dt + timedelta(days=(stock_cfg.sub_default_duration_days or 15))
+        try:
+            qty = float(qty_raw)
+        except ValueError:
+            qty = 1.0
+        now = fields.Datetime.now()
+        legacy = self._bo_is_legacy_rental(start_dt)
+        current = brm.is_current(return_dt, now)
 
         Partner = self.env['res.partner']
-        partner = Partner._find_bo_partner(email=email)
-        if not partner and not dry_run:
+        partner = Partner._find_bo_partner(email=email) if email else Partner.browse()
+
+        Snapshot = self.env['oulalab.bo.order.snapshot']
+        snaps = Snapshot.get_for_rental(bo_rental_id)
+        match_items = snaps._bo_items()                      # para calzar (incluye vínculos en conflicto)
+        line_items = snaps._bo_items(confident_only=True)    # para crear o completar prendas
+        skus = [item['sku'] for item in match_items]
+        order_codes = snaps.mapped('order_code')
+
+        active_sub = self._find_oulaplan_contract(partner=partner) if partner else self.browse()
+        cfg = self._bo_matching_cfg(active_sub, legacy)
+        link_info = {
+            'status': status_raw,
+            'prendas': int(qty),
+            'start': fields.Datetime.to_string(start_dt) if start_dt else '',
+            'return': fields.Datetime.to_string(return_dt) if return_dt else '',
+            'orders': order_codes,
+        }
+
+        # 1. Orden que ya tiene este arriendo (las canceladas cuentan: si Odoo la canceló, manda Odoo).
+        linked_all = self._bo_orders_linked_to_rental(bo_rental_id)
+        linked = linked_all.filtered(lambda o: o.state != 'cancel')
+        order = linked[:1]
+        how = 'ID de arriendo' if order else ''
+        stale_order = self.browse()
+
+        # Autocorrección: orden de relleno -> buscar la orden real del arriendo (también una orden
+        # de Odoo del mismo período sin arriendo BO, salvo antes de la política).
+        if order and partner and not self._bo_garment_lines(order):
+            real, why = self._bo_find_order_for_rental(
+                partner, start_dt, skus, qty, cfg, exclude_ids=linked_all.ids,
+            )
+            if not real and not legacy:
+                real = self._bo_find_odoo_only_order(partner, start_dt, return_dt, exclude_ids=linked_all.ids)
+                why = brm.MATCH_REASONS[3] if real else ''
+            if real:
+                stale_order, order, how = order, real, why
+
+        # 2. Calce por cliente, ciclo y prendas.
+        if not order and partner:
+            order, how = self._bo_find_order_for_rental(
+                partner, start_dt, skus, qty, cfg, exclude_ids=linked_all.ids,
+            )
+
+        # 3. Sin calce: ¿corresponde crear? Antes, una orden de Odoo del mismo período sin arriendo BO.
+        decision = ''
+        if not order:
+            decision = brm.decide_without_order(
+                status_raw, legacy, bool(line_items), current, traced=bool(linked_all),
+            )
+            if decision in ('create', 'create_quotation'):
+                if not partner and not email:
+                    decision = 'skip_no_partner'
+                elif partner:
+                    odoo_only = self._bo_find_odoo_only_order(partner, start_dt, return_dt)
+                    if odoo_only:
+                        order, how, decision = odoo_only, brm.MATCH_REASONS[3], ''
+            if decision and not decision.startswith('create'):
+                return self._bo_rental_skip_result(decision, bo_rental_id, status_raw, linked_all)
+
+        if dry_run:
+            if order:
+                kind = 'orden de relleno' if not self._bo_garment_lines(order) else 'orden real: no se modifica'
+                return 'updated', order, f"Arriendo {bo_rental_id} -> {order.name} (calce por {how}; {kind})."
+            if decision == 'create':
+                return 'created', self.browse(), (
+                    f"Se creará orden para el arriendo {bo_rental_id} con {len(line_items)} prenda(s) del pedido BO."
+                )
+            return 'created', self.browse(), (
+                f"Se creará orden en presupuesto para el arriendo {bo_rental_id} (BO no trae prendas vinculadas)."
+            )
+
+        # --- Orden calzada ---
+        if order:
+            prev_entry = order._bo_links().get(bo_rental_id)
+            prev_status = (prev_entry or {}).get('status')
+            order._bo_link_rental(bo_rental_id, link_info)
+            delivered = self._bo_order_delivered(order)
+            placeholder_only = not self._bo_garment_lines(order)
+            vals = {
+                'x_bo_sync_status': status_raw,
+                'x_bo_channel': order.x_bo_channel or 'subscription',
+                'bo_channel': order.bo_channel or 'subscription',
+                'x_bo_last_sync_at': now,
+                'bo_last_sync': now,
+            }
+            if order_codes and not order.x_bo_order_code:
+                vals['x_bo_order_code'] = order_codes[0]
+                vals['bo_order_ref'] = order_codes[0]
+            if placeholder_only and not delivered and not legacy:
+                # Orden de relleno (creada por la sincronización): sus datos vienen de BO.
+                if active_sub and 'x_studio_suscripcion_id' in self._fields and not order.x_studio_suscripcion_id:
+                    vals['x_studio_suscripcion_id'] = active_sub.id
+                if start_dt and order.x_bo_rental_id == bo_rental_id:
+                    vals['rental_start_date'] = start_dt
+                    if return_dt:
+                        vals['rental_return_date'] = return_dt
+                    if 'x_studio_bo_rental_order_date' in self._fields:
+                        vals['x_studio_bo_rental_order_date'] = start_dt.date()
+            order.write(self._filter_existing_fields(vals))
+
+            if placeholder_only:
+                _action, notes = order._bo_apply_placeholder_action(
+                    bo_rental_id, status_raw, legacy, line_items, current, delivered, qty,
+                )
+            else:
+                notes = order._bo_report_real_order(
+                    bo_rental_id, status_raw, legacy, how, prev_entry is None, prev_status, delivered,
+                    skus, start_dt,
+                )
+
+            if stale_order:
+                stale_order._bo_unlink_rental(bo_rental_id)
+                if stale_order.state != 'cancel' and not self._bo_garment_lines(stale_order) \
+                        and not self._bo_order_delivered(stale_order):
+                    self._bo_cancel_order(
+                        stale_order,
+                        f"Duplicado: el arriendo BO {bo_rental_id} corresponde a {order.name} ({how}).",
+                    )
+                    notes.append(f"duplicado {stale_order.name} cancelado")
+
+            msg = f"Arriendo {bo_rental_id} -> {order.name} (calce por {how}"
+            msg += f"; {'; '.join(notes)})" if notes else ")"
+            return 'updated', order, msg
+
+        # --- Arriendo vigente nuevo, sin orden en Odoo: se crea ---
+        if not partner:
             partner = Partner.create({
                 'name': email,
                 'email': email,
                 'company_type': 'person',
             })
+        prev_ro = self._bo_prev_rental_order(partner, start_dt)
+        ciclo = 'Swap' if prev_ro else 'Orden Inicial'
+        line_cmds, notes = self._bo_garment_line_commands(line_items)
+        if not line_cmds:
+            service = self._bo_fallback_product(create=True)
+            line_vals = {
+                'product_id': service.id,
+                'name': f"{brm.PLACEHOLDER_LINE_PREFIX}{int(qty)} prendas)",
+                'product_uom_qty': qty,
+                'price_unit': 0.0,
+            }
+            if 'is_rental' in self.env['sale.order.line']._fields:
+                line_vals['is_rental'] = True
+            line_cmds = [(0, 0, line_vals)]
 
-        start_dt, _ = parse_bo_iso_datetime(start_str)
-        return_dt, _ = parse_bo_iso_datetime(return_str)
-        cfg = self.env['oulalab.bo.stock.config'].get_active_config()
-        is_btl_rental = 'btl' in (bo_rental_id or '').lower()
-        if start_dt and not return_dt:
-            default_days = (cfg.btl_reservation_days or 3) if is_btl_rental else (cfg.sub_default_duration_days or 15)
-            return_dt = start_dt + timedelta(days=default_days)
-        try:
-            qty = float(qty_raw)
-        except ValueError:
-            qty = 1.0
-
-        SeqModel = self.env['oulalab.bo.rental.sequence']
-        rental_base_dom = SeqModel.build_rental_order_domain()
-
-        existing = self.search(
-            rental_base_dom + [
-                ('is_subscription', '=', False),
-                '|', ('x_bo_rental_id', '=', bo_rental_id), ('x_studio_bo_rental_id', '=', bo_rental_id),
-            ],
-            limit=1,
-        ) if bo_rental_id else self.browse()
-
-        active_sub = self.browse() if is_btl_rental else self._find_oulaplan_contract(partner=partner)
-
-        prev_ro = self.search(
-            rental_base_dom + [
-                ('partner_id', '=', partner.id),
-                ('state', '!=', 'cancel'),
-                ('id', '!=', existing.id or 0),
-                ('name', 'not ilike', 'BTL-%'),
-            ],
-            order='rental_start_date desc, id desc',
-            limit=1,
-        ) if (partner and not is_btl_rental) else self.browse()
-
-        ciclo = 'BLT' if is_btl_rental else ('Swap' if prev_ro else 'Orden Inicial')
-
-        vals = {
-            'x_bo_sync_status': status_raw,
-            'x_bo_rental_id': bo_rental_id,
-            'x_bo_channel': 'btl' if is_btl_rental else 'subscription',
-            'bo_channel': 'btl' if is_btl_rental else 'subscription',
-            'x_bo_last_sync_at': fields.Datetime.now(),
-            'bo_last_sync': fields.Datetime.now(),
-        }
-        if 'plan_id' in self._fields:
-            vals['plan_id'] = False
-        if bo_rental_id and 'x_studio_bo_rental_id' in self._fields:
-            vals['x_studio_bo_rental_id'] = bo_rental_id
-        if start_dt and 'rental_start_date' in self._fields:
-            vals['rental_start_date'] = start_dt
-        if start_dt and 'x_studio_bo_rental_order_date' in self._fields:
-            vals['x_studio_bo_rental_order_date'] = start_dt.date()
-        if return_dt and 'rental_return_date' in self._fields:
-            vals['rental_return_date'] = return_dt
-        if active_sub and 'x_studio_suscripcion_id' in self._fields:
-            vals['x_studio_suscripcion_id'] = active_sub.id
-        if prev_ro and 'x_studio_orden_anterior' in self._fields:
-            vals['x_studio_orden_anterior'] = prev_ro.id
-        if 'x_studio_ciclo' in self._fields:
-            vals['x_studio_ciclo'] = ciclo
-
-        if existing:
-            if not dry_run:
-                existing.write(self._filter_existing_fields(vals))
-                if status_raw in ('cancelled', 'canceled') and existing.state != 'cancel':
-                    existing._action_cancel()
-                elif status_raw == 'returned' and 'rental_status' in existing._fields:
-                    existing.rental_status = 'returned'
-            return 'updated', existing, (
-                f"Orden {existing.name} actualizada ({email} | Contrato: {active_sub.name if active_sub else 'N/A'} | {ciclo})"
-            )
-
-        if status_raw in ('cancelled', 'canceled'):
-            return 'skipped', self.browse(), f"Alquiler cancelado {bo_rental_id} omitido (no se crea en Odoo)."
-
-        fallback_prod = self._get_fallback_rental_product()
-        line_vals = {
-            'product_id': fallback_prod.id,
-            'name': f"Arriendo BO ({int(qty)} prendas)",
-            'product_uom_qty': qty,
-            'price_unit': 0.0,
-        }
-        if 'is_rental' in self.env['sale.order.line']._fields:
-            line_vals['is_rental'] = True
-
-        tmpl = self.env['oulalab.bo.cycle.sync']._resolve_order_template(
-            subscription=active_sub, partner=partner, is_btl=is_btl_rental
-        )
         create_vals = {
             'partner_id': partner.id,
             'is_rental_order': True,
             'is_subscription': False,
             'plan_id': False,
-            'order_line': [(0, 0, line_vals)],
-            **vals,
+            'order_line': line_cmds,
+            'x_bo_sync_status': status_raw,
+            'x_bo_rental_id': bo_rental_id,
+            'x_studio_bo_rental_id': bo_rental_id,
+            'bo_rental_id': bo_rental_id,
+            'bo_rental_state': status_raw,
+            'x_bo_rental_links': brm.dump_links({bo_rental_id: link_info}) if bo_rental_id else False,
+            'x_bo_order_codes': brm.merge_codes('', order_codes) or False,
+            'x_bo_channel': 'subscription',
+            'bo_channel': 'subscription',
+            'x_bo_last_sync_at': now,
+            'bo_last_sync': now,
+            'x_studio_ciclo': ciclo,
         }
+        if order_codes:
+            create_vals['x_bo_order_code'] = order_codes[0]
+            create_vals['bo_order_ref'] = order_codes[0]
+        if start_dt:
+            create_vals['rental_start_date'] = start_dt
+            create_vals['x_studio_bo_rental_order_date'] = start_dt.date()
+        if return_dt:
+            create_vals['rental_return_date'] = return_dt
+        if active_sub:
+            create_vals['x_studio_suscripcion_id'] = active_sub.id
+        if prev_ro:
+            create_vals['x_studio_orden_anterior'] = prev_ro.id
+        tmpl = self.env['oulalab.bo.cycle.sync']._resolve_order_template(
+            subscription=active_sub, partner=partner, is_btl=False
+        )
         if tmpl and 'sale_order_template_id' in self._fields:
             create_vals['sale_order_template_id'] = tmpl.id
+        custom_name = self._resolve_rental_order_name(active_sub=active_sub, channel='subscription')
+        if custom_name:
+            create_vals['name'] = custom_name
 
-        if not dry_run:
-            seq_channel = 'btl' if is_btl_rental else 'subscription'
-            custom_name = self._resolve_rental_order_name(active_sub=active_sub, channel=seq_channel)
-            if custom_name:
-                create_vals['name'] = custom_name
-            elif is_btl_rental:
-                fallback_seq = self.env['ir.sequence'].next_by_code('sale.order') or ''
-                if fallback_seq:
-                    create_vals['name'] = f"BTL-RO-{fallback_seq}"
-            existing = self.with_context(default_plan_id=False).create(
-                self._filter_existing_fields(create_vals)
-            )
-            if 'plan_id' in existing._fields and existing.plan_id:
-                existing.sudo().write({'plan_id': False})
-            if status_raw in ('active', 'overdue', 'returned') and existing.state in ('draft', 'sent'):
-                existing.with_context(default_plan_id=False).action_confirm()
-            if status_raw == 'returned' and 'rental_status' in existing._fields:
-                existing.rental_status = 'returned'
-        return 'created', existing, (
-            f"Orden {existing.name if existing else 'Alquiler'} creada ({email} | Contrato: {active_sub.name if active_sub else 'N/A'} | {ciclo})"
-        )
+        order = self.with_context(default_plan_id=False).create(self._filter_existing_fields(create_vals))
+        if 'plan_id' in order._fields and order.plan_id:
+            order.sudo().write({'plan_id': False})
+
+        if self._bo_garment_lines(order):
+            if order.state in ('draft', 'sent'):
+                order.with_context(default_plan_id=False).action_confirm()
+            msg = (f"Orden {order.name} creada para el arriendo {bo_rental_id} con "
+                   f"{len(self._bo_garment_lines(order))} prenda(s) ({email} | {ciclo})")
+        else:
+            order.message_post(body=Markup(
+                '<b>Sync BO (arriendos):</b> arriendo vigente sin prendas asignadas (BO no informa prendas o no '
+                'hay unidad libre); la orden queda en presupuesto hasta completar sus prendas.'
+            ))
+            msg = f"Orden {order.name} creada en presupuesto para el arriendo {bo_rental_id} (sin prendas en BO)"
+        if notes:
+            msg += f" | {' ; '.join(notes[:5])}"
+        return 'created', order, msg
+
+    @api.model
+    def _bo_rental_skip_result(self, decision, bo_rental_id, status_raw, linked_all):
+        """Arriendo BO que no se crea en Odoo, con el motivo para la bandeja de revisión."""
+        policy = self._bo_policy_start()
+        policy_txt = policy.strftime('%d-%m-%Y') if policy else 'la fecha de la política'
+        texts = {
+            'skip_cancelled': f"Arriendo {bo_rental_id} cancelado en BO y sin orden en Odoo: no se crea.",
+            'skip_legacy': (
+                f"Arriendo {bo_rental_id} anterior al {policy_txt} sin orden en Odoo: no se crea "
+                "(antes de la política de BO, Odoo es la fuente de verdad)."
+            ),
+            'skip_traced': (
+                f"Arriendo {bo_rental_id} ya registrado en {linked_all[:1].name} (cancelada en Odoo): "
+                "no se vuelve a crear."
+            ),
+            'skip_not_current': (
+                f"Arriendo {bo_rental_id} ({status_raw}) sin orden en Odoo: no se crea porque ya no está "
+                "vigente; revisar en Odoo."
+            ),
+            'skip_no_partner': f"Arriendo {bo_rental_id} sin cliente identificable.",
+        }
+        record = linked_all[:1] if decision == 'skip_traced' else self.browse()
+        return 'skipped', record, texts.get(decision, f"Arriendo {bo_rental_id} omitido ({decision}).")
 
     # -------------------------------------------------------------------------
     # 5. DETALLE DE PEDIDOS / ÍTEMS (orders-*.csv -> Líneas unitarias en RO / STKOUT)
@@ -944,6 +1104,17 @@ class SaleOrder(models.Model):
 
         if not order_code and not internal_id:
             return 'skipped', self.browse(), 'Fila de pedido sin Código ni ID interno.'
+
+        # Regla dic-2026: los pedidos BO de suscripción NO crean ni modifican órdenes de alquiler
+        # (BO genera varios pedidos por cliente en un mismo día). Se guardan como referencia y el
+        # importador de arriendos (rentals) los usa vía "Arriendo vinculado" para completar código
+        # de pedido y prendas. Los pedidos BTL siguen su flujo propio más abajo.
+        _skus_probe = [s.strip() for s in skus_raw.split(';')] if skus_raw else []
+        if not (any('-btl-' in s.lower() for s in _skus_probe) or 'btl' in (channel or '').lower()):
+            action, snap, msg = self.env['oulalab.bo.order.snapshot'].upsert_from_row(row, dry_run=dry_run)
+            if not dry_run and snap and snap.rental_id:
+                self._bo_complete_orders_from_snapshot(snap)
+            return action, snap, msg
 
         Partner = self.env['res.partner']
         partner = Partner._find_bo_partner(email=email, name=client_name)

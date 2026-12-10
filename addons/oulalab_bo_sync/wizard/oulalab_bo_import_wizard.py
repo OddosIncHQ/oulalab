@@ -392,8 +392,15 @@ class OulalabBoImportWizard(models.TransientModel):
         for idx, row in indexed_rows:
             status_val = (row.get('Estado') or row.get('status') or '').strip().lower()
             if status_val in ('cancelled', 'canceled'):
-                skipped_cancelled += 1
-                continue
+                # Se procesan igual (regla dic-2026):
+                #  - arriendos cancelados: pueden cancelar su orden aún no entregada y quedan trazados;
+                #  - pedidos cancelados CON arriendo vinculado: BO deja "cancelled" pedidos que sí se
+                #    despacharon; aportan las prendas del arriendo (solo se guardan como referencia).
+                linked_rental = (row.get('Arriendo vinculado') or '').strip()
+                keep = resolved_type == 'rentals' or (resolved_type == 'orders' and linked_rental)
+                if not keep:
+                    skipped_cancelled += 1
+                    continue
 
             raw_skus = row.get('SKUs de ítems') or row.get('SKU') or ''
             bo_row = {

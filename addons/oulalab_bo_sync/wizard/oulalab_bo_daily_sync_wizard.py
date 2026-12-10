@@ -23,8 +23,10 @@ ENTITY_PRIORITY = {
     'subscriptions': 120,
     'payments': 130,
     'mercadopago_sales': 140,
+    # Pedidos antes que arriendos: los pedidos BO de suscripción solo se guardan como referencia
+    # (oulalab.bo.order.snapshot) y el importador de arriendos los usa vía "Arriendo vinculado".
+    'orders': 145,
     'rentals': 150,
-    'orders': 160,
     'inventory_reservations': 170,
     'return_orders': 180,
     # 'sii_rcv_sales' / 'mp_tax_documents' se importan en 'oulalab_buk_sii_import'.

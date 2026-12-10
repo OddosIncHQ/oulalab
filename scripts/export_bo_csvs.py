@@ -1,3 +1,4 @@
+import csv
 import os
 import sys
 from datetime import date
@@ -39,7 +40,13 @@ CATALOG_SECTIONS = [
 
 
 def _enable_all_toggles_in_modal(page):
-    """Activa todos los toggles/switches apagados dentro del modal de exportación."""
+    """Activa todos los toggles/switches apagados dentro del modal de exportación.
+
+    Antes se recorría ``loc.nth(i)`` sobre un selector "apagado" mientras se iban encendiendo:
+    la lista se achicaba en cada clic y se saltaba un switch por medio. Por eso orders-*.csv
+    salía sin columnas clave como "Arriendo vinculado", "Nombres de ítems" o "IDs de ítems
+    del pedido". Ahora se vuelve a consultar en cada vuelta hasta que no quede ninguno apagado.
+    """
     page.wait_for_timeout(400)
     selectors = [
         '[role="dialog"] [role="switch"][aria-checked="false"]',
@@ -49,18 +56,70 @@ def _enable_all_toggles_in_modal(page):
     ]
     toggled = 0
     for sel in selectors:
-        loc = page.locator(sel)
-        count = loc.count()
-        for i in range(count):
-            try:
+        stuck = 0
+        for _ in range(200):  # tope de seguridad
+            loc = page.locator(sel)
+            pending = loc.count()
+            target = None
+            for i in range(pending):
                 el = loc.nth(i)
-                if el.is_visible():
-                    el.click(force=True, timeout=2000)
-                    toggled += 1
+                try:
+                    if el.is_visible():
+                        target = el
+                        break
+                except Exception:
+                    continue
+            if target is None:
+                break
+            try:
+                target.click(force=True, timeout=2000)
+                page.wait_for_timeout(60)
             except Exception:
                 pass
+            if page.locator(sel).count() < pending:
+                toggled += 1
+                stuck = 0
+            else:
+                stuck += 1  # el clic no encendió nada: no insistir para siempre
+                if stuck >= 3:
+                    print(f"    AVISO: quedaron switches sin activar ({sel}).")
+                    break
     if toggled:
         print(f"    Activados {toggled} switches de columnas.")
+
+
+# Columnas que Odoo necesita en cada archivo (el sync de arriendos depende de ellas).
+REQUIRED_COLUMNS = {
+    "rentals": [
+        "ID", "Email", "Estado", "Prendas", "Fecha del arriendo", "Devolución estimada", "Fecha de alta",
+    ],
+    "orders": [
+        "Código del pedido", "Email del cliente", "Estado", "Estado de despacho", "Canal",
+        "Fecha de creación", "Arriendo vinculado", "Estado del arriendo vinculado",
+        "Estado vínculo pedido–arriendo", "SKUs de ítems", "Nombres de ítems", "Cantidades por ítem",
+    ],
+}
+MISSING_COLUMNS = {}
+
+
+def _check_required_columns(name, path):
+    """Avisa (y registra) si el CSV descargado no trae las columnas que usa Odoo."""
+    required = REQUIRED_COLUMNS.get(name)
+    if not required:
+        return
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            header = next(csv.reader(fh), [])
+    except Exception as exc:
+        print(f"    AVISO: no se pudo leer el encabezado de {path}: {exc}")
+        return
+    present = {h.strip().lower() for h in header}
+    missing = [col for col in required if col.lower() not in present]
+    if missing:
+        MISSING_COLUMNS[name] = missing
+        print(f"    AVISO: {name} sin columnas requeridas por Odoo: {', '.join(missing)}")
+    else:
+        print(f"    Columnas requeridas OK ({len(required)}).")
 
 
 def _download_from_modal(page, confirm_labels, fallback_name):
@@ -80,6 +139,7 @@ def _download_from_modal(page, confirm_labels, fallback_name):
     dest = OUT_DIR / filename
     download.save_as(dest)
     print(f"  OK -> {dest}")
+    _check_required_columns(fallback_name, dest)
 
 
 def _export_standard_section(page, name, path):
@@ -172,6 +232,11 @@ def run():
 
         print("Exportación finalizada.")
         browser.close()
+
+    if MISSING_COLUMNS:
+        # Aviso visible en el resumen de GitHub Actions sin cortar los pasos de MP y SII.
+        detail = "; ".join(f"{k}: {', '.join(v)}" for k, v in MISSING_COLUMNS.items())
+        print(f"::warning title=Columnas faltantes en exportación BO::{detail}")
 
 
 if __name__ == "__main__":

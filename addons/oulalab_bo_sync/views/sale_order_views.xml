@@ -10,6 +10,8 @@
                     <field name="x_bo_subscription_id" invisible="not x_bo_subscription_id"/>
                     <field name="x_bo_order_code"/>
                     <field name="x_bo_rental_id"/>
+                    <field name="x_bo_rental_links" invisible="not x_bo_rental_links"/>
+                    <field name="x_bo_order_codes" invisible="not x_bo_order_codes"/>
                     <field name="x_bo_return_order_id" invisible="not x_bo_return_order_id"/>
                     <field name="x_bo_return_status" invisible="not x_bo_return_status"/>
                     <field name="x_bo_channel"/>

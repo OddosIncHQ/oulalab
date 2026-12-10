@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Repara órdenes de arriendo creadas solo con relleno (p. ej. la prenda Coosy Aila usada
+         como "Cupo de Prenda Arriendo BO"): re-vincula el arriendo BO a su orden real y cancela
+         la de relleno. Se ejecuta desde Acción en la lista o el formulario de órdenes. -->
+    <record id="action_server_bo_repair_placeholder_rentals" model="ir.actions.server">
+        <field name="name">BO: Reparar órdenes de arriendo de relleno</field>
+        <field name="model_id" ref="sale.model_sale_order"/>
+        <field name="binding_model_id" ref="sale.model_sale_order"/>
+        <field name="binding_view_types">list,form</field>
+        <field name="state">code</field>
+        <field name="code">action = records.action_bo_repair_placeholder_rentals() if records else model.action_bo_repair_placeholder_rentals()</field>
+    </record>
+</odoo>
