@@ -630,6 +630,33 @@ class SaleOrder(models.Model):
                 dry_run=dry_run,
             )
             if not ok:
+                # Pago pendiente/fallido/abandonado de un intento de suscripción real:
+                # en vez de solo omitir, registrar la gestión comercial (lead en etapa
+                # 'Suscripción sin Pago' + actividad de seguimiento + borrador de correo).
+                fu_ok, _lead = self.env['crm.lead']._register_bo_unpaid_subscription(
+                    partner=partner,
+                    client_name=client_name,
+                    email=(partner.email if partner else ''),
+                    phone=(partner.phone if partner else ''),
+                    plan_code=plan_code,
+                    amount_clp=amount_clp,
+                    ref_raw=ref_raw,
+                    pay_id=pay_id,
+                    status_raw=status_raw,
+                    sub_uuid=sub_uuid,
+                    mp_op_id=mp_op_id,
+                    dry_run=dry_run,
+                )
+                if fu_ok:
+                    if dry_run:
+                        return 'created', self.browse(), (
+                            f"Pago pendiente de cliente sin contrato ({status_raw}): se registrará "
+                            f"lead 'Suscripción sin Pago' + seguimiento para {client_name}."
+                        )
+                    return 'updated', self.browse(), (
+                        f"Pago pendiente registrado como lead 'Suscripción sin Pago' con "
+                        f"seguimiento y borrador de correo ({client_name} / ref: {ref_raw})."
+                    )
                 return 'skipped', self.browse(), (
                     f"No se encontró contrato OULAPLAN para pago {pay_id} ({client_name} / ref: {ref_raw})."
                 )
