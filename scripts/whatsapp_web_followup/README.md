@@ -8,9 +8,13 @@ dos funciones:
    A los leads **no** se les escribe por WhatsApp: su seguimiento es por **correo**
    desde el CRM.
 2. **Tickets desde mensajes entrantes.** Los mensajes que lleguen al WhatsApp de la
-   empresa, desde un teléfono **registrado en Contactos**, generan (o actualizan) un
-   **Ticket en Soporte al Cliente (Helpdesk)**, para registrar y atender las
-   solicitudes especiales de los clientes.
+   empresa, desde un teléfono **registrado en Contactos**, generan un **Ticket en
+   Soporte al Cliente (Helpdesk)**. Si el cliente ya tiene un ticket de WhatsApp
+   **abierto**, el mensaje se le agrega; si su último ticket está **cerrado**
+   (Solved/Cancelled), un mensaje nuevo **abre un ticket nuevo**.
+3. **Respuestas del ticket al cliente.** Cuando un agente **responde al cliente** en el
+   ticket de Odoo (subtipo *Discusiones*), esa respuesta se le **envía al cliente por
+   WhatsApp**. Las **notas internas** no se envían.
 
 Usa WhatsApp Web (no la API de WhatsApp **Business** del módulo de Odoo, que migra el
 número y lo saca del teléfono): el número sigue funcionando en el celular como
@@ -63,10 +67,18 @@ npm start
 Mientras corre:
 
 - **Escucha** los mensajes entrantes y, si el teléfono coincide con un contacto, crea
-  un ticket de Helpdesk (o lo agrega a un ticket de WhatsApp abierto de las últimas
-  `TICKET_DEDUPE_HOURS` horas).
+  un ticket de Helpdesk (o lo agrega al ticket de WhatsApp **abierto** del cliente;
+  si el último está cerrado, abre uno nuevo).
+- Cada `REPLY_POLL_SEC` segundos revisa **respuestas de agentes** en tickets y se las
+  **reenvía al cliente por WhatsApp** (solo *Discusiones*, no notas internas). Deja una
+  nota en el ticket confirmando el envío. El estado se guarda en `.state.json` para no
+  reenviar históricos.
 - Cada `ALERT_INTERVAL_MIN` minutos revisa leads nuevos en "Suscripción sin Pago" y le
   avisa al responsable por WhatsApp (una sola vez por lead, dedupe por tag).
+
+> Flujo de conversación: cliente escribe → ticket; agente responde en el ticket →
+> le llega al cliente por WhatsApp; cuando el ticket se cierra, el siguiente mensaje
+> del cliente abre un ticket nuevo.
 
 ### Solo el aviso de leads (para cron)
 
