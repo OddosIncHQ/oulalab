@@ -334,7 +334,11 @@ class SaleOrder(models.Model):
     # 1. SUSCRIPCIONES (subscriptions-*.csv -> 1 Contrato OULAPLAN por cliente/plan)
     # -------------------------------------------------------------------------
     @api.model
-    def upsert_from_bo_subscription(self, row, dry_run=False):
+    def upsert_from_bo_subscription(self, row, dry_run=False, external_payment_evidence=False):
+        # external_payment_evidence=True: el llamador ya verificó que existe un pago
+        # BO validado para este cliente (ver _contract_from_validated_payment). En ese
+        # caso el pago ES la evidencia que respalda el alta, de modo que se omiten las
+        # guardas que descartan altas nuevas "sin pago ni arriendo" o con pinta de test.
         bo_sub_id = _pick(row, ['ID'])
         client_name = _pick(row, ['Cliente', 'Nombre'])
         email = _pick(row, ['Email', 'Correo']).lower()
@@ -380,7 +384,7 @@ class SaleOrder(models.Model):
         )
 
         # Omitir altas nuevas canceladas de vigencia corta sin contrato ni factura previa
-        if not existing and not has_invoice and is_short_cancelled_test:
+        if not existing and not has_invoice and is_short_cancelled_test and not external_payment_evidence:
             days_span = (next_dt.date() - start_dt.date()).days if (start_dt and next_dt) else 0
             return 'skipped', self.browse(), (
                 f"Suscripción cancelada de vigencia corta omitida ({days_span} días) sin contrato ni factura en Odoo "
@@ -388,7 +392,7 @@ class SaleOrder(models.Model):
             )
 
         # Omitir suscripciones con señales de prueba sin contrato ni factura/orden previa en Odoo
-        if looks_like_test and not existing and not has_prior_activity:
+        if looks_like_test and not existing and not has_prior_activity and not external_payment_evidence:
             return 'skipped', self.browse(), (
                 f"Suscripción de prueba/sospechosa omitida sin contrato, orden ni factura en Odoo "
                 f"({client_name or 'N/A'} | {email or 'N/A'} | ID={bo_sub_id or 'N/A'})."
@@ -402,7 +406,7 @@ class SaleOrder(models.Model):
         has_rental_order = bool(partner) and self.search_count([
             ('partner_id', '=', partner.id), ('x_bo_rental_id', '!=', False),
         ]) > 0
-        has_payment_evidence = bool(has_invoice or has_prior_activity)
+        has_payment_evidence = bool(has_invoice or has_prior_activity or external_payment_evidence)
         review_pending = not has_rental_order
         if not existing and not has_rental_order and not has_payment_evidence:
             return 'skipped', self.browse(), (
@@ -564,6 +568,7 @@ class SaleOrder(models.Model):
         pay_id = _pick(row, ['ID'])
         status_raw = _pick(row, ['Estado']).lower()
         client_name = _pick(row, ['Cliente'])
+        plan_code = _pick(row, ['Plan de arriendo', 'Plan'])
         amount_raw = _pick(row, ['Monto (CLP)', 'Monto'])
         method_raw = _pick(row, ['Método'])
         ref_raw = _pick(row, ['Referencia'])
@@ -609,9 +614,31 @@ class SaleOrder(models.Model):
         )
 
         if not sub:
-            return 'skipped', self.browse(), (
-                f"No se encontró contrato OULAPLAN para pago {pay_id} ({client_name} / ref: {ref_raw})."
+            # Cliente nuevo sin contrato OULAPLAN: si el pago está validado y es de un
+            # plan real de suscripción (no BTL, no test), crear su contrato en vez de
+            # saltar todo. Cierra el "chicken-and-egg" en que la suscripción se omite por
+            # falta de evidencia en Odoo mientras el pago se omite por falta de contrato.
+            ok, new_sub = self._contract_from_validated_payment(
+                status_raw=status_raw,
+                client_name=client_name,
+                partner=partner,
+                plan_code=plan_code,
+                amount_clp=amount_clp,
+                sub_uuid=sub_uuid,
+                mp_op_id=mp_op_id,
+                paid_at_str=paid_at_str,
+                dry_run=dry_run,
             )
+            if not ok:
+                return 'skipped', self.browse(), (
+                    f"No se encontró contrato OULAPLAN para pago {pay_id} ({client_name} / ref: {ref_raw})."
+                )
+            if dry_run:
+                return 'created', self.browse(), (
+                    f"Cliente nuevo con pago validado ({status_raw}, {amount_clp:,.0f} CLP): "
+                    f"se creará contrato OULAPLAN para {client_name} (plan '{plan_code or 'N/A'}')."
+                )
+            sub = new_sub
 
         paid_dt, _ = parse_bo_iso_datetime(paid_at_str)
         now_dt = fields.Datetime.now()
@@ -660,6 +687,70 @@ class SaleOrder(models.Model):
                 )
             )
         return 'updated', sub, f"Referencia pago BO ({status_raw} - {amount_clp:,.0f} CLP) registrada en {sub.name} (sin alterar precios ni conciliación MP)"
+
+    @api.model
+    def _contract_from_validated_payment(self, status_raw, client_name, partner,
+                                         plan_code, amount_clp, sub_uuid, mp_op_id,
+                                         paid_at_str, dry_run=False):
+        """Crea (o proyecta) un contrato OULAPLAN para un cliente nuevo a partir de un
+        pago BO validado, cuando aún no existe contrato.
+
+        Devuelve una tupla (ok, record):
+          - (False, browse()) si NO corresponde crear (pago no validado, monto <= 0,
+            pago puntual/BTL, plan desconocido o señales de cuenta de prueba): el
+            llamador mantiene el 'skipped' original.
+          - (True, browse()) en dry_run cuando sí correspondería crear (proyección
+            para la Revisión Previa del lote).
+          - (True, contrato) en ejecución real, con el contrato ya creado/encontrado.
+
+        El alta real se delega a upsert_from_bo_subscription con
+        external_payment_evidence=True, reutilizando todo el mapeo de plan/producto/
+        estado; el pago validado actúa como la evidencia que respalda el alta.
+        """
+        VALIDATED = ('paid', 'approved', 'authorized', 'accredited')
+        if status_raw not in VALIDATED:
+            return False, self.browse()
+        if amount_clp <= 0:
+            return False, self.browse()
+        # Debe ser un pago de suscripción recurrente o checkout de plan; los puntuales
+        # Book The Look (ref btl:*) no traen sub_uuid ni mp_op_id y no generan contrato.
+        if not (sub_uuid or mp_op_id):
+            return False, self.browse()
+        if not plan_code:
+            return False, self.browse()
+        # El plan debe existir en el mapeo (excluye 'acidlabs-check-payments',
+        # glosas de conjuntos BTL y cualquier texto que no sea un plan real).
+        plan_map = self.env['oulalab.bo.plan.map'].with_context(active_test=False).search(
+            [('bo_plan_code', '=ilike', plan_code)], limit=1
+        )
+        if not plan_map:
+            return False, self.browse()
+        # Descartar cuentas con pinta de prueba/interna (Cano, Acidlabs, demos, etc.).
+        email = (partner.email if partner else '') or ''
+        if self._has_suspicious_test_signals(
+            client_name=client_name, email=email,
+            plan_code=plan_code, bo_sub_id=sub_uuid or '',
+        ):
+            return False, self.browse()
+
+        if dry_run:
+            return True, self.browse()
+
+        syn_row = {
+            'Cliente': client_name,
+            'Email': email,
+            'Plan de arriendo': plan_code,
+            'Estado': 'active',
+            'ID': sub_uuid or '',
+            'Inicio': paid_at_str or '',
+            'Expiración': '',
+        }
+        action, rec, _msg = self.upsert_from_bo_subscription(
+            syn_row, dry_run=False, external_payment_evidence=True,
+        )
+        if action in ('created', 'updated') and rec:
+            return True, rec
+        return False, self.browse()
 
     # -------------------------------------------------------------------------
     # 3. CONCILIACIÓN VENTAS Y SUSCRIPTORES MERCADO PAGO (.xlsx / .csv)
