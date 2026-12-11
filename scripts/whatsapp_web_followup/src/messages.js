@@ -1,32 +1,38 @@
-// Plantillas de mensaje. Se personalizan por nombre y se rotan ligeramente
-// para que no salgan todos idénticos (menos riesgo de ser marcados como spam).
+// Plantillas de mensaje.
+// WhatsApp se usa solo para avisar al responsable; a los clientes NO se les escribe.
 
-function primerNombre(nombre) {
-  const n = String(nombre || '').trim().split(/\s+/)[0];
-  return n || '';
-}
-
-const VARIANTES = [
-  (nombre) =>
-    `Hola ${nombre} 👋 Soy del equipo de OulaLab. Vimos que empezaste tu suscripción pero el pago quedó pendiente, así que tu plan todavía no se activa. ¿Tuviste algún problema con el pago? Te ayudamos a completarlo 💜`,
-  (nombre) =>
-    `Hola ${nombre}, ¿cómo estás? Te escribimos de OulaLab 🌸 Notamos que tu suscripción quedó con el pago pendiente y aún no pudimos activártela. Si quieres, te ayudamos a terminar el proceso. ¿Te acomoda?`,
-  (nombre) =>
-    `¡Hola ${nombre}! Equipo OulaLab por aquí 👗 Tu suscripción quedó a un paso: solo falta completar el pago para activarla. ¿Te ayudamos a dejarla lista?`,
-];
-
-export function mensajeSeguimiento(contactName, seed = 0) {
-  const nombre = primerNombre(contactName) || 'hola';
-  const idx = Math.abs(seed) % VARIANTES.length;
-  return VARIANTES[idx](nombre);
-}
-
-export function mensajeDigest(leads) {
-  const lineas = leads.map((l, i) => `${i + 1}. ${l.contact_name || l.email_from || 'Sin nombre'} — ${l.phone}`);
+export function mensajeAvisoLeads(leads) {
+  const lineas = leads.map((l, i) => {
+    const quien = l.contact_name || l.email_from || 'Sin nombre';
+    return `${i + 1}. ${quien}${l.phone ? ` — ${l.phone}` : ''}`;
+  });
+  const titulo = leads.length === 1
+    ? '🔔 *OulaLab* — Nuevo posible lead (Suscripción sin Pago)'
+    : `🔔 *OulaLab* — ${leads.length} posibles leads nuevos (Suscripción sin Pago)`;
   return (
-    `🔔 *OulaLab — Seguimientos pendientes (Suscripción sin Pago)*\n` +
-    `${leads.length} contacto(s) por recuperar:\n\n` +
+    `${titulo}\n\n` +
     lineas.join('\n') +
-    `\n\nRevisa sus actividades en el CRM de Odoo.`
+    `\n\nHaz el seguimiento por correo desde el CRM de Odoo.`
   );
+}
+
+// Nombre del ticket de Helpdesk creado a partir de un mensaje entrante.
+export function tituloTicket(partnerName) {
+  return `WhatsApp: ${partnerName || 'Cliente'}`;
+}
+
+// Cuerpo (chatter) del ticket con el mensaje recibido.
+export function cuerpoTicket(texto, fromNumber) {
+  const t = (texto || '').trim() || '(sin texto)';
+  return (
+    `<b>Mensaje recibido por WhatsApp</b> (${fromNumber})<br/>` +
+    `<blockquote>${escapeHtml(t)}</blockquote>`
+  );
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }

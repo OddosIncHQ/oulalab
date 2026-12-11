@@ -1,33 +1,36 @@
-# OulaLab — Seguimiento por WhatsApp Web
+# OulaLab — Puente WhatsApp Web ↔ Odoo
 
-Servicio Node que lee los leads de OulaLab en la etapa **"Suscripción sin Pago"**
-desde Odoo y les envía un mensaje de seguimiento por **WhatsApp Web**, registrando
-el envío de vuelta en el chatter del lead y marcándolo con un tag para no repetir.
+Servicio Node que conecta una sesión de **WhatsApp Web** de la empresa con Odoo, con
+dos funciones:
 
-A diferencia del módulo WhatsApp de Odoo (API de WhatsApp **Business**, que migra el
-número y lo saca del teléfono), esto usa una sesión de **WhatsApp Web** normal: el
-número sigue funcionando en el celular, igual que cualquier dispositivo vinculado.
+1. **Aviso de leads al responsable.** Cuando aparecen leads nuevos en la etapa CRM
+   **"Suscripción sin Pago"**, manda un WhatsApp al responsable (Andrés) avisándole.
+   A los leads **no** se les escribe por WhatsApp: su seguimiento es por **correo**
+   desde el CRM.
+2. **Tickets desde mensajes entrantes.** Los mensajes que lleguen al WhatsApp de la
+   empresa, desde un teléfono **registrado en Contactos**, generan (o actualizan) un
+   **Ticket en Soporte al Cliente (Helpdesk)**, para registrar y atender las
+   solicitudes especiales de los clientes.
+
+Usa WhatsApp Web (no la API de WhatsApp **Business** del módulo de Odoo, que migra el
+número y lo saca del teléfono): el número sigue funcionando en el celular como
+cualquier dispositivo vinculado.
 
 ## ⚠️ Advertencia (léela)
 
 Automatizar WhatsApp Web **va contra los Términos de Servicio de WhatsApp** y puede
-provocar el **baneo del número**. Esto no es un canal oficial. Para reducir el riesgo:
+provocar el **baneo del número**. No es un canal oficial. Mitiga:
 
-- Mantén `DRY_RUN=true` hasta validar los mensajes.
-- Empieza con `MAX_PER_RUN` bajo (5–15) y volúmenes pequeños.
-- Deja las demoras aleatorias entre mensajes (`MIN_DELAY_SEC`/`MAX_DELAY_SEC`).
-- Solo se contacta a quienes **iniciaron un checkout** (no es envío en frío).
-- Usa un número que no sea crítico, o acepta el riesgo de forma informada.
-
-No nos hacemos responsables de un bloqueo de la cuenta. Úsalo con criterio.
+- Mantén `DRY_RUN=true` hasta validar el comportamiento.
+- El envío saliente es mínimo (solo avisos al responsable), no hay envío masivo.
+- Úsalo con un número que puedas arriesgar, o acepta el riesgo de forma informada.
 
 ## Requisitos
 
-- Una máquina **siempre encendida** (un PC, un mini-servidor o una VPS) con **Node ≥ 18**.
-  No corre en Odoo.sh (necesita navegador y sesión persistente).
+- Una máquina **siempre encendida** (PC, mini-servidor o VPS) con **Node ≥ 18**. No
+  corre en Odoo.sh (necesita navegador y sesión persistente).
 - El **teléfono de la empresa** con WhatsApp, para escanear el QR la primera vez.
-- Una **API Key de Odoo** del usuario de seguimiento (Ajustes › Usuarios › tu usuario ›
-  pestaña *Cuenta* › *Clave API*). No uses la contraseña real.
+- Una **API Key de Odoo** (Ajustes › Usuarios › tu usuario › *Cuenta* › *Clave API*).
 
 ## Instalación
 
@@ -35,61 +38,61 @@ No nos hacemos responsables de un bloqueo de la cuenta. Úsalo con criterio.
 cd scripts/whatsapp_web_followup
 npm install
 cp .env.example .env
-# edita .env con tu ODOO_URL, ODOO_DB, ODOO_LOGIN, ODOO_API_KEY y OWNER_WHATSAPP
+# edita .env: ODOO_*, OWNER_WHATSAPP (número de Andrés), HELPDESK_TEAM
 ```
 
-## Primer uso (vincular WhatsApp)
+## Vincular WhatsApp (una vez)
 
 ```bash
 npm run login
 ```
 
-Aparece un QR en la terminal. En el teléfono: **WhatsApp › Dispositivos vinculados ›
-Vincular dispositivo** y escanéalo. La sesión queda guardada en `.wwebjs_auth/`, así que
-no hay que repetirlo cada vez.
+Escanea el QR en el teléfono: **WhatsApp › Dispositivos vinculados › Vincular
+dispositivo**. La sesión queda en `.wwebjs_auth/` y no hay que repetirlo.
 
-## Enviar los seguimientos
+## Correr el servicio
 
 ```bash
-# Primero en seco (no envía, solo muestra qué haría):
+# En seco (no avisa ni crea tickets, solo muestra qué haría):
 npm start
 
 # Cuando estés conforme, pon DRY_RUN=false en .env y:
 npm start
 ```
 
-Qué hace cada corrida:
+Mientras corre:
 
-1. Autentica en Odoo y busca leads en la etapa `STAGE_NAME` con teléfono y **sin** el tag
-   `WA_SENT_TAG` (hasta `MAX_PER_RUN`).
-2. A cada uno le manda un mensaje personalizado (3 variantes rotadas por nombre).
-3. Tras enviar: agrega el tag "enviado" y deja una **nota en el chatter** del lead.
-4. Espera un tiempo aleatorio entre mensajes.
+- **Escucha** los mensajes entrantes y, si el teléfono coincide con un contacto, crea
+  un ticket de Helpdesk (o lo agrega a un ticket de WhatsApp abierto de las últimas
+  `TICKET_DEDUPE_HOURS` horas).
+- Cada `ALERT_INTERVAL_MIN` minutos revisa leads nuevos en "Suscripción sin Pago" y le
+  avisa al responsable por WhatsApp (una sola vez por lead, dedupe por tag).
 
-## Recordatorio al responsable (digest)
+### Solo el aviso de leads (para cron)
 
 ```bash
-npm run digest
+npm run alert   # = node index.js --once
 ```
 
-Manda al número `OWNER_WHATSAPP` el listado de pendientes (para que la persona que hace
-los seguimientos reciba el recordatorio por WhatsApp de la empresa).
-
-## Automatizarlo (opcional)
-
-En Linux/Mac con `cron`, por ejemplo cada día a las 10:00:
+Ejemplo cron (cada hora en horario hábil):
 
 ```
-0 10 * * *  cd /ruta/scripts/whatsapp_web_followup && /usr/bin/node index.js >> wa.log 2>&1
-0 9  * * *  cd /ruta/scripts/whatsapp_web_followup && /usr/bin/node index.js --mode=digest >> wa.log 2>&1
+0 9-19 * * 1-6  cd /ruta/scripts/whatsapp_web_followup && /usr/bin/node index.js --once >> wa.log 2>&1
 ```
 
-Mantén la máquina encendida y la sesión vinculada.
+Para la escucha de entrantes (tickets) el proceso debe quedar **corriendo** (`npm start`),
+no por cron. Un gestor como `pm2` o un `systemd` service ayuda a mantenerlo vivo.
+
+## Matcheo de teléfonos
+
+- Los contactos deben tener el teléfono en `phone` o `mobile`. El matcheo compara los
+  **últimos 8 dígitos**, así que tolera formato y código país.
+- `TICKET_ONLY_KNOWN_CONTACTS=true`: si el remitente no está en Contactos, se omite (no
+  crea ticket). Ponlo en `false` para crear ticket sin contacto asociado.
 
 ## Notas
 
-- El dedupe es por tag en Odoo: para reenviarle a alguien, quítale el tag
-  "WhatsApp seguimiento enviado" en el lead.
-- Si WhatsApp pide re-vincular, vuelve a correr `npm run login`.
-- Los números se normalizan a código país `DEFAULT_COUNTRY_CODE` (56 = Chile); revisa que
-  los teléfonos de los contactos estén bien cargados.
+- El dedupe del aviso de leads es por tag CRM (`ALERT_TAG`); quítalo de un lead para
+  volver a avisarlo.
+- Si WhatsApp pide re-vincular, corre `npm run login`.
+- Ignora grupos, estados y los mensajes propios.

@@ -2,13 +2,13 @@
   "name": "oulalab-whatsapp-web-followup",
   "version": "1.0.0",
   "private": true,
-  "description": "Envío automatizado de seguimientos por WhatsApp Web a leads de OulaLab en etapa 'Suscripción sin Pago' (lee desde Odoo, envía por WhatsApp Web, registra de vuelta en Odoo).",
+  "description": "Puente WhatsApp Web <-> Odoo para OulaLab: avisa al responsable de leads nuevos (Suscripción sin Pago) y convierte mensajes entrantes de clientes en tickets de Helpdesk.",
   "type": "module",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "login": "node index.js --login-only",
-    "digest": "node index.js --mode=digest"
+    "alert": "node index.js --once"
   },
   "engines": { "node": ">=18" },
   "dependencies": {

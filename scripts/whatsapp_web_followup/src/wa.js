@@ -70,6 +70,23 @@ export class WhatsAppWeb {
     return { ok: true, chatId };
   }
 
+  // Registra un handler para mensajes entrantes de personas (ignora grupos,
+  // estados y los mensajes propios). handler({ fromNumber, body }).
+  onMessage(handler) {
+    this.client.on('message', async (msg) => {
+      try {
+        if (msg.fromMe) return;
+        const from = msg.from || '';
+        if (from.endsWith('@g.us') || from === 'status@broadcast') return;
+        if (!from.endsWith('@c.us')) return;
+        const fromNumber = from.replace('@c.us', '');
+        await handler({ fromNumber, body: msg.body || '' });
+      } catch (e) {
+        console.log('⚠️  Error procesando mensaje entrante:', e.message);
+      }
+    });
+  }
+
   async destroy() {
     try { await this.client.destroy(); } catch { /* ignore */ }
   }
