@@ -87,6 +87,10 @@
                     <field name="notes" placeholder="Notas del análisis..."/>
                     <notebook>
                         <page string="Registros Analizados (Cambios e Incongruencias)">
+                            <button name="action_open_lines" type="object"
+                                    string="Filtrar / Agrupar registros"
+                                    class="btn-secondary mb-2" icon="fa-filter"
+                                    help="Abre los registros en una lista con buscador para filtrar por estado/acción/decisión y agrupar."/>
                             <field name="line_ids">
                                 <list decoration-danger="validation_status == 'error'"
                                       decoration-warning="validation_status == 'warning'"
@@ -157,6 +161,76 @@
                     </notebook>
                 </sheet>
             </form>
+        </field>
+    </record>
+
+    <!-- Lista standalone de registros (con buscador: filtros y agrupaciones) -->
+    <record id="view_oulalab_bo_staging_line_list" model="ir.ui.view">
+        <field name="name">oulalab.bo.staging.line.list</field>
+        <field name="model">oulalab.bo.staging.line</field>
+        <field name="arch" type="xml">
+            <list string="Registros de Revisión BO"
+                  decoration-danger="validation_status == 'error'"
+                  decoration-warning="validation_status == 'warning'"
+                  decoration-success="review_decision == 'applied'"
+                  decoration-muted="review_decision == 'discarded'">
+                <field name="batch_id" optional="hide"/>
+                <field name="row_number"/>
+                <field name="external_key"/>
+                <field name="existing_record_ref"/>
+                <field name="projected_action" widget="badge"
+                       decoration-success="projected_action == 'created'"
+                       decoration-info="projected_action == 'updated'"
+                       decoration-muted="projected_action == 'skipped'"
+                       decoration-danger="projected_action == 'error'"/>
+                <field name="validation_status" widget="badge"
+                       decoration-success="validation_status == 'ok'"
+                       decoration-warning="validation_status == 'warning'"
+                       decoration-danger="validation_status == 'error'"/>
+                <field name="inconsistencies_text"/>
+                <field name="review_decision" widget="badge"
+                       decoration-info="review_decision == 'pending'"
+                       decoration-primary="review_decision == 'approved'"
+                       decoration-success="review_decision == 'applied'"
+                       decoration-muted="review_decision == 'discarded'"/>
+                <button name="action_approve_line" string="Aprobar" type="object"
+                        icon="fa-check" invisible="review_decision in ('approved', 'applied')"/>
+                <button name="action_discard_line" string="Descartar" type="object"
+                        icon="fa-times" invisible="review_decision in ('discarded', 'applied')"/>
+            </list>
+        </field>
+    </record>
+
+    <!-- Buscador: filtros por validación / acción / decisión, y agrupaciones -->
+    <record id="view_oulalab_bo_staging_line_search" model="ir.ui.view">
+        <field name="name">oulalab.bo.staging.line.search</field>
+        <field name="model">oulalab.bo.staging.line</field>
+        <field name="arch" type="xml">
+            <search string="Registros de Revisión BO">
+                <field name="external_key"/>
+                <field name="existing_record_ref"/>
+                <field name="inconsistencies_text" string="Incongruencia / Alerta"/>
+                <field name="batch_id"/>
+                <separator/>
+                <filter name="val_ok" string="Válidos (OK)" domain="[('validation_status', '=', 'ok')]"/>
+                <filter name="val_warning" string="Con Incongruencias" domain="[('validation_status', '=', 'warning')]"/>
+                <filter name="val_error" string="Bloqueantes" domain="[('validation_status', '=', 'error')]"/>
+                <separator/>
+                <filter name="act_created" string="Crear" domain="[('projected_action', '=', 'created')]"/>
+                <filter name="act_updated" string="Actualizar" domain="[('projected_action', '=', 'updated')]"/>
+                <filter name="act_skipped" string="Omitir" domain="[('projected_action', '=', 'skipped')]"/>
+                <separator/>
+                <filter name="rev_pending" string="Pendientes" domain="[('review_decision', '=', 'pending')]"/>
+                <filter name="rev_approved" string="Aprobados" domain="[('review_decision', '=', 'approved')]"/>
+                <filter name="rev_applied" string="Aplicados" domain="[('review_decision', '=', 'applied')]"/>
+                <filter name="rev_discarded" string="Descartados" domain="[('review_decision', '=', 'discarded')]"/>
+                <group expand="0" string="Agrupar por">
+                    <filter name="gb_validation" string="Estado de validación" context="{'group_by': 'validation_status'}"/>
+                    <filter name="gb_action" string="Acción proyectada" context="{'group_by': 'projected_action'}"/>
+                    <filter name="gb_review" string="Decisión de revisión" context="{'group_by': 'review_decision'}"/>
+                    <filter name="gb_batch" string="Lote" context="{'group_by': 'batch_id'}"/>
+                </group>
+            </search>
         </field>
     </record>
 

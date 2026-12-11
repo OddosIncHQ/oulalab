@@ -121,6 +121,24 @@ class OulalabBoStagingBatch(models.Model):
             for line in batch.line_ids.filtered(lambda l: l.review_decision != 'applied'):
                 line._run_precheck_validation()
 
+    def action_open_lines(self):
+        """Abre los registros del lote en una lista con buscador (filtros y
+        agrupaciones). La lista embebida del formulario no tiene barra de
+        búsqueda, por lo que no se puede filtrar ni agrupar desde ahí."""
+        self.ensure_one()
+        return {
+            'type': 'ir.actions.act_window',
+            'name': 'Registros · %s' % self.name,
+            'res_model': 'oulalab.bo.staging.line',
+            'view_mode': 'list,form',
+            'domain': [('batch_id', '=', self.id)],
+            'search_view_id': [
+                self.env.ref('oulalab_bo_sync.view_oulalab_bo_staging_line_search').id, 'search',
+            ],
+            'context': {'default_batch_id': self.id},
+            'target': 'current',
+        }
+
     def action_apply_approved_lines(self):
         self.ensure_one()
         approved = self.line_ids.filtered(lambda l: l.review_decision == 'approved')
