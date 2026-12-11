@@ -994,7 +994,9 @@ class SaleOrder(models.Model):
                 'product_id': service.id,
                 'name': f"{brm.PLACEHOLDER_LINE_PREFIX}{int(qty)} prendas)",
                 'product_uom_qty': qty,
-                'price_unit': 0.0,
+                # Órdenes de plan: valor 0 vía descuento global 100% sobre el precio de lista.
+                'price_unit': service.lst_price,
+                'discount': 100.0,
             }
             if 'is_rental' in self.env['sale.order.line']._fields:
                 line_vals['is_rental'] = True
@@ -1431,7 +1433,9 @@ class SaleOrder(models.Model):
                         'product_id': prod.id,
                         'name': f"[{prod.default_code}] {garment_name or prod.name}" if prod.default_code else (garment_name or prod.display_name),
                         'product_uom_qty': qty,
-                        'price_unit': 0.0,
+                        # Órdenes de plan: valor 0 vía descuento global 100% sobre el precio de lista.
+                        'price_unit': prod.lst_price,
+                        'discount': 100.0,
                     }
                     if 'is_rental' in self.env['sale.order.line']._fields:
                         line_dict['is_rental'] = True

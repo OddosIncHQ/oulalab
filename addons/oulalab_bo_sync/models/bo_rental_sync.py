@@ -469,7 +469,10 @@ class SaleOrderBoRentals(models.Model):
                 'name': f"[{prod.default_code}] {item.get('name') or item['sku']}" if prod.default_code
                         else (item.get('name') or prod.display_name),
                 'product_uom_qty': 1.0,
-                'price_unit': 0.0,
+                # Órdenes de plan: valor 0 vía descuento global 100% sobre el precio
+                # de lista (preserva el valor que la suscripción está cubriendo).
+                'price_unit': prod.lst_price,
+                'discount': 100.0,
             }
             if has_rental:
                 vals['is_rental'] = True
@@ -520,7 +523,9 @@ class SaleOrderBoRentals(models.Model):
             'product_id': service.id,
             'name': f"{brm.PLACEHOLDER_LINE_PREFIX}{int(qty)} prendas)",
             'product_uom_qty': qty,
-            'price_unit': 0.0,
+            # Órdenes de plan: valor 0 vía descuento global 100% sobre el precio de lista.
+            'price_unit': service.lst_price,
+            'discount': 100.0,
         }
         if 'is_rental' in self.env['sale.order.line']._fields:
             line_vals['is_rental'] = True
