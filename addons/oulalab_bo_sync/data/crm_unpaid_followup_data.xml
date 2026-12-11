@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!--
+        Complemento BO Sync: gestión comercial de clientes con pago pendiente.
+        Cuando un intento de suscripción queda sin pago y el cliente no tiene
+        contrato OULAPLAN, el importador registra un lead en esta etapa y agenda
+        el seguimiento. Ver crm_lead.py::_register_bo_unpaid_subscription.
+    -->
+    <data noupdate="1">
+
+        <!-- Etapa CRM destino de los pagos pendientes -->
+        <record id="crm_stage_subscription_unpaid" model="crm.stage">
+            <field name="name">Suscripción sin Pago</field>
+            <field name="sequence">5</field>
+            <field name="is_won" eval="False"/>
+        </record>
+
+        <!-- Plantilla de correo de seguimiento (borrador, se envía a revisión) -->
+        <record id="mail_template_bo_unpaid_followup" model="mail.template">
+            <field name="name">OulaLab — Seguimiento Suscripción sin Pago</field>
+            <field name="model_id" ref="crm.model_crm_lead"/>
+            <field name="subject">Completemos tu suscripción OulaLab</field>
+            <field name="email_from">{{ (user.email_formatted or user.company_id.email_formatted) }}</field>
+            <field name="email_to">{{ object.email_from or (object.partner_id and object.partner_id.email) or '' }}</field>
+            <field name="lang">{{ object.partner_id.lang or 'es_CL' }}</field>
+            <field name="body_html" type="html">
+                <div style="margin:0;padding:0;font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;">
+                    <p>Hola <t t-out="object.contact_name or (object.partner_id and object.partner_id.name) or ''">Cliente</t>,</p>
+                    <p>
+                        Vimos que empezaste a suscribirte a <strong>OulaLab</strong> pero tu pago quedó
+                        pendiente, así que tu plan aún no está activo. Queremos ayudarte a completarlo
+                        para que puedas empezar a arrendar.
+                    </p>
+                    <p>
+                        Si tuviste algún problema con el medio de pago o quieres que te ayudemos a
+                        terminar el proceso, respóndenos este correo y lo resolvemos contigo.
+                    </p>
+                    <p style="margin-top:24px;">Un abrazo,<br/>Equipo OulaLab</p>
+                </div>
+            </field>
+        </record>
+
+        <!-- Responsable de los seguimientos (vacío = usa fallback en código).
+             Setear con el id de usuario en Ajustes técnicos o desde el propio
+             módulo cuando se agregue el campo de configuración. -->
+        <record id="bo_unpaid_followup_user_param" model="ir.config_parameter">
+            <field name="key">oulalab_bo_sync.unpaid_followup_user_id</field>
+            <field name="value"></field>
+        </record>
+
+    </data>
+</odoo>
