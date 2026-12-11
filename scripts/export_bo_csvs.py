@@ -40,50 +40,48 @@ CATALOG_SECTIONS = [
 
 
 def _enable_all_toggles_in_modal(page):
-    """Activa todos los toggles/switches apagados dentro del modal de exportación.
+    """Activa TODOS los switches apagados del modal de exportación, incluidos
+    los que quedan bajo el borde visible (p. ej. la sección "INTEGRACIÓN Y
+    METADATOS", donde está "Arriendo vinculado").
 
-    Antes se recorría ``loc.nth(i)`` sobre un selector "apagado" mientras se iban encendiendo:
-    la lista se achicaba en cada clic y se saltaba un switch por medio. Por eso orders-*.csv
-    salía sin columnas clave como "Arriendo vinculado", "Nombres de ítems" o "IDs de ítems
-    del pedido". Ahora se vuelve a consultar en cada vuelta hasta que no quede ninguno apagado.
+    Hubo dos bugs: (1) iterar ``loc.nth(i)`` sobre un selector dinámico se
+    saltaba un switch por medio al achicarse la lista en cada clic; (2) solo se
+    activaban los switches del viewport inicial, porque no se hacía scroll hacia
+    los de más abajo -> el export de pedidos salía sin "Arriendo vinculado",
+    "Cantidades por ítem", etc.
+
+    Solución: tomar un SNAPSHOT de todos los switches apagados como element
+    handles (referencias estables que no se invalidan al cambiar aria-checked) y
+    hacer scroll_into_view antes de cada clic. Se repite en pasadas hasta que no
+    quede ninguno apagado (por si el layout se reacomoda al activar columnas).
     """
     page.wait_for_timeout(400)
-    selectors = [
+    combined = ", ".join([
         '[role="dialog"] [role="switch"][aria-checked="false"]',
         '[role="dialog"] input[type="checkbox"]:not(:checked)',
         '.fixed [role="switch"][aria-checked="false"]',
         '.fixed input[type="checkbox"]:not(:checked)',
-    ]
+    ])
     toggled = 0
-    for sel in selectors:
-        stuck = 0
-        for _ in range(200):  # tope de seguridad
-            loc = page.locator(sel)
-            pending = loc.count()
-            target = None
-            for i in range(pending):
-                el = loc.nth(i)
-                try:
-                    if el.is_visible():
-                        target = el
-                        break
-                except Exception:
-                    continue
-            if target is None:
-                break
+    for _ in range(6):  # varias pasadas; corta apenas no quede ninguno apagado
+        handles = page.query_selector_all(combined)
+        if not handles:
+            break
+        progressed = False
+        for h in handles:
             try:
-                target.click(force=True, timeout=2000)
-                page.wait_for_timeout(60)
-            except Exception:
-                pass
-            if page.locator(sel).count() < pending:
+                h.scroll_into_view_if_needed(timeout=1500)
+                h.click(force=True, timeout=2000)
                 toggled += 1
-                stuck = 0
-            else:
-                stuck += 1  # el clic no encendió nada: no insistir para siempre
-                if stuck >= 3:
-                    print(f"    AVISO: quedaron switches sin activar ({sel}).")
-                    break
+                progressed = True
+                page.wait_for_timeout(40)
+            except Exception:
+                continue  # stale/cubierto: se reintenta en la próxima pasada
+        if not progressed:
+            break
+    remaining = len(page.query_selector_all(combined))
+    if remaining:
+        print(f"    AVISO: quedaron {remaining} switches sin activar en el modal.")
     if toggled:
         print(f"    Activados {toggled} switches de columnas.")
 
