@@ -49,16 +49,33 @@ def _enable_all_toggles_in_modal(page):
     ]
     toggled = 0
     for sel in selectors:
-        loc = page.locator(sel)
-        count = loc.count()
-        for i in range(count):
+        # El selector es DINÁMICO: al activar un switch deja de matchear
+        # [aria-checked="false"] / :not(:checked) y sale del conjunto, con lo que
+        # el set se corre e iterar por índice (nth(i)) se salta uno de cada dos
+        # (así quedaban apagadas "Arriendo vinculado", "Cantidades por ítem", etc.).
+        # Por eso se re-consulta y se hace clic SIEMPRE sobre el primer apagado
+        # visible, hasta que no quede ninguno. El guard evita bucles infinitos.
+        guard = 0
+        while guard < 200:
+            guard += 1
+            loc = page.locator(sel)
+            el = None
+            for i in range(loc.count()):
+                cand = loc.nth(i)
+                try:
+                    if cand.is_visible():
+                        el = cand
+                        break
+                except Exception:
+                    continue
+            if el is None:
+                break
             try:
-                el = loc.nth(i)
-                if el.is_visible():
-                    el.click(force=True, timeout=2000)
-                    toggled += 1
+                el.click(force=True, timeout=2000)
+                toggled += 1
+                page.wait_for_timeout(50)
             except Exception:
-                pass
+                break
     if toggled:
         print(f"    Activados {toggled} switches de columnas.")
 
