@@ -1,0 +1,19 @@
+{
+  "name": "oulalab-whatsapp-web-followup",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Puente WhatsApp Web <-> Odoo para OulaLab: avisa al responsable de leads nuevos (Suscripción sin Pago) y convierte mensajes entrantes de clientes en tickets de Helpdesk.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "login": "node index.js --login-only",
+    "alert": "node index.js --once"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "qrcode-terminal": "^0.12.0",
+    "whatsapp-web.js": "^1.26.0"
+  }
+}
