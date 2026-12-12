@@ -40,13 +40,12 @@
             </field>
         </record>
 
-        <!-- Responsable de los seguimientos (vacío = usa fallback en código).
-             Setear con el id de usuario en Ajustes técnicos o desde el propio
-             módulo cuando se agregue el campo de configuración. -->
-        <record id="bo_unpaid_followup_user_param" model="ir.config_parameter">
-            <field name="key">oulalab_bo_sync.unpaid_followup_user_id</field>
-            <field name="value"></field>
-        </record>
+        <!-- Nota: el parámetro oulalab_bo_sync.unpaid_followup_user_id NO se siembra
+             como <record> aquí. El código (crm_lead._bo_unpaid_followup_user) lo lee
+             con get_param y cae a admin si falta. Sembrarlo como record con key fija
+             choca con la constraint UNIQUE de ir_config_parameter si el parámetro ya
+             existe en la BD (p.ej. creado por set_param). Se configura en Ajustes
+             técnicos o por código. -->
 
     </data>
 </odoo>
