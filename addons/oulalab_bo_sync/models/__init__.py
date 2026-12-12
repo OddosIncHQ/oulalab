@@ -19,3 +19,4 @@ from . import barcode_operator
 from . import stock_location
 from . import bo_cycle_sync
 from . import oulalab_bo_cycle_fields
+from . import mp_preapproval

@@ -772,6 +772,32 @@ class ProductTemplate(models.Model):
             candidate = f"{bo_sku.replace('-', '')}{seq_num:05d}"
         return candidate
 
+    @api.model
+    def cron_archive_sold_garments(self):
+        """Regla OulaLab: una prenda vendida por subasta o venta directa se archiva y
+        sale de las vistas, aunque quede en cantidad 0 interna. Ambas ventas entregan la
+        unidad a la ubicacion de cliente 'Cliente Venta Directa y Subastas'. Este cron
+        archiva cualquier prenda activa con stock en esa ubicacion (catch-all para ventas
+        directas y para lo que no cubra el hook inmediato de subastas). Excluye la bolsa
+        de packaging (OULABAG), que no es una prenda vendida."""
+        Loc = self.env['stock.location']
+        locs = Loc.search([
+            ('usage', '=', 'customer'),
+            '|', ('name', 'ilike', 'Subasta'), ('name', 'ilike', 'Venta Directa'),
+        ])
+        if not locs:
+            return 0
+        quants = self.env['stock.quant'].search([
+            ('location_id', 'in', locs.ids), ('quantity', '>', 0),
+        ])
+        tmpls = quants.mapped('product_id.product_tmpl_id').filtered(
+            lambda t: t.active and t.type == 'consu'
+            and 'OULABAG' not in (t.default_code or '').upper()
+        )
+        if tmpls:
+            tmpls.with_context(skip_bo_outbound=True).write({'active': False, 'rent_ok': False})
+        return len(tmpls)
+
     def _reconcile_bo_unit_count_and_stock(self, bo_sku, target_stocked, target_in_stock, base_vals, garment_name, dry_run=False):
         """
         Garantiza que cada unidad de prenda tenga su propio product.template/product.product único
@@ -867,6 +893,21 @@ class ProductTemplate(models.Model):
                             })
                         missing_avail -= 1
 
+        # Enforcement "cada unidad = 1": tras reconciliar, garantizar que cada ficha de
+        # este SKU quede con cantidad 1, sin serie y en una sola ubicacion. Corrige deriva
+        # puntual (una unidad en 2, series sueltas, multi-ubicacion) SIN reducir la flota:
+        # las fichas distintas se conservan, solo se normaliza cada unidad a 1. Es el guard
+        # automatico de la regla de inventario (antes solo existia como saneo manual).
+        if not dry_run and bo_sku:
+            operator = self.env['oulalab.barcode.operator'].sudo()
+            final_units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
+            for unit in final_units:
+                try:
+                    operator.enforce_single_unit_no_serial(unit)
+                except Exception:
+                    # No bloquear el import por una ficha puntual; queda para el saneo manual.
+                    pass
+
         return created_extra
 
     @api.model
@@ -906,6 +947,26 @@ class ProductTemplate(models.Model):
             existing_tmpls |= self.search([('x_studio_id_bo_variante', '=', variant_uuid)])
         if not existing_tmpls and garment_uuid and 'x_studio_id_bo_prenda' in self._fields:
             existing_tmpls |= self.search([('x_studio_id_bo_prenda', '=', garment_uuid), ('default_code', '=', False)])
+
+        # Validacion regla OulaLab: si BO reporta la prenda con cantidad >= 1 pero en Odoo
+        # NO existe activa y SI existe ARCHIVADA (p.ej. ya se vendio por subasta/venta
+        # directa), NO se crea una prenda nueva a ciegas. Se marca para validar: puede ser
+        # un reingreso real (reactivar la ficha) o un dato stale de BO (una prenda vendida
+        # no vuelve a estar disponible). Evita duplicar fichas de prendas ya dadas de baja.
+        if not existing_tmpls and (bo_stock_qty >= 1 or bo_avail_qty >= 1):
+            archived_tmpls = self.with_context(active_test=False)._get_candidate_units_for_bo_sku(
+                bo_sku=sku_base, garment_name=garment_name, include_non_rental=True,
+            ).mapped('product_tmpl_id').filtered(lambda t: not t.active)
+            if archived_tmpls:
+                codes = ', '.join([c for c in archived_tmpls.mapped('default_code') if c][:5]) or \
+                    ', '.join(archived_tmpls.mapped('display_name')[:3])
+                return 'skipped', archived_tmpls[:1], (
+                    f"[ALERTA] BO reporta '{sku_base or garment_name}' con stock "
+                    f"({bo_stock_qty}/{bo_avail_qty}) pero en Odoo la prenda esta ARCHIVADA "
+                    f"({codes}). No se crea una ficha nueva: validar si es un reingreso real "
+                    f"(reactivar la ficha) o un dato stale (una prenda vendida no vuelve a estar "
+                    f"disponible)."
+                )
 
         is_retired = op_status.lower() in ('retirado', 'baja', 'inactivo', 'archived')
         vals = {

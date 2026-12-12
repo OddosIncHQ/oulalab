@@ -18,6 +18,7 @@ ENTITY_SELECTION = [
     ('appointments', 'Citas Showroom (calendar.event)'),
     ('subscriptions', 'Suscripciones -> Contrato OULAPLAN (sale.order)'),
     ('payments', 'Pagos BO -> Contrato OULAPLAN (sale.order)'),
+    ('mp_preapproval', 'MP Preapproval (estado real de suscripción)'),
     ('mercadopago_sales', 'Ventas Mercado Pago -> Conciliación OULAPLAN (sale.order)'),
     ('rentals', 'Órdenes de Alquiler -> RO/STKOUT/BTL (sale.order)'),
     ('orders', 'Detalle Pedidos / Ítems -> RO/STKOUT/BTL (sale.order)'),
@@ -351,6 +352,8 @@ class OulalabBoStagingLine(models.Model):
             return env['sale.order'].upsert_from_bo_subscription(row, dry_run=dry_run)
         elif resolved_type == 'payments':
             return env['sale.order'].upsert_from_bo_payment(row, dry_run=dry_run)
+        elif resolved_type == 'mp_preapproval':
+            return env['oulalab.mp.preapproval'].upsert_from_row(row, dry_run=dry_run)
         elif resolved_type == 'mercadopago_sales':
             return env['sale.order'].upsert_from_mercadopago_sale(row, dry_run=dry_run)
         elif resolved_type == 'rentals':
