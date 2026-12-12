@@ -507,8 +507,13 @@ class ProductTemplate(models.Model):
         return list(grouped.values()), updated_units
 
     @api.model
-    def _get_candidate_units_for_bo_sku(self, bo_sku=None, garment_name=None):
+    def _get_candidate_units_for_bo_sku(self, bo_sku=None, garment_name=None, include_non_rental=False):
+        # include_non_rental=True: también considera productos con Alquiler desactivado
+        # (rent_ok=False). Se usa SOLO para detectar que una ficha ya existe (y así
+        # actualizarla en vez de duplicarla); la SELECCIÓN de unidades para arrendar
+        # mantiene el filtro rent_ok=True (include_non_rental=False, por defecto).
         Product = self.env['product.product']
+        rent_f = [] if include_non_rental else [('rent_ok', '=', True)]
         token = (bo_sku or '').strip()
         candidates = Product.browse()
 
@@ -516,7 +521,7 @@ class ProductTemplate(models.Model):
             if UUID_RE.match(token) and 'x_studio_id_bo_variante' in Product._fields:
                 direct = Product.search([
                     ('active', '=', True),
-                    ('rent_ok', '=', True),
+                    *rent_f,
                     ('x_studio_id_bo_variante', '=ilike', token),
                 ])
                 if direct:
@@ -531,7 +536,7 @@ class ProductTemplate(models.Model):
                 base_token = UNIT_SUFFIX_RE.sub('', token).strip()
                 domain = [
                     ('active', '=', True),
-                    ('rent_ok', '=', True),
+                    *rent_f,
                     '|',
                     ('x_bo_sku', '=ilike', base_token),
                     '|',
@@ -542,9 +547,9 @@ class ProductTemplate(models.Model):
 
         if not candidates and garment_name:
             name_clean = garment_name.strip()
-            candidates |= Product.search([('name', '=ilike', name_clean), ('active', '=', True), ('rent_ok', '=', True)])
+            candidates |= Product.search([('name', '=ilike', name_clean), ('active', '=', True), *rent_f])
             if not candidates and 'x_studio_descripcion' in Product._fields:
-                candidates |= Product.search([('x_studio_descripcion', '=ilike', name_clean), ('active', '=', True), ('rent_ok', '=', True)])
+                candidates |= Product.search([('x_studio_descripcion', '=ilike', name_clean), ('active', '=', True), *rent_f])
 
         return candidates.sorted(key=lambda p: (p.default_code or 'ZZZZ', p.id))
 
@@ -846,6 +851,13 @@ class ProductTemplate(models.Model):
                         ('quantity', '>', 0),
                     ])
                     if sum(max(0.0, q.quantity) for q in u_fleet) < 1.0:
+                        # No se pueden crear quants para consumibles no almacenables:
+                        # asegurar que la ficha quede como almacenable (is_storable) antes
+                        # de inicializar su stock. Evita "Quants cannot be created for
+                        # consumables or services" en fichas recién creadas desde cero.
+                        if not unit.is_storable:
+                            unit.product_tmpl_id.with_context(skip_bo_outbound=True).write({'is_storable': True})
+                            unit.product_tmpl_id.flush_recordset(['is_storable'])
                         Quant.with_context(skip_bo_outbound=True)._update_available_quantity(
                             unit, target_loc, 1.0
                         )
@@ -887,7 +899,9 @@ class ProductTemplate(models.Model):
             return 'skipped', self.browse(), 'Fila de inventario sin SKU ni nombre de prenda.'
 
         sku_base = UNIT_SUFFIX_RE.sub('', sku).strip().upper()
-        existing_tmpls = self._get_candidate_units_for_bo_sku(bo_sku=sku_base, garment_name=garment_name).mapped('product_tmpl_id')
+        existing_tmpls = self._get_candidate_units_for_bo_sku(
+            bo_sku=sku_base, garment_name=garment_name, include_non_rental=True,
+        ).mapped('product_tmpl_id')
         if not existing_tmpls and variant_uuid and 'x_studio_id_bo_variante' in self._fields:
             existing_tmpls |= self.search([('x_studio_id_bo_variante', '=', variant_uuid)])
         if not existing_tmpls and garment_uuid and 'x_studio_id_bo_prenda' in self._fields:
