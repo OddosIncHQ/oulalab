@@ -35,6 +35,13 @@ jobs:
           MP_REPORT_DAYS: '45'
         run: python scripts/export_mp_settlement.py
 
+      - name: Exportar preapproval (estado de suscripciones) de Mercado Pago
+        # continue-on-error: un fallo del preapproval no debe tumbar el resto del export.
+        continue-on-error: true
+        env:
+          MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
+        run: python scripts/export_mp_preapproval.py
+
       - name: Exportar RCV del SII (Compras y Ventas, Playwright)
         # continue-on-error: un fallo del SII no debe tumbar BO ni MP; los debug se suben igual.
         continue-on-error: true
