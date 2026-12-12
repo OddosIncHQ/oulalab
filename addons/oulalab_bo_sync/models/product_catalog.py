@@ -867,6 +867,21 @@ class ProductTemplate(models.Model):
                             })
                         missing_avail -= 1
 
+        # Enforcement "cada unidad = 1": tras reconciliar, garantizar que cada ficha de
+        # este SKU quede con cantidad 1, sin serie y en una sola ubicacion. Corrige deriva
+        # puntual (una unidad en 2, series sueltas, multi-ubicacion) SIN reducir la flota:
+        # las fichas distintas se conservan, solo se normaliza cada unidad a 1. Es el guard
+        # automatico de la regla de inventario (antes solo existia como saneo manual).
+        if not dry_run and bo_sku:
+            operator = self.env['oulalab.barcode.operator'].sudo()
+            final_units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
+            for unit in final_units:
+                try:
+                    operator.enforce_single_unit_no_serial(unit)
+                except Exception:
+                    # No bloquear el import por una ficha puntual; queda para el saneo manual.
+                    pass
+
         return created_extra
 
     @api.model
