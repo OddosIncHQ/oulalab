@@ -224,7 +224,7 @@
                 <filter name="rev_approved" string="Aprobados" domain="[('review_decision', '=', 'approved')]"/>
                 <filter name="rev_applied" string="Aplicados" domain="[('review_decision', '=', 'applied')]"/>
                 <filter name="rev_discarded" string="Descartados" domain="[('review_decision', '=', 'discarded')]"/>
-                <group expand="0" string="Agrupar por">
+                <group string="Agrupar por">
                     <filter name="gb_validation" string="Estado de validación" context="{'group_by': 'validation_status'}"/>
                     <filter name="gb_action" string="Acción proyectada" context="{'group_by': 'projected_action'}"/>
                     <filter name="gb_review" string="Decisión de revisión" context="{'group_by': 'review_decision'}"/>
