@@ -240,6 +240,20 @@ class LiquidationAuction(models.Model):
                 ) % {"code": rec.product_id.display_name, "item": item.name,
                      "state": dict(item._fields["state"].selection).get(item.state)})
 
+    def write(self, vals):
+        res = super().write(vals)
+        if vals.get("state") == "sold":
+            self._archive_sold_product()
+        return res
+
+    def _archive_sold_product(self):
+        """Regla OulaLab: una prenda adjudicada en subasta se archiva y sale de las
+        vistas (aunque quede en cantidad 0 interna). product_id es la product.template."""
+        for rec in self:
+            tmpl = rec.product_id
+            if tmpl and tmpl.active:
+                tmpl.with_context(skip_bo_outbound=True).write({"active": False, "rent_ok": False})
+
     def action_move_to_shop(self):
         """Subastas desiertas o canceladas → ventas directas en borrador.
 

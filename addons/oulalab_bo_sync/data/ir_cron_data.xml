@@ -30,5 +30,15 @@
             <field name="interval_type">days</field>
             <field name="active">True</field>
         </record>
+
+        <record id="ir_cron_oulalab_archive_sold_garments" model="ir.cron">
+            <field name="name">OulaLab: Archivar Prendas Vendidas (Subasta / Venta Directa)</field>
+            <field name="model_id" ref="product.model_product_template"/>
+            <field name="state">code</field>
+            <field name="code">model.cron_archive_sold_garments()</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">days</field>
+            <field name="active">True</field>
+        </record>
     </data>
 </odoo>
