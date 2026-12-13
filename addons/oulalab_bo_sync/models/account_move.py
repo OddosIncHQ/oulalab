@@ -79,6 +79,34 @@ class AccountMove(models.Model):
     x_bo_mp_device_id = fields.Char(string='ID Dispositivo POS MP', readonly=True, copy=False)
     x_bo_tax_last_sync_at = fields.Datetime(string='Última Validación SII / MP', readonly=True, copy=False)
 
+    # --- Trazabilidad del cobro de suscripción que originó la factura ---
+    # x_bo_subscription_id: el ID del contrato de suscripción de Mercado Pago que generó
+    #   el cobro mensual. Es por contrato, así que se propaga (computado, almacenado) desde
+    #   el pedido de venta (contrato OULAPLAN) origen de la factura.
+    # x_bo_mp_external_ref: la referencia del pago de Mercado Pago asociado a ESTA factura
+    #   en particular (mapeado por periodo/fecha al pago del mes). Lo estampa la
+    #   sincronización de pagos BO (sale.order.upsert_from_bo_payment), no es computado.
+    x_bo_subscription_id = fields.Char(
+        string='ID Contrato Suscripción MP',
+        compute='_compute_x_bo_subscription_ref',
+        store=True, readonly=True, index=True, copy=False,
+        help='ID del contrato de suscripción de Mercado Pago (preapproval) que generó este '
+             'cobro mensual. Se propaga desde el pedido de venta (contrato OULAPLAN) origen.',
+    )
+    x_bo_mp_external_ref = fields.Char(
+        string='Referencia Pago MP (Factura)',
+        index=True, readonly=True, copy=False,
+        help='Referencia externa del pago de Mercado Pago asociado a esta factura en '
+             'particular (mapeado por periodo/fecha al pago del mes). La estampa la '
+             'sincronización de pagos BO.',
+    )
+
+    @api.depends('line_ids.sale_line_ids.order_id.x_bo_subscription_id')
+    def _compute_x_bo_subscription_ref(self):
+        for move in self:
+            order = move.line_ids.sale_line_ids.order_id[:1]
+            move.x_bo_subscription_id = (order.x_bo_subscription_id or False) if order else False
+
     @api.model
     def _normalize_folio_str(self, raw_folio):
         s = str(raw_folio or '').strip()
