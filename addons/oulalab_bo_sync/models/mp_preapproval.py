@@ -25,9 +25,10 @@ class OulalabMpPreapproval(models.Model):
     amount = fields.Float(string='Monto')
     last_sync_at = fields.Datetime(string='Ultima sincronizacion', readonly=True)
 
-    _sql_constraints = [
-        ('mp_id_uniq', 'unique(mp_id)', 'El ID de preapproval de MP debe ser unico.'),
-    ]
+    _mp_id_uniq = models.Constraint(
+        'unique(mp_id)',
+        'El ID de preapproval de MP debe ser unico.',
+    )
 
     # Estados MP considerados "suscripcion vigente" vs "dada de baja".
     ACTIVE_STATES = ('authorized', 'pending')
