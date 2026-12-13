@@ -723,6 +723,12 @@ class SaleOrder(models.Model):
         if not dry_run:
             if vals:
                 sub.write(self._filter_existing_fields(vals))
+            # Estampar la referencia del pago en la factura del MISMO periodo (match por fecha),
+            # para dejar en cada factura la ref MP del pago que la cubrió (trazabilidad por factura).
+            if ref_raw and paid_dt:
+                inv = sub._bo_invoice_for_payment_period(paid_dt)
+                if inv and 'x_bo_mp_external_ref' in inv._fields:
+                    inv.x_bo_mp_external_ref = ref_raw
             sub.message_post(
                 body=Markup(
                     f"<b>Referencia de Pago BO ({pay_id}) — Solo informativo (conciliación contable vía MP/Cartola)</b><br/>"
@@ -731,6 +737,32 @@ class SaleOrder(models.Model):
                 )
             )
         return 'updated', sub, f"Referencia pago BO ({status_raw} - {amount_clp:,.0f} CLP) registrada en {sub.name} (sin alterar precios ni conciliación MP)"
+
+    def _bo_invoice_for_payment_period(self, pay_dt):
+        """Factura (out_invoice) de este contrato cuyo periodo corresponde al pago.
+
+        Match por mes calendario de la fecha de factura vs. la fecha de pago; si no hay
+        factura en ese mes, la más cercana dentro de 25 días. Devuelve recordset vacío
+        si no hay candidata razonable (no fuerza un match lejano)."""
+        self.ensure_one()
+        Move = self.env['account.move']
+        if not pay_dt or 'invoice_ids' not in self._fields:
+            return Move.browse()
+        pay_d = pay_dt.date()
+        invs = self.invoice_ids.filtered(
+            lambda m: m.move_type == 'out_invoice' and m.invoice_date
+        )
+        if not invs:
+            return Move.browse()
+        same = invs.filtered(
+            lambda m: m.invoice_date.year == pay_d.year and m.invoice_date.month == pay_d.month
+        )
+        if same:
+            return same.sorted('invoice_date')[-1:]
+        nearest = min(invs, key=lambda m: abs((m.invoice_date - pay_d).days))
+        if abs((nearest.invoice_date - pay_d).days) <= 25:
+            return nearest
+        return Move.browse()
 
     @api.model
     def _contract_from_validated_payment(self, status_raw, client_name, partner,
