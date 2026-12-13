@@ -738,30 +738,59 @@ class SaleOrder(models.Model):
             )
         return 'updated', sub, f"Referencia pago BO ({status_raw} - {amount_clp:,.0f} CLP) registrada en {sub.name} (sin alterar precios ni conciliación MP)"
 
-    def _bo_invoice_for_payment_period(self, pay_dt):
-        """Factura (out_invoice) de este contrato cuyo periodo corresponde al pago.
+    # Periodo de servicio declarado en la glosa de la línea de factura, p.ej.
+    # "1 mes 27-09-2026 hasta 26-10-2026". Es el periodo REAL que cubre el pago,
+    # aunque la factura se haya emitido el mes siguiente.
+    _BO_GLOSA_PERIOD_RE = re.compile(r'(\d{2}-\d{2}-\d{4})\s+hasta\s+(\d{2}-\d{2}-\d{4})')
 
-        Match por mes calendario de la fecha de factura vs. la fecha de pago; si no hay
-        factura en ese mes, la más cercana dentro de 25 días. Devuelve recordset vacío
-        si no hay candidata razonable (no fuerza un match lejano)."""
+    def _bo_invoice_for_payment_period(self, pay_dt):
+        """Factura (out_invoice) de este contrato cuyo PERIODO corresponde al pago.
+
+        Prioridad de match:
+        1. Periodo declarado en la glosa de la línea ("DD-MM-YYYY hasta DD-MM-YYYY"):
+           la factura cuyo periodo CONTIENE la fecha del pago. Es el criterio correcto
+           porque la factura puede emitirse el mes siguiente pero su glosa indica el
+           periodo que cubre.
+        2. Fallback: mes calendario de la fecha de factura == mes del pago.
+        3. Fallback: la factura por fecha más cercana dentro de 25 días.
+        Devuelve recordset vacío si no hay candidata razonable."""
         self.ensure_one()
         Move = self.env['account.move']
         if not pay_dt or 'invoice_ids' not in self._fields:
             return Move.browse()
         pay_d = pay_dt.date()
-        invs = self.invoice_ids.filtered(
-            lambda m: m.move_type == 'out_invoice' and m.invoice_date
-        )
+        invs = self.invoice_ids.filtered(lambda m: m.move_type == 'out_invoice')
         if not invs:
             return Move.browse()
-        same = invs.filtered(
+
+        # 1. Por periodo de la glosa (contención de la fecha de pago).
+        for inv in invs:
+            for line in inv.invoice_line_ids:
+                mt = self._BO_GLOSA_PERIOD_RE.search(line.name or '')
+                if not mt:
+                    continue
+                try:
+                    d1 = datetime.strptime(mt.group(1), '%d-%m-%Y').date()
+                    d2 = datetime.strptime(mt.group(2), '%d-%m-%Y').date()
+                except ValueError:
+                    continue
+                if d1 <= pay_d <= d2:
+                    return inv
+                break  # una línea de plan por factura basta
+
+        # 2. Por mes de la fecha de factura.
+        dated = invs.filtered(lambda m: m.invoice_date)
+        same = dated.filtered(
             lambda m: m.invoice_date.year == pay_d.year and m.invoice_date.month == pay_d.month
         )
         if same:
             return same.sorted('invoice_date')[-1:]
-        nearest = min(invs, key=lambda m: abs((m.invoice_date - pay_d).days))
-        if abs((nearest.invoice_date - pay_d).days) <= 25:
-            return nearest
+
+        # 3. Más cercana por fecha de factura dentro de 25 días.
+        if dated:
+            nearest = min(dated, key=lambda m: abs((m.invoice_date - pay_d).days))
+            if abs((nearest.invoice_date - pay_d).days) <= 25:
+                return nearest
         return Move.browse()
 
     @api.model
