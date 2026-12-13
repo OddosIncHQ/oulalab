@@ -467,8 +467,15 @@ class OulalabBoImportWizard(models.TransientModel):
             'orders': 'sale.order',
             'inventory_reservations': 'sale.order',
             'return_orders': 'sale.order',
+            'mp_preapproval': 'oulalab.mp.preapproval',
         }
-        target_model = model_map[resolved_type]
+        target_model = model_map.get(resolved_type)
+        if not target_model:
+            raise UserError(
+                f"Tipo de entidad '{resolved_type}' detectado pero sin modelo destino "
+                f"configurado en model_map del importador. No se puede importar hasta "
+                f"agregar su mapeo."
+            )
 
         filter_parts = []
         if skipped_dup_garments:

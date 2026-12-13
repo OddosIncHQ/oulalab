@@ -20,6 +20,9 @@ ENTITY_PRIORITY = {
     'customers': 90,
     'leads': 100,
     'appointments': 110,
+    # MP preapproval antes que suscripciones: el estado real de la baja en Mercado Pago
+    # debe cargarse primero para que el cruce anti-falso-churn pueda confirmar cancelaciones.
+    'mp_preapproval': 115,
     'subscriptions': 120,
     'payments': 130,
     'mercadopago_sales': 140,
