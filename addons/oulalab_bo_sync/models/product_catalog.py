@@ -527,11 +527,17 @@ class ProductTemplate(models.Model):
         return list(grouped.values()), updated_units
 
     @api.model
-    def _get_candidate_units_for_bo_sku(self, bo_sku=None, garment_name=None, include_non_rental=False):
+    def _get_candidate_units_for_bo_sku(self, bo_sku=None, garment_name=None, include_non_rental=False, allow_name_fallback=True):
         # include_non_rental=True: también considera productos con Alquiler desactivado
         # (rent_ok=False). Se usa SOLO para detectar que una ficha ya existe (y así
         # actualizarla en vez de duplicarla); la SELECCIÓN de unidades para arrendar
         # mantiene el filtro rent_ok=True (include_non_rental=False, por defecto).
+        # allow_name_fallback=False: NO caer al match por nombre/descripción de prenda
+        # cuando el SKU no encuentra unidad. El nombre de prenda es COMPARTIDO por todas
+        # las tallas (p.ej. "Abrigo Balmoral" = M, S, XS, L, XL), así que el fallback
+        # pega una talla vacía a la unidad de otra talla. En inventario el match debe ser
+        # estricto por SKU/talla (allow_name_fallback=False) para evitar esas falsas
+        # incongruencias y, peor, que el reconcile toque la unidad de otra talla.
         Product = self.env['product.product']
         rent_f = [] if include_non_rental else [('rent_ok', '=', True)]
         token = (bo_sku or '').strip()
@@ -565,7 +571,7 @@ class ProductTemplate(models.Model):
                 ]
                 candidates |= Product.search(domain)
 
-        if not candidates and garment_name:
+        if allow_name_fallback and not candidates and garment_name:
             name_clean = garment_name.strip()
             candidates |= Product.search([('name', '=ilike', name_clean), ('active', '=', True), *rent_f])
             if not candidates and 'x_studio_descripcion' in Product._fields:
@@ -833,7 +839,7 @@ class ProductTemplate(models.Model):
         con cantidad = 1 sin uso de números de serie/lote (tracking='none'), ubicando las unidades
         disponibles en 'Oui/Bod Shw Rm' (Racks TCN o Garmets BTL).
         """
-        units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
+        units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name, allow_name_fallback=False)
         tmpls = units.mapped('product_tmpl_id')
         avail_locs, reserved_locs = self._get_bo_rental_locations()
         fleet_locs = avail_locs | reserved_locs
@@ -888,7 +894,7 @@ class ProductTemplate(models.Model):
                 created_extra += 1
 
         if not dry_run and target_loc and bo_sku:
-            units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
+            units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name, allow_name_fallback=False)
             avail_quants = Quant.search([
                 ('product_id', 'in', units.ids),
                 ('location_id', 'in', avail_locs.ids),
@@ -931,7 +937,7 @@ class ProductTemplate(models.Model):
         # automatico de la regla de inventario (antes solo existia como saneo manual).
         if not dry_run and bo_sku:
             operator = self.env['oulalab.barcode.operator'].sudo()
-            final_units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
+            final_units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name, allow_name_fallback=False)
             for unit in final_units:
                 try:
                     operator.enforce_single_unit_no_serial(unit)
@@ -972,7 +978,7 @@ class ProductTemplate(models.Model):
 
         sku_base = UNIT_SUFFIX_RE.sub('', sku).strip().upper()
         existing_tmpls = self._get_candidate_units_for_bo_sku(
-            bo_sku=sku_base, garment_name=garment_name, include_non_rental=True,
+            bo_sku=sku_base, garment_name=garment_name, include_non_rental=True, allow_name_fallback=False,
         ).mapped('product_tmpl_id')
         if not existing_tmpls and variant_uuid and 'x_studio_id_bo_variante' in self._fields:
             existing_tmpls |= self.search([('x_studio_id_bo_variante', '=', variant_uuid)])
@@ -986,7 +992,7 @@ class ProductTemplate(models.Model):
         # no vuelve a estar disponible). Evita duplicar fichas de prendas ya dadas de baja.
         if not existing_tmpls and (bo_stock_qty >= 1 or bo_avail_qty >= 1):
             archived_tmpls = self.with_context(active_test=False)._get_candidate_units_for_bo_sku(
-                bo_sku=sku_base, garment_name=garment_name, include_non_rental=True,
+                bo_sku=sku_base, garment_name=garment_name, include_non_rental=True, allow_name_fallback=False,
             ).mapped('product_tmpl_id').filtered(lambda t: not t.active)
             if archived_tmpls:
                 codes = ', '.join([c for c in archived_tmpls.mapped('default_code') if c][:5]) or \
