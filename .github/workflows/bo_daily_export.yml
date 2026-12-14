@@ -62,3 +62,16 @@ jobs:
             bo_exports/*.csv.gz
             bo_debug/*.png
           retention-days: 7
+
+      - name: Importar a Odoo (sincronización automática)
+        if: always()
+        continue-on-error: true
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          # all = aplicar todos los lotes válidos | safe = aplicar solo bajo riesgo
+          # y dejar los financieros en revisión | none = solo crear lotes a revisar
+          ODOO_SYNC_APPLY: safe
+        run: python scripts/import_to_odoo.py
