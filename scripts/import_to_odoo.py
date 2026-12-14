@@ -48,8 +48,6 @@ SAFE_ENTITIES = {
 }
 # CSVs que NO van por este sync (contabilidad: se importan en oulalab_buk_sii_import).
 SKIP_TOKENS = ("settlement", "rcv_", "mp_tax", "sii_")
-# Prioridad de aplicacion: preapproval y subscriptions primero (anti falso-churn).
-APPLY_ORDER = {"mp_preapproval": 0, "subscriptions": 1}
 
 
 def main():
@@ -101,10 +99,13 @@ def main():
         print("Modo 'none' (o sin lotes): quedan en la bandeja de revision. Listo.")
         return
 
-    # 3. Aprobar y aplicar segun el modo elegido.
+    # 3. Aprobar y aplicar en el MISMO orden de creacion (= orden de prioridad del
+    #    asistente: ... customers(9) ... mp_preapproval(12), subscriptions(13),
+    #    payments(14) ...). El id creciente preserva ese orden y respeta las
+    #    dependencias (partner antes que suscripcion; preapproval antes que subscripcion).
     batches = call("oulalab.bo.staging.batch", "read", batch_ids,
                    {"fields": ["id", "entity_type"]})
-    batches.sort(key=lambda b: APPLY_ORDER.get(b["entity_type"], 9))
+    batches.sort(key=lambda b: b["id"])
     applied, held = [], []
     for b in batches:
         ent = b["entity_type"]
