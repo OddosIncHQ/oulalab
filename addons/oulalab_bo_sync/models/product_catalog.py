@@ -2,7 +2,8 @@ import re
 import base64
 import urllib.request
 from markupsafe import Markup
-from odoo import api, fields, models
+from odoo import _, api, fields, models
+from odoo.exceptions import ValidationError
 
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 UNIT_SUFFIX_RE = re.compile(r'-\d{4,6}$')
@@ -150,6 +151,45 @@ class ProductTag(models.Model):
 
 class ProductTemplate(models.Model):
     _inherit = 'product.template'
+
+    @api.constrains('categ_id', 'barcode', 'default_code', 'active')
+    def _check_no_rental_sale_category_duplicate(self):
+        """Regla OulaLab: una misma prenda (por barcode o referencia interna) no puede
+        existir a la vez en una categoría de ARRIENDO (árbol 'Leaseback Products') y en
+        la de VENTA ('Venta Directa y Subastas'). Arriendo y venta son excluyentes: al
+        retirar una prenda a venta debe cambiar de categoría, no duplicarse."""
+        Categ = self.env['product.category']
+        rental_root = Categ.search([('name', '=', 'Leaseback Products')], limit=1)
+        sale_root = Categ.search([('name', '=', 'Venta Directa y Subastas')], limit=1)
+        if not rental_root or not sale_root:
+            return
+        rental_ids = set(Categ.search([('id', 'child_of', rental_root.id)]).ids)
+        sale_ids = set(Categ.search([('id', 'child_of', sale_root.id)]).ids)
+        for rec in self.filtered('active'):
+            cat = rec.categ_id.id
+            if cat in rental_ids:
+                opposite = list(sale_ids)
+            elif cat in sale_ids:
+                opposite = list(rental_ids)
+            else:
+                continue
+            keys = []
+            if rec.barcode:
+                keys.append(('barcode', '=', rec.barcode))
+            if rec.default_code:
+                keys.append(('default_code', '=', rec.default_code))
+            if not keys:
+                continue
+            key_dom = (['|'] * (len(keys) - 1)) + keys
+            conflict = self.sudo().search(
+                [('id', '!=', rec.id), ('active', '=', True),
+                 ('categ_id', 'in', opposite)] + key_dom, limit=1)
+            if conflict:
+                raise ValidationError(_(
+                    "«%(code)s» no puede estar en arriendo y en venta a la vez: ya existe "
+                    "«%(other)s» con el mismo código/barcode en la categoría opuesta. Una "
+                    "prenda retirada a venta debe cambiar de categoría, no duplicarse."
+                ) % {'code': rec.display_name, 'other': conflict.display_name})
 
     x_bo_operational_status = fields.Char(string='Estado Operativo BO', copy=False)
     x_bo_photo_urls = fields.Text(string='URLs Fotos BO', copy=False)
@@ -741,7 +781,9 @@ class ProductTemplate(models.Model):
             'type': 'consu',
             'tracking': 'none',
             'is_storable': True,
-            'sale_ok': True,
+            # Prenda de catálogo = arriendo: NO marcar como venta. Pasa a venta solo
+            # cuando se retira/liquida (regla OulaLab: alquiler y venta son excluyentes).
+            'sale_ok': False,
             'rent_ok': True,
             **vals,
         }
@@ -795,7 +837,14 @@ class ProductTemplate(models.Model):
             and 'OULABAG' not in (t.default_code or '').upper()
         )
         if tmpls:
-            tmpls.with_context(skip_bo_outbound=True).write({'active': False, 'rent_ok': False})
+            # Prenda vendida: queda como venta (sale_ok), deja de arrendarse (rent_ok) y se
+            # archiva. Archivar también la(s) variante(s): el write sobre la plantilla no
+            # siempre cascada a product.product, dejando variantes activas huérfanas.
+            tmpls.with_context(skip_bo_outbound=True).write(
+                {'active': False, 'rent_ok': False, 'sale_ok': True})
+            variants = tmpls.with_context(active_test=False).mapped('product_variant_ids')
+            variants.filtered(lambda v: v.active).with_context(skip_bo_outbound=True).write(
+                {'active': False})
         return len(tmpls)
 
     def _reconcile_bo_unit_count_and_stock(self, bo_sku, target_stocked, target_in_stock, base_vals, garment_name, dry_run=False):
@@ -848,7 +897,9 @@ class ProductTemplate(models.Model):
                         'name': garment_name or bo_sku,
                         'x_studio_descripcion': garment_name or False,
                         'type': 'consu',
-                        'sale_ok': True,
+                        # La unidad hereda el modo del maestro: si es arrendable (rent_ok),
+                        # NO es de venta; si está retirada, sí. Alquiler y venta excluyentes.
+                        'sale_ok': not base_vals.get('rent_ok', True),
                         'rent_ok': True,
                         **unit_specific_vals,
                     }
@@ -971,6 +1022,9 @@ class ProductTemplate(models.Model):
         is_retired = op_status.lower() in ('retirado', 'baja', 'inactivo', 'archived')
         vals = {
             'rent_ok': not is_retired,
+            # Venta y arriendo excluyentes: una prenda retirada pasa a venta (sale_ok=True)
+            # y deja de ser arrendable; una prenda en flota es arriendo y NO venta.
+            'sale_ok': is_retired,
             'tracking': 'none',
             'x_bo_sku': sku_base or False,
         }
@@ -1056,7 +1110,7 @@ class ProductTemplate(models.Model):
             'type': 'consu',
             'tracking': 'none',
             'is_storable': True,
-            'sale_ok': True,
+            'sale_ok': is_retired,
             'rent_ok': not is_retired,
             **vals,
         }

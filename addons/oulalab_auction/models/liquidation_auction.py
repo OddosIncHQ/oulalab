@@ -252,7 +252,14 @@ class LiquidationAuction(models.Model):
         for rec in self:
             tmpl = rec.product_id
             if tmpl and tmpl.active:
-                tmpl.with_context(skip_bo_outbound=True).write({"active": False, "rent_ok": False})
+                # Vendida en subasta: queda como venta, deja de arrendarse y se archiva.
+                tmpl.with_context(skip_bo_outbound=True).write(
+                    {"active": False, "rent_ok": False, "sale_ok": True})
+                # Archivar también la(s) variante(s): el write sobre la plantilla no siempre
+                # cascada a product.product (deja variantes activas huérfanas).
+                variants = tmpl.with_context(active_test=False).product_variant_ids
+                variants.filtered(lambda v: v.active).with_context(
+                    skip_bo_outbound=True).write({"active": False})
 
     def action_move_to_shop(self):
         """Subastas desiertas o canceladas → ventas directas en borrador.
