@@ -2,7 +2,8 @@ import re
 import base64
 import urllib.request
 from markupsafe import Markup
-from odoo import api, fields, models
+from odoo import _, api, fields, models
+from odoo.exceptions import ValidationError
 
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 UNIT_SUFFIX_RE = re.compile(r'-\d{4,6}$')
@@ -150,6 +151,45 @@ class ProductTag(models.Model):
 
 class ProductTemplate(models.Model):
     _inherit = 'product.template'
+
+    @api.constrains('categ_id', 'barcode', 'default_code', 'active')
+    def _check_no_rental_sale_category_duplicate(self):
+        """Regla OulaLab: una misma prenda (por barcode o referencia interna) no puede
+        existir a la vez en una categoría de ARRIENDO (árbol 'Leaseback Products') y en
+        la de VENTA ('Venta Directa y Subastas'). Arriendo y venta son excluyentes: al
+        retirar una prenda a venta debe cambiar de categoría, no duplicarse."""
+        Categ = self.env['product.category']
+        rental_root = Categ.search([('name', '=', 'Leaseback Products')], limit=1)
+        sale_root = Categ.search([('name', '=', 'Venta Directa y Subastas')], limit=1)
+        if not rental_root or not sale_root:
+            return
+        rental_ids = set(Categ.search([('id', 'child_of', rental_root.id)]).ids)
+        sale_ids = set(Categ.search([('id', 'child_of', sale_root.id)]).ids)
+        for rec in self.filtered('active'):
+            cat = rec.categ_id.id
+            if cat in rental_ids:
+                opposite = list(sale_ids)
+            elif cat in sale_ids:
+                opposite = list(rental_ids)
+            else:
+                continue
+            keys = []
+            if rec.barcode:
+                keys.append(('barcode', '=', rec.barcode))
+            if rec.default_code:
+                keys.append(('default_code', '=', rec.default_code))
+            if not keys:
+                continue
+            key_dom = (['|'] * (len(keys) - 1)) + keys
+            conflict = self.sudo().search(
+                [('id', '!=', rec.id), ('active', '=', True),
+                 ('categ_id', 'in', opposite)] + key_dom, limit=1)
+            if conflict:
+                raise ValidationError(_(
+                    "«%(code)s» no puede estar en arriendo y en venta a la vez: ya existe "
+                    "«%(other)s» con el mismo código/barcode en la categoría opuesta. Una "
+                    "prenda retirada a venta debe cambiar de categoría, no duplicarse."
+                ) % {'code': rec.display_name, 'other': conflict.display_name})
 
     x_bo_operational_status = fields.Char(string='Estado Operativo BO', copy=False)
     x_bo_photo_urls = fields.Text(string='URLs Fotos BO', copy=False)
