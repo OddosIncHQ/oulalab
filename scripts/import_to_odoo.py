@@ -29,10 +29,12 @@ import os
 import sys
 import xmlrpc.client
 
-URL = os.environ["ODOO_URL"].rstrip("/")
-DB = os.environ["ODOO_DB"]
-LOGIN = os.environ["ODOO_LOGIN"]
-API_KEY = os.environ["ODOO_API_KEY"]
+# .strip() en todas: evita que un espacio o salto de linea pegado por error en
+# el secret de GitHub rompa la autenticacion (la key/login quedarian "sucios").
+URL = os.environ["ODOO_URL"].strip().rstrip("/")
+DB = os.environ["ODOO_DB"].strip()
+LOGIN = os.environ["ODOO_LOGIN"].strip()
+API_KEY = os.environ["ODOO_API_KEY"].strip()
 APPLY = os.environ.get("ODOO_SYNC_APPLY", "safe").strip().lower()
 EXPORT_DIR = os.environ.get("BO_EXPORT_DIR", "bo_exports")
 
