@@ -19,7 +19,7 @@ jobs:
 
       - name: Instalar dependencias
         run: |
-          pip install playwright requests
+          pip install playwright requests openpyxl
           playwright install chromium
           playwright install-deps chromium
 
@@ -52,15 +52,58 @@ jobs:
           SII_MONTHS: '2'
         run: python scripts/export_sii_rcv.py
 
-      - name: Subir ZIP con los CSVs del día
+      - name: Exportar centralización contable de BUK (API)
+        # Mes de remuneración cerrado (el anterior), vía API de BUK. Sin el secret
+        # BUK_API_TOKEN el paso se omite sin error. Corre aunque falle BO (es independiente)
+        # y continue-on-error: un fallo de BUK no debe tumbar el resto del export.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          BUK_API_TOKEN: ${{ secrets.BUK_API_TOKEN }}
+          BUK_URL: https://blacksheep.buk.cl
+          BUK_MONTHS: '1'
+        run: python scripts/export_buk.py
+
+      - name: Preparar carpeta de Contabilidad (settlement MP + RCV SII + BUK)
+        if: always()
+        run: |
+          mkdir -p contabilidad
+          cp bo_exports/settlement* contabilidad/ 2>/dev/null || true
+          cp bo_exports/RCV_* contabilidad/ 2>/dev/null || true
+          ls -la contabilidad
+
+      # ZIP 1: módulo sync (oulalab_bo_sync). Solo CSVs operativos de BO; se excluyen
+      # los contables (mismos tokens que SKIP_TOKENS de scripts/import_to_odoo.py).
+      - name: Subir ZIP para Sincronización BO (módulo sync)
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bo-csvs-${{ github.run_id }}
+          name: sync-bo-${{ github.run_id }}
           path: |
             bo_exports/*.csv
             bo_exports/*.csv.gz
-            bo_debug/*.png
+            !bo_exports/settlement*
+            !bo_exports/RCV_*
+            !bo_exports/*sii_*
+            !bo_exports/*mp_tax*
+          retention-days: 7
+
+      # ZIP 2: módulo de Contabilidad (oulalab_buk_sii_import > Carga Diaria Contable).
+      - name: Subir ZIP para Contabilidad (settlement MP + RCV SII + BUK)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: contabilidad-${{ github.run_id }}
+          path: contabilidad/
+          retention-days: 7
+
+      - name: Subir capturas de depuración (solo si hubo fallos)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debug-${{ github.run_id }}
+          path: bo_debug/*.png
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Importar a Odoo (sincronización automática)

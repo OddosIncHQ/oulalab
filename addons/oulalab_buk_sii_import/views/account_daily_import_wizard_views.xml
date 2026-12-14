@@ -9,9 +9,10 @@
                     <div class="oe_title">
                         <h1>Carga Diaria Contable</h1>
                         <p>
-                            Sube el <b>.zip del GitHub Action</b> (bo-csvs-...). El asistente
-                            extrae solo el <b>settlement de Mercado Pago</b> y los <b>RCV del SII</b>
-                            y los importa a contabilidad. Los CSV de BackOffice se ignoran aquí.
+                            Sube el <b>.zip de Contabilidad del GitHub Action</b> (contabilidad-...).
+                            El asistente importa el <b>settlement de Mercado Pago</b>, los <b>RCV del SII</b>
+                            y la <b>centralización de remuneraciones de BUK</b> (un mes ya importado se omite).
+                            Los CSV de BackOffice se ignoran aquí.
                         </p>
                     </div>
                     <group>
