@@ -329,58 +329,38 @@ class ProductTemplate(models.Model):
         return {k: v for k, v in vals.items() if k in self._fields}
 
     # -------------------------------------------------------------------------
-    # MAPA DE UBICACIONES FÍSICAS (Bod Shw Rm = Disponible | OPR & Alquileres = Reservado)
+    # MAPA DE UBICACIONES FÍSICAS (fuente: oulalab.bo.stock.config | Disponible vs Flota en uso)
     # -------------------------------------------------------------------------
     @api.model
     def _get_bo_rental_locations(self):
         """
-        Retorna:
-        - avail_locs: Ubicaciones internas bajo 'Bod Shw Rm' (The Collection/TCN Garments/Racks, BTL/Garmets BTL, etc.),
-          excluyendo 'Sale Assets' (Liquidaciones) y 'Repuestos'.
-        - reserved_locs: Ubicaciones operativas y de arriendo activo ('Oui/OPR/*' y 'Oui/Alquileres*'):
-          Prep. Orders, Packing Zone, Alquileres (TCN/BTL), PickUp Returns, QC, Int. Sanitize, 5aSec, Reparaciones Internas.
+        Fuente de verdad: oulalab.bo.stock.config (IDs de ubicación + child_of),
+        robusto a renombres y re-parentings del árbol de stock (Odoo reorganizó
+        la jerarquía: desapareció 'Bod Shw Rm', 'Oui' pasó a view, etc.).
+        - avail_locs: árbol DISPONIBLE/booking (available_location_ids): Racks + Garmets BTL.
+        - reserved_locs: resto de la flota EN USO/PROCESO (fleet - available):
+          Alquiler TCN/BTL, Clutch Rentals, QC, Returns, Prep, Packing, 5àsec,
+          Reparaciones, Sanitize, Repair, Repuestos, Sale Assets, y las showroom
+          NO disponibles (Clutch BTL, Oulabags BTL, TCN Clutches, TCN Rental Packaging).
+        Solo si el config quedara vacío (DB nueva) se cae a una heurística por nombre.
         """
         Location = self.env['stock.location']
-        shw_roots = Location.search([
-            ('usage', '=', 'internal'),
-            '|',
-            ('complete_name', '=', 'Oui/Bod Shw Rm'),
-            ('complete_name', 'ilike', 'Bod Shw Rm'),
-        ])
-        excluded_shw = Location.search([
-            ('usage', '=', 'internal'),
-            '|',
-            ('complete_name', 'ilike', 'Bod Shw Rm/Sale Assets'),
-            ('complete_name', 'ilike', 'Bod Shw Rm/Repuestos'),
-        ])
+        stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
+        avail_locs = stock_cfg.get_available_locations_tree()
+        fleet_locs = stock_cfg.get_fleet_locations_tree()
+        reserved_locs = fleet_locs - avail_locs
 
-        if shw_roots:
-            avail_locs = Location.search([
-                ('usage', '=', 'internal'),
-                ('id', 'child_of', shw_roots.ids),
+        # Fallback de seguridad (config sin ubicaciones): tolerante a la jerarquía.
+        if not avail_locs:
+            roots = Location.search([
+                '|',
+                ('complete_name', 'ilike', 'TCN Garments/Racks'),
+                ('complete_name', 'ilike', 'Garmets BTL'),
             ])
-            if excluded_shw:
-                excluded_tree = Location.search([('id', 'child_of', excluded_shw.ids)])
-                avail_locs -= excluded_tree
-        else:
-            stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
-            avail_locs = stock_cfg.get_available_locations_tree()
-
-        opr_roots = Location.search([
-            ('usage', '=', 'internal'),
-            '|', '|',
-            ('complete_name', '=ilike', 'Oui/OPR%'),
-            ('complete_name', '=ilike', 'Oui/Alquileres%'),
-            ('complete_name', 'ilike', '/Alquiler%'),
-        ])
-        if opr_roots:
-            reserved_locs = Location.search([
-                ('usage', '=', 'internal'),
-                ('id', 'child_of', opr_roots.ids),
-            ])
-        else:
-            stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
-            reserved_locs = stock_cfg.get_fleet_locations_tree() - avail_locs
+            avail_locs = Location.search([('id', 'child_of', roots.ids)]) if roots else Location.browse()
+        if not reserved_locs:
+            fleet_internal = Location.search([('usage', 'in', ('internal', 'transit'))])
+            reserved_locs = fleet_internal - avail_locs
 
         return avail_locs, (reserved_locs - avail_locs)
 
