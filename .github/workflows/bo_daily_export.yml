@@ -104,6 +104,9 @@ jobs:
           ODOO_DB: ${{ secrets.ODOO_DB }}
           ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
           ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          # uid de cano (dueño de la API key). Respaldo si authenticate() rechaza la key:
+          # el script verifica que ese uid tenga el login ODOO_LOGIN antes de usarlo.
+          ODOO_UID: '2'
           # all = aplicar todos los lotes válidos | safe = aplicar solo bajo riesgo
           # y dejar los financieros en revisión | none = solo crear lotes a revisar
           ODOO_SYNC_APPLY: safe

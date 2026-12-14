@@ -12,6 +12,8 @@ Variables de entorno (GitHub Secrets):
   ODOO_DB         Nombre de la base
   ODOO_LOGIN      Usuario (email) con permisos de sincronizacion BO
   ODOO_API_KEY    API key de ese usuario (Preferencias > Seguridad de la cuenta)
+  ODOO_UID        (opcional) id del usuario dueno de la key. Se usa si
+                  authenticate() rechaza la API key (ver resolve_uid).
   ODOO_SYNC_APPLY Modo de aplicacion (default: safe):
                     all  -> aprobar y aplicar TODOS los lotes validos
                     safe -> aplicar solo entidades de bajo riesgo; las
@@ -37,6 +39,7 @@ LOGIN = os.environ["ODOO_LOGIN"].strip()
 API_KEY = os.environ["ODOO_API_KEY"].strip()
 APPLY = os.environ.get("ODOO_SYNC_APPLY", "safe").strip().lower()
 EXPORT_DIR = os.environ.get("BO_EXPORT_DIR", "bo_exports")
+UID_FALLBACK = os.environ.get("ODOO_UID", "").strip()
 
 # Entidades de bajo riesgo: en modo 'safe' se auto-aplican. El resto
 # (inventory, subscriptions, payments, orders, rentals) queda en revision.
@@ -52,13 +55,45 @@ SAFE_ENTITIES = {
 SKIP_TOKENS = ("settlement", "rcv_", "mp_tax", "sii_")
 
 
+def resolve_uid(common, models):
+    """Devuelve (uid, metodo) o (None, motivo).
+
+    1. authenticate(): el flujo normal de XML-RPC.
+    2. Si lo rechaza, ODOO_UID + la API key directo en execute_kw. En este Odoo 19
+       authenticate() rechaza la key aunque execute_kw la acepta con el uid de su
+       dueno (comprobado con el workflow odoo_auth_check, 14-dic-2026). execute_kw
+       valida que la key pertenezca a ESE uid, asi que no da mas acceso que la key
+       misma; ademas se verifica que el login de ese uid sea ODOO_LOGIN.
+    """
+    try:
+        uid = common.authenticate(DB, LOGIN, API_KEY, {})
+    except Exception as exc:  # noqa: BLE001
+        print(f"authenticate() fallo: {type(exc).__name__}: {str(exc)[:200]}")
+        uid = False
+    if uid:
+        return uid, "authenticate"
+    if not UID_FALLBACK.isdigit():
+        return None, "authenticate() rechazo la key y no hay ODOO_UID para el respaldo"
+    uid = int(UID_FALLBACK)
+    try:
+        rec = models.execute_kw(
+            DB, uid, API_KEY, "res.users", "read", [[uid]], {"fields": ["login"]}
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, f"la API key no es valida para el uid {uid} ({type(exc).__name__})"
+    if not rec or (rec[0].get("login") or "").strip().lower() != LOGIN.lower():
+        return None, f"el uid {uid} no corresponde a ODOO_LOGIN"
+    return uid, f"API key + uid {uid} (authenticate() la rechazo)"
+
+
 def main():
     common = xmlrpc.client.ServerProxy(f"{URL}/xmlrpc/2/common")
-    uid = common.authenticate(DB, LOGIN, API_KEY, {})
-    if not uid:
-        print("ERROR: autenticacion con Odoo fallida (revisa ODOO_LOGIN / ODOO_API_KEY).")
-        sys.exit(1)
     models = xmlrpc.client.ServerProxy(f"{URL}/xmlrpc/2/object")
+    uid, how = resolve_uid(common, models)
+    if not uid:
+        print(f"ERROR: autenticacion con Odoo fallida: {how}.")
+        sys.exit(1)
+    print(f"Autenticado en Odoo via {how}.")
 
     def call(model, method, *args, **kw):
         return models.execute_kw(DB, uid, API_KEY, model, method, list(args), kw)
