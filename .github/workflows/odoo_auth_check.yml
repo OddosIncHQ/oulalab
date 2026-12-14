@@ -1,0 +1,54 @@
+name: Verificar auth Odoo (diagnostico)
+
+# Workflow de diagnostico: NO exporta ni importa nada. Solo prueba que el
+# secret ODOO_API_KEY + ODOO_LOGIN autentiquen contra Odoo via XML-RPC, e
+# imprime LARGOS (no valores) para cazar un truncamiento al pegar el secret.
+# Corre en ~20s. Borrar una vez resuelto el pipeline.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check-auth:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probar autenticacion Odoo
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+        run: |
+          python3 - << 'PY'
+          import os, re, xmlrpc.client
+          raw_key = os.environ.get("ODOO_API_KEY", "")
+          key   = raw_key.strip()
+          login = os.environ.get("ODOO_LOGIN", "").strip()
+          url   = os.environ.get("ODOO_URL", "").strip().rstrip("/")
+          db    = os.environ.get("ODOO_DB", "").strip()
+
+          print("=== Diagnostico de credenciales (sin revelar valores) ===")
+          print(f"URL   : len={len(url)}  contiene_odoo.com={'odoo.com' in url}")
+          print(f"DB    : len={len(db)}  (esperado 20 = 'ulalab-main-16024155')")
+          print(f"LOGIN : len={len(login)}  (esperado 16 = 'cano@oulalab.com')")
+          print(f"KEY   : raw_len={len(raw_key)}  stripped_len={len(key)}  "
+                f"es_40_hex={bool(re.fullmatch(r'[0-9a-f]{40}', key))}")
+          if len(raw_key) != len(key):
+              print("  >> OJO: habia espacios/saltos de linea en el secret (los limpio el strip).")
+          if len(key) != 40 or not re.fullmatch(r'[0-9a-f]{40}', key):
+              print("  >> DIAGNOSTICO: la key NO tiene forma de API key valida "
+                    "(40 hex). Se trunco o se pego mal al guardar el secret.")
+
+          print("--- Intentando authenticate() ---")
+          common = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/common")
+          try:
+              uid = common.authenticate(db, login, key, {})
+              if uid:
+                  print(f"RESULTADO: AUTH OK  ->  uid={uid}")
+              else:
+                  print("RESULTADO: AUTH RECHAZADO (uid=False). "
+                        "Formato puede estar bien pero el VALOR de la key no "
+                        "corresponde a ese login, o es una key distinta/revocada.")
+          except Exception as e:
+              print(f"RESULTADO: EXCEPCION {type(e).__name__}: {str(e)[:300]}")
+          PY
