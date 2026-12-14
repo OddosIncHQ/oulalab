@@ -741,7 +741,9 @@ class ProductTemplate(models.Model):
             'type': 'consu',
             'tracking': 'none',
             'is_storable': True,
-            'sale_ok': True,
+            # Prenda de catálogo = arriendo: NO marcar como venta. Pasa a venta solo
+            # cuando se retira/liquida (regla OulaLab: alquiler y venta son excluyentes).
+            'sale_ok': False,
             'rent_ok': True,
             **vals,
         }
@@ -795,7 +797,14 @@ class ProductTemplate(models.Model):
             and 'OULABAG' not in (t.default_code or '').upper()
         )
         if tmpls:
-            tmpls.with_context(skip_bo_outbound=True).write({'active': False, 'rent_ok': False})
+            # Prenda vendida: queda como venta (sale_ok), deja de arrendarse (rent_ok) y se
+            # archiva. Archivar también la(s) variante(s): el write sobre la plantilla no
+            # siempre cascada a product.product, dejando variantes activas huérfanas.
+            tmpls.with_context(skip_bo_outbound=True).write(
+                {'active': False, 'rent_ok': False, 'sale_ok': True})
+            variants = tmpls.with_context(active_test=False).mapped('product_variant_ids')
+            variants.filtered(lambda v: v.active).with_context(skip_bo_outbound=True).write(
+                {'active': False})
         return len(tmpls)
 
     def _reconcile_bo_unit_count_and_stock(self, bo_sku, target_stocked, target_in_stock, base_vals, garment_name, dry_run=False):
@@ -848,7 +857,9 @@ class ProductTemplate(models.Model):
                         'name': garment_name or bo_sku,
                         'x_studio_descripcion': garment_name or False,
                         'type': 'consu',
-                        'sale_ok': True,
+                        # La unidad hereda el modo del maestro: si es arrendable (rent_ok),
+                        # NO es de venta; si está retirada, sí. Alquiler y venta excluyentes.
+                        'sale_ok': not base_vals.get('rent_ok', True),
                         'rent_ok': True,
                         **unit_specific_vals,
                     }
@@ -971,6 +982,9 @@ class ProductTemplate(models.Model):
         is_retired = op_status.lower() in ('retirado', 'baja', 'inactivo', 'archived')
         vals = {
             'rent_ok': not is_retired,
+            # Venta y arriendo excluyentes: una prenda retirada pasa a venta (sale_ok=True)
+            # y deja de ser arrendable; una prenda en flota es arriendo y NO venta.
+            'sale_ok': is_retired,
             'tracking': 'none',
             'x_bo_sku': sku_base or False,
         }
@@ -1056,7 +1070,7 @@ class ProductTemplate(models.Model):
             'type': 'consu',
             'tracking': 'none',
             'is_storable': True,
-            'sale_ok': True,
+            'sale_ok': is_retired,
             'rent_ok': not is_retired,
             **vals,
         }
