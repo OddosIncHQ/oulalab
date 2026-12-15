@@ -7,4 +7,11 @@
         <field name="key">oulalab_bo_sync.bo_policy_start_date</field>
         <field name="value">2026-10-01</field>
     </record>
+    <!-- Siglas que se mantienen en MAYÚSCULAS en el campo Marca de las prendas, separadas por
+         coma. El resto de cada marca se escribe como nombre propio ("Bimba Y Lola"). Para aplicar
+         un cambio a las prendas existentes: product.template.action_oulalab_homologar_marcas(). -->
+    <record id="param_marca_siglas" model="ir.config_parameter">
+        <field name="key">oulalab_bo_sync.marca_siglas</field>
+        <field name="value">IQ,DKNY,BCBG,CH,COS,DVF,MNG,MSGM,ASOS,MCM,APC</field>
+    </record>
 </odoo>

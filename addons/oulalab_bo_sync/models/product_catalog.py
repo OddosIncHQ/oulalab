@@ -695,7 +695,7 @@ class ProductTemplate(models.Model):
         if brand_name:
             brand_partner = self.env['res.partner'].search(
                 [('name', '=ilike', brand_name), ('is_company', '=', True)], limit=1
-            )
+            ) or self.env['res.partner']._oulalab_find_bo_brand(brand_name)
 
         existing = self.browse()
         if garment_uuid:
@@ -724,6 +724,7 @@ class ProductTemplate(models.Model):
             vals['x_studio_id_bo_prenda'] = garment_uuid
             vals['bo_garment_id'] = garment_uuid
         if brand_name:
+            # La forma final (nombre propio, siglas, marca de BO) la fija product_brand.py.
             vals['x_studio_marca'] = brand_name
         if brand_partner:
             vals['x_studio_nombre_marca_grupo_industrial'] = brand_partner.id
