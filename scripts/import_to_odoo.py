@@ -16,9 +16,11 @@ Variables de entorno (GitHub Secrets):
                   authenticate() rechaza la API key (ver resolve_uid).
   ODOO_SYNC_APPLY Modo de aplicacion (default: safe):
                     all  -> aprobar y aplicar TODOS los lotes validos
-                    safe -> aplicar solo entidades de bajo riesgo; las
-                            financieras (inventario, suscripciones, pagos,
-                            pedidos, arriendos) quedan en revision manual
+                    safe -> aplicar las entidades de bajo riesgo; de
+                            suscripciones, pagos, pedidos y arriendos solo
+                            las actualizaciones limpias (las altas y los
+                            cambios de plan quedan en revision); inventario,
+                            clientes y leads quedan en revision manual
                     none -> solo crear los lotes en la bandeja de revision
   ODOO_SYNC_SUPERSEDE  (default: 1) Cada lote nuevo trae la foto completa del
                   dia para su tipo, asi que los lotes ANTERIORES del mismo tipo
@@ -33,6 +35,7 @@ json-2 antes de Odoo 22). La API key va como password en execute_kw.
 import base64
 import glob
 import os
+import re
 import sys
 import xmlrpc.client
 
@@ -64,6 +67,18 @@ SAFE_ENTITIES = {
     "appointments",
     "inventory_reservations",
     "return_orders",
+}
+# Entidades financieras: en modo 'safe' se aplican solas SOLO sus actualizaciones limpias
+# de registros que ya existen en Odoo. Quedan en revision las altas (contratos nuevos,
+# leads de pagos sin contrato, ordenes o arriendos nuevos), las lineas con alertas y,
+# en suscripciones, los cambios de plan (cambian el precio del contrato).
+# Requiere oulalab_bo_sync >= 19.0.16.16.18: pagos y suscripciones ya no repiten notas
+# ni dejan en "Ultimo pago" el pago mas antiguo al aplicarse todos los dias (15-dic-2026).
+UPDATE_ONLY_ENTITIES = {
+    "subscriptions",
+    "payments",
+    "orders",
+    "rentals",
 }
 # CSVs que NO van por este sync (contabilidad: se importan en oulalab_buk_sii_import).
 SKIP_TOKENS = ("settlement", "release", "rcv_", "mp_tax", "sii_")
@@ -98,6 +113,36 @@ def resolve_uid(common, models):
     if not rec or (rec[0].get("login") or "").strip().lower() != LOGIN.lower():
         return None, f"el uid {uid} no corresponde a ODOO_LOGIN"
     return uid, f"API key + uid {uid} (authenticate() la rechazo)"
+
+
+def cambia_plan(resumen):
+    """True si la linea de suscripcion cambia el plan del contrato (y su precio)."""
+    m = re.search(r"Plan actual='([^']*)' -> Nuevo='([^']*)'", resumen or "")
+    return bool(m) and m.group(1) != m.group(2)
+
+
+def aplicar_solo_actualizaciones(call, batch_id, entidad):
+    """Aplica las actualizaciones limpias del lote; deja en revision las altas.
+
+    La validacion del lote ya aprueba las lineas limpias (sin alertas). Aqui se
+    devuelven a 'pendiente' las que crearian registros nuevos y, en suscripciones, las
+    que cambian el plan; el resto (actualizaciones y omisiones sin alerta) se aplica.
+    Devuelve (aplicadas, retenidas).
+    """
+    lineas = call("oulalab.bo.staging.line", "search_read",
+                  [["batch_id", "=", batch_id], ["review_decision", "=", "approved"]],
+                  fields=["id", "projected_action", "changes_summary"])
+    retener = [
+        l["id"] for l in lineas
+        if l["projected_action"] == "created"
+        or (entidad == "subscriptions" and cambia_plan(l.get("changes_summary")))
+    ]
+    if retener:
+        call("oulalab.bo.staging.line", "write", retener, {"review_decision": "pending"})
+    aplicar = len(lineas) - len(retener)
+    if aplicar:
+        call("oulalab.bo.staging.batch", "action_apply_approved_lines", [batch_id])
+    return aplicar, len(retener)
 
 
 def descartar_lotes_reemplazados(call, nuevos):
@@ -200,19 +245,34 @@ def main():
     if APPLY == "none":
         print("Modo 'none': los lotes nuevos quedan en la bandeja de revision.")
     else:
-        applied, held = [], []
+        applied, partial, held, failed = [], [], [], []
         for b in batches:
             ent = b["entity_type"]
-            if APPLY == "safe" and ent not in SAFE_ENTITIES:
-                held.append(f"{ent}({b['id']})")
-                continue
-            # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
-            call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
-            call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
-            applied.append(f"{ent}({b['id']})")
+            try:
+                if APPLY == "safe" and ent in UPDATE_ONLY_ENTITIES:
+                    n_ok, n_held = aplicar_solo_actualizaciones(call, b["id"], ent)
+                    partial.append(f"{ent}({b['id']}): {n_ok} actualizaciones aplicadas, "
+                                   f"{n_held} altas/cambios de plan en revision")
+                    continue
+                if APPLY == "safe" and ent not in SAFE_ENTITIES:
+                    held.append(f"{ent}({b['id']})")
+                    continue
+                # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
+                call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
+                aprobadas = call("oulalab.bo.staging.line", "search_count",
+                                 [["batch_id", "=", b["id"]], ["review_decision", "=", "approved"]])
+                if aprobadas:
+                    call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
+                applied.append(f"{ent}({b['id']})")
+            except Exception as exc:  # noqa: BLE001  (un lote con error no frena a los demas)
+                failed.append(f"{ent}({b['id']}): {type(exc).__name__}: {str(exc)[:160]}")
         print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
+        for linea in partial:
+            print(f"Solo actualizaciones: {linea}")
         if held:
             print(f"En revision manual: {', '.join(held)}")
+        for linea in failed:
+            print(f"ERROR al aplicar {linea}")
 
     # 4. Los lotes abiertos de dias anteriores del mismo tipo quedan reemplazados.
     if SUPERSEDE:
