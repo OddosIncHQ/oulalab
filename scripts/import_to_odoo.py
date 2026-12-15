@@ -20,6 +20,11 @@ Variables de entorno (GitHub Secrets):
                             financieras (inventario, suscripciones, pagos,
                             pedidos, arriendos) quedan en revision manual
                     none -> solo crear los lotes en la bandeja de revision
+  ODOO_SYNC_SUPERSEDE  (default: 1) Cada lote nuevo trae la foto completa del
+                  dia para su tipo, asi que los lotes ANTERIORES del mismo tipo
+                  que siguen abiertos quedan obsoletos: se descartan sus lineas
+                  no aplicadas (las aplicadas no se tocan) y, si el lote no tenia
+                  nada aplicado, el lote completo. 0 para desactivarlo.
   BO_EXPORT_DIR   Carpeta de los CSVs (default: bo_exports)
 
 Nota: usa XML-RPC (/xmlrpc/2), soportado en Odoo 19 (deprecado; migrar al API
@@ -40,6 +45,9 @@ API_KEY = os.environ["ODOO_API_KEY"].strip()
 APPLY = os.environ.get("ODOO_SYNC_APPLY", "safe").strip().lower()
 EXPORT_DIR = os.environ.get("BO_EXPORT_DIR", "bo_exports")
 UID_FALLBACK = os.environ.get("ODOO_UID", "").strip()
+SUPERSEDE = os.environ.get("ODOO_SYNC_SUPERSEDE", "1").strip().lower() not in ("0", "false", "no")
+# Estados de lote que todavia esperan revision (los 'applied' y 'discarded' no se tocan).
+OPEN_STATES = ["pending_review", "partially_applied"]
 
 # Entidades de bajo riesgo: en modo 'safe' se auto-aplican. El resto
 # (inventory, subscriptions, payments, orders, rentals) queda en revision.
@@ -92,6 +100,44 @@ def resolve_uid(common, models):
     return uid, f"API key + uid {uid} (authenticate() la rechazo)"
 
 
+def descartar_lotes_reemplazados(call, nuevos):
+    """Descarta los lotes abiertos anteriores de cada tipo que trae un lote nuevo.
+
+    El export de BO es una foto completa del dia, asi que el lote nuevo de un tipo
+    reemplaza a los anteriores del mismo tipo que nadie aplico. De cada lote viejo
+    se descartan las lineas pendientes o aprobadas sin aplicar; las aplicadas no se
+    tocan. El lote queda 'discarded' solo si no tenia ninguna linea aplicada; si
+    tenia, conserva su estado ('Aplicado Parcialmente').
+
+    Se usan write/search por RPC (devuelven valores transmisibles) en vez de
+    action_discard_batch, que devuelve None y por XML-RPC fallaria con
+    "cannot marshal None".
+    Devuelve la lista 'tipo(id)' de los lotes tocados.
+    """
+    ultimo = {}
+    for b in nuevos:
+        ultimo[b["entity_type"]] = max(ultimo.get(b["entity_type"], 0), b["id"])
+    if not ultimo:
+        return []
+    viejos = call("oulalab.bo.staging.batch", "search_read",
+                  [["entity_type", "in", sorted(ultimo)], ["state", "in", OPEN_STATES]],
+                  fields=["id", "entity_type", "state"])
+    hechos = []
+    for b in sorted(viejos, key=lambda x: x["id"]):
+        if b["id"] >= ultimo[b["entity_type"]]:
+            continue  # es el lote nuevo (o uno posterior): no se toca
+        abiertas = call("oulalab.bo.staging.line", "search",
+                        [["batch_id", "=", b["id"]], ["review_decision", "in", ["pending", "approved"]]])
+        if abiertas:
+            call("oulalab.bo.staging.line", "write", abiertas, {"review_decision": "discarded"})
+        aplicadas = call("oulalab.bo.staging.line", "search_count",
+                         [["batch_id", "=", b["id"]], ["review_decision", "=", "applied"]])
+        if not aplicadas:
+            call("oulalab.bo.staging.batch", "write", [b["id"]], {"state": "discarded"})
+        hechos.append(f"{b['entity_type']}({b['id']})")
+    return hechos
+
+
 def main():
     common = xmlrpc.client.ServerProxy(f"{URL}/xmlrpc/2/common")
     models = xmlrpc.client.ServerProxy(f"{URL}/xmlrpc/2/object")
@@ -138,8 +184,8 @@ def main():
                 batch_ids = list(clause[2])
     print(f"Lotes creados: {batch_ids or '(ninguno)'}")
 
-    if APPLY == "none" or not batch_ids:
-        print("Modo 'none' (o sin lotes): quedan en la bandeja de revision. Listo.")
+    if not batch_ids:
+        print("Sin lotes nuevos: nada que aplicar. Listo.")
         return
 
     # 3. Aprobar y aplicar en el MISMO orden de creacion (= orden de prioridad del
@@ -151,19 +197,31 @@ def main():
     batches = call("oulalab.bo.staging.batch", "read", batch_ids,
                    fields=["id", "entity_type"])
     batches.sort(key=lambda b: b["id"])
-    applied, held = [], []
-    for b in batches:
-        ent = b["entity_type"]
-        if APPLY == "safe" and ent not in SAFE_ENTITIES:
-            held.append(f"{ent}({b['id']})")
-            continue
-        # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
-        call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
-        call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
-        applied.append(f"{ent}({b['id']})")
-    print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
-    if held:
-        print(f"En revision manual: {', '.join(held)}")
+    if APPLY == "none":
+        print("Modo 'none': los lotes nuevos quedan en la bandeja de revision.")
+    else:
+        applied, held = [], []
+        for b in batches:
+            ent = b["entity_type"]
+            if APPLY == "safe" and ent not in SAFE_ENTITIES:
+                held.append(f"{ent}({b['id']})")
+                continue
+            # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
+            call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
+            call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
+            applied.append(f"{ent}({b['id']})")
+        print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
+        if held:
+            print(f"En revision manual: {', '.join(held)}")
+
+    # 4. Los lotes abiertos de dias anteriores del mismo tipo quedan reemplazados.
+    if SUPERSEDE:
+        try:
+            reemplazados = descartar_lotes_reemplazados(call, batches)
+            print(f"Lotes anteriores descartados por reemplazo: {', '.join(reemplazados) or '(ninguno)'}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Aviso: no se pudieron descartar los lotes anteriores: "
+                  f"{type(exc).__name__}: {str(exc)[:200]}")
     print("Listo.")
 
 
