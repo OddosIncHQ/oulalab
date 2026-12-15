@@ -7,6 +7,12 @@ from odoo import api, fields, models
 
 DUMMY_PHONES = {'00000000', '56900000000', '900000000'}
 
+# Marca que el upsert de clientes agrega al mensaje cuando la línea debe quedar
+# en revisión manual (posible duplicado, o email de una empresa/usuario interno).
+BO_REVIEW_HINT = 'REVISAR:'
+# BO reemplaza el email de las cuentas purgadas por purged-<hash>@invalid.oulalab.com.
+BO_PURGED_EMAIL_DOMAIN = '@invalid.oulalab.com'
+
 
 def normalize_text(value):
     if not value:
@@ -175,6 +181,45 @@ class ResPartner(models.Model):
                             return cand
         return self.browse()
 
+    def _is_bo_protected_partner(self):
+        """True si el sync de clientes BO no debe escribir en este contacto:
+        empresas y contactos de usuarios internos activos.
+
+        Un cliente BO es siempre una persona. En dic-2026 el match por teléfono
+        o nombre pegó cuentas BO de personas a empresas (Aida Digital, Sordo y
+        Cía.) y a usuarios internos, y les pisó el email.
+        """
+        self.ensure_one()
+        return bool(self.is_company or any(not user.share for user in self.user_ids))
+
+    @api.model
+    def _find_bo_customer_partner(self, email=None, bo_client_id=None):
+        """Contacto de un cliente BO solo por identidad EXACTA: ID de cliente BO,
+        email principal o x_studio_bo_client_email. Nunca por teléfono ni nombre,
+        que pegaban cuentas de otras personas a contactos existentes.
+
+        Devuelve (contacto, protegido). `protegido` es un contacto que coincidió
+        pero que el sync no debe tocar (empresa o usuario interno); sirve para
+        dejar la línea en revisión con el motivo.
+        """
+        protected = self.browse()
+        email_clean = (email or '').strip().lower()
+        client_id = (bo_client_id or '').strip()
+        domains = []
+        if client_id:
+            domains.append([('x_bo_client_id', '=', client_id)])
+        if email_clean:
+            domains.append(['|', ('email_normalized', '=', email_clean), ('email', '=ilike', email_clean)])
+            if 'x_studio_bo_client_email' in self._fields:
+                domains.append([('x_studio_bo_client_email', '=ilike', email_clean)])
+        for domain in domains:
+            for cand in self.search(domain, limit=20):
+                if cand._is_bo_protected_partner():
+                    protected = protected or cand
+                    continue
+                return cand, protected
+        return self.browse(), protected
+
     @api.model
     def _bo_identity_siblings(self, partner):
         """Otros contactos que son la misma persona que `partner` (mismo RUT o
@@ -280,6 +325,9 @@ class ResPartner(models.Model):
         if not email and not first_name and not last_name:
             return 'skipped', self.browse(), 'Fila sin email ni nombre.'
 
+        if email.endswith(BO_PURGED_EMAIL_DOMAIN):
+            return 'skipped', self.browse(), f'Cuenta BO purgada ({email}): no se crea ni se actualiza el contacto.'
+
         # Si Nombre contiene nombre y apellido juntos (ej. desde Leads) y Apellido viene vacío, separar
         if first_name and not last_name and ' ' in first_name and not first_name.lower().startswith('lead '):
             tokens = first_name.split()
@@ -303,7 +351,30 @@ class ResPartner(models.Model):
         dt_alta, hora_alta = parse_bo_iso_datetime(created_at_str)
         chile = self.env.ref('base.cl', raise_if_not_found=False)
 
-        partner = self._find_bo_partner(email=email, phone=phone_raw, name=full_name)
+        # Identidad exacta (ID BO o email). Solo una fila sin email ni ID conocido
+        # sigue buscando por teléfono/nombre, y nunca sobre empresas ni usuarios
+        # internos. Sin coincidencia exacta se crea un contacto nuevo y, si hay
+        # uno parecido, la línea queda en revisión.
+        partner, protected = self._find_bo_customer_partner(email=email, bo_client_id=bo_client_id)
+        review_notes = []
+        if not partner and not email:
+            legacy = self._find_bo_partner(phone=phone_raw, name=full_name)
+            if legacy and not legacy._is_bo_protected_partner():
+                partner = legacy
+        if not partner:
+            if protected:
+                kind = 'una empresa' if protected.is_company else 'un usuario interno'
+                review_notes.append(
+                    f"el email coincide con {protected.display_name} (id {protected.id}), que es {kind}; "
+                    "se crea un contacto aparte"
+                )
+            elif email:
+                similar = self._find_bo_partner(phone=phone_raw, name=full_name)
+                if similar:
+                    review_notes.append(
+                        f"posible duplicado de {similar.display_name} (id {similar.id}): "
+                        "coincide el nombre o el teléfono, pero no el email"
+                    )
 
         vals = {
             'is_oulalab_member': True,
@@ -338,7 +409,14 @@ class ResPartner(models.Model):
             vals['street'] = app_address
 
         if partner:
-            if email:
+            # El email principal solo se completa, o sigue a BO cuando venía de BO.
+            # Un email puesto a mano (p. ej. el corporativo) no se pisa: el de BO
+            # queda en x_bo_client_email / x_studio_bo_client_email.
+            current_email = (partner.email or '').strip().lower()
+            previous_bo_email = ''
+            if 'x_studio_bo_client_email' in partner._fields:
+                previous_bo_email = (partner.x_studio_bo_client_email or '').strip().lower()
+            if email and (not current_email or current_email == previous_bo_email):
                 vals['email'] = email
             # Si el contacto tenía nombre genérico o igual al correo y ahora tenemos nombre/apellido real, actualizarlo
             if full_name and not full_name.lower().startswith('lead ') and '@' not in full_name:
@@ -368,4 +446,7 @@ class ResPartner(models.Model):
         filtered_vals = self._filter_existing_fields(create_vals)
         if not dry_run:
             partner = self.create(filtered_vals)
-        return 'created', partner, f"Cliente creado ({email or full_name})"
+        msg = f"Cliente creado ({email or full_name})"
+        if review_notes:
+            msg += f" | {BO_REVIEW_HINT} " + '; '.join(review_notes)
+        return 'created', partner, msg
