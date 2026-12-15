@@ -43,10 +43,16 @@ UID_FALLBACK = os.environ.get("ODOO_UID", "").strip()
 
 # Entidades de bajo riesgo: en modo 'safe' se auto-aplican. El resto
 # (inventory, subscriptions, payments, orders, rentals) queda en revision.
+#
+# customers y leads quedan TAMBIEN en revision (15-dic-2026): al actualizar un
+# contacto, upsert_from_bo_customer pisa su email y direccion, y _find_bo_partner
+# cae a coincidencias difusas (campo BO guardado, telefono, nombre). En el lote
+# 263 eso iba a escribir datos de cuentas de prueba/internas de BO sobre la
+# empresa "Oulalab Latam", sobre "Rw Creative Labs Spa" y sobre contactos de
+# usuarios internos. Volver a agregarlas aqui cuando el cruce sea solo por email
+# exacto y no toque empresas ni usuarios internos.
 SAFE_ENTITIES = {
     "mp_preapproval",
-    "customers",
-    "leads",
     "appointments",
     "inventory_reservations",
     "return_orders",
@@ -156,7 +162,7 @@ def main():
         applied.append(f"{ent}({b['id']})")
     print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
     if held:
-        print(f"En revision manual (financieros): {', '.join(held)}")
+        print(f"En revision manual: {', '.join(held)}")
     print("Listo.")
 
 
