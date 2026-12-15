@@ -21,6 +21,47 @@ def _pick(row, candidates):
     return ''
 
 
+# Estados de contrato que una fila de BO no puede pausar ni cancelar sin que
+# Mercado Pago lo confirme.
+BO_GUARDED_SUBSCRIPTION_STATES = ('3_progress', '4_paused', '5_renewed')
+
+
+def bo_subscription_state_block(current_state, status_raw, has_expiration, mp_status):
+    """Motivo para NO aplicar el estado ("paused"/"cancelled") de una fila de
+    suscripci\u00f3n BO sobre un contrato existente, o None si se puede aplicar.
+
+    BO exporta varias filas por contrato: el ciclo vigente, subciclos mensuales y
+    registros de la migraci\u00f3n del 24-ago sin fecha de expiraci\u00f3n. Antes ganaba la
+    \u00faltima fila aplicada: una "paused" pausaba el contrato y la "cancelled"
+    siguiente lo cancelaba, porque la confirmaci\u00f3n de Mercado Pago solo se exig\u00eda
+    a contratos en progreso (dic-2026: Paula Barrios, Magdalena Rodr\u00edguez).
+
+    Reglas, solo para contratos en progreso, pausados o renovados:
+      - una fila sin fecha de expiraci\u00f3n nunca cambia el estado;
+      - cancelar exige que MP informe la suscripci\u00f3n cancelada;
+      - pausar exige que MP informe la suscripci\u00f3n pausada.
+    """
+    status = (status_raw or '').strip().lower()
+    is_cancel = status in ('cancelled', 'canceled', 'churned')
+    is_pause = status == 'paused'
+    if not (is_cancel or is_pause) or current_state not in BO_GUARDED_SUBSCRIPTION_STATES:
+        return None
+    if not has_expiration:
+        return ("fila sin fecha de expiraci\u00f3n (registro de la migraci\u00f3n de BO), "
+                "que no cambia el estado del contrato")
+    if is_cancel and mp_status != 'cancelled':
+        return {
+            'active': "Mercado Pago informa la suscripci\u00f3n VIGENTE",
+            'paused': "Mercado Pago informa la suscripci\u00f3n pausada (no cancelada)",
+        }.get(mp_status, "sin dato de Mercado Pago que confirme la baja")
+    if is_pause and current_state != '4_paused' and mp_status != 'paused':
+        return {
+            'active': "Mercado Pago informa la suscripci\u00f3n VIGENTE",
+            'cancelled': "Mercado Pago informa la suscripci\u00f3n cancelada, no pausada",
+        }.get(mp_status, "sin dato de Mercado Pago que confirme la pausa")
+    return None
+
+
 def _parse_mp_date(raw_str, reference_dt=None):
     if not raw_str:
         return False
@@ -445,30 +486,36 @@ class SaleOrder(models.Model):
                     f"es anterior a la vigencia actual en Odoo ({existing.next_invoice_date})."
                 )
 
-        if existing and is_cancelled and 'subscription_state' in existing._fields and existing.subscription_state in ('3_progress', '5_renewed'):
-            # Una cancelación que llega por un CICLO MENSUAL de BO no prueba que la
-            # suscripción esté dada de baja: BO genera subciclos mensuales para calzar cada
-            # cobro en el webhook de Mercado Pago. La fuente de verdad del estado real
-            # (authorized / paused / cancelled) es el preapproval de MP. Por eso NO se
-            # cancela un contrato vigente salvo que MP confirme la baja.
+        if (
+            existing
+            and (is_cancelled or is_paused)
+            and 'subscription_state' in existing._fields
+            and existing.subscription_state in BO_GUARDED_SUBSCRIPTION_STATES
+        ):
+            # Una cancelación o pausa que llega por un CICLO MENSUAL de BO, o por un
+            # registro de la migración, no prueba el estado real: BO genera subciclos
+            # mensuales para calzar cada cobro en el webhook de Mercado Pago. La fuente de
+            # verdad (authorized / paused / cancelled) es el preapproval de MP. Por eso no
+            # se pausa ni se cancela un contrato vigente salvo que MP lo confirme.
             mp_status = None
-            try:
-                mp_status = self.env['oulalab.mp.preapproval'].status_for(
-                    external_reference=bo_sub_id, email=email, bo_sub_id=bo_sub_id,
-                )
-            except KeyError:
-                mp_status = None
-            if mp_status != 'cancelled':
-                motivo = {
-                    'active': "Mercado Pago informa la suscripción VIGENTE",
-                    'paused': "Mercado Pago informa la suscripción pausada (no cancelada)",
-                }.get(mp_status, "sin dato de Mercado Pago que confirme la baja")
+            if next_dt:
+                try:
+                    mp_status = self.env['oulalab.mp.preapproval'].status_for(
+                        external_reference=bo_sub_id, email=email, bo_sub_id=bo_sub_id,
+                    )
+                except KeyError:
+                    mp_status = None
+            motivo = bo_subscription_state_block(
+                existing.subscription_state, status_raw, bool(next_dt), mp_status,
+            )
+            if motivo:
+                accion = 'Cancelación' if is_cancelled else 'Pausa'
                 return 'skipped', existing, (
-                    f"Cancelación NO aplicada al contrato vigente {existing.name}: {motivo}. "
-                    f"Un ciclo mensual cancelado en BO no da de baja la suscripción; se requiere "
-                    f"confirmación de la baja en Mercado Pago (preapproval)."
+                    f"{accion} NO aplicada al contrato vigente {existing.name}: {motivo}. "
+                    f"Un ciclo mensual o un registro de la migración en BO no cambia el estado "
+                    f"de la suscripción; se requiere confirmación en Mercado Pago (preapproval)."
                 )
-            # Mercado Pago confirma la baja -> continúa el flujo normal de cancelación.
+            # Mercado Pago confirma la baja o la pausa -> continúa el flujo normal.
 
         # Proteger contrato activo contra ciclos futuros pre-creados (ej. 3 días antes por cron BO)
         today = fields.Date.today()
