@@ -385,6 +385,13 @@ class OulalabBoStagingLine(models.Model):
             warnings.append(f"Omitido: {dry_msg}")
             return blockers, warnings, diffs
 
+        if resolved_type == 'customers':
+            from .res_partner import BO_REVIEW_HINT
+            # Contacto nuevo con un parecido (mismo nombre/teléfono, otro email) o
+            # cuyo email es de una empresa/usuario interno: no se aprueba solo.
+            if BO_REVIEW_HINT in (dry_msg or ''):
+                warnings.append(dry_msg)
+
         if resolved_type == 'inventory':
             sku = (row.get('SKU') or '').strip()
             garment_name = (row.get('Prenda') or '').strip()

@@ -211,7 +211,15 @@ class CrmLead(models.Model):
             lead_id_tok = (row.get('ID') or row.get('Id') or '').strip()
             name_raw = f"Lead {lead_id_tok}" if lead_id_tok else 'Lead BO'
 
-        partner = Partner._find_bo_partner(email=email, phone=phone_raw, name=name_raw)
+        # Más abajo se sincronizan datos BO sobre este contacto, así que se usa la
+        # identidad exacta por email (ver res.partner._find_bo_customer_partner).
+        # Sin email se mantiene la búsqueda por teléfono/nombre, salvo empresas y
+        # usuarios internos.
+        partner, _protected = Partner._find_bo_customer_partner(email=email)
+        if not partner and not email:
+            legacy = Partner._find_bo_partner(phone=phone_raw, name=name_raw)
+            if legacy and not legacy._is_bo_protected_partner():
+                partner = legacy
         if not partner and auto_create_partner and not dry_run:
             _, partner, _ = Partner.upsert_from_bo_customer(
                 {
