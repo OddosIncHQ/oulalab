@@ -1,0 +1,106 @@
+name: Verificar auth Odoo (diagnostico)
+
+# Workflow de diagnostico: NO exporta ni importa nada. Prueba que los secrets
+# ODOO_* autentiquen contra Odoo via XML-RPC e imprime LARGOS y verificaciones
+# SI/NO (nunca valores). Corre solo al hacer push a ESTA rama: no toca main.
+# Borrar una vez resuelto el pipeline de auto-import.
+
+on:
+  push:
+    branches: [chore/odoo-auth-check]
+  workflow_dispatch:
+
+jobs:
+  check-auth:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probar autenticacion Odoo
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+        run: |
+          python3 - << 'PY'
+          import os, re, xmlrpc.client
+
+          names = ("ODOO_URL", "ODOO_DB", "ODOO_LOGIN", "ODOO_API_KEY")
+          raw = {k: os.environ.get(k, "") for k in names}
+          url = raw["ODOO_URL"].strip().rstrip("/")
+          db = raw["ODOO_DB"].strip()
+          login = raw["ODOO_LOGIN"].strip()
+          key = raw["ODOO_API_KEY"].strip()
+
+          def yn(flag):
+              return "SI" if flag else "NO"
+
+          quotes = ("'", '"', "`")
+          print("=== Secrets (sin revelar valores) ===")
+          for k in names:
+              v = raw[k]
+              print(f"{k:13s} definido={yn(bool(v))}  largo={len(v)}  largo_sin_espacios={len(v.strip())}")
+          print(f"URL   es https://oulalab.odoo.com     : {yn(url == 'https://oulalab.odoo.com')}")
+          print(f"DB    es ulalab-main-16024155         : {yn(db == 'ulalab-main-16024155')}")
+          print(f"LOGIN es cano@oulalab.com             : {yn(login == 'cano@oulalab.com')}")
+          print(f"LOGIN todo en minusculas              : {yn(login == login.lower())}")
+          print(f"KEY   forma valida (40 hex)           : {yn(bool(re.fullmatch(r'[0-9a-f]{40}', key)))}")
+          print(f"KEY   tiene comillas                  : {yn(any(q in key for q in quotes))}")
+          print(f"KEY   tiene caracteres no hex         : {yn(bool(re.search(r'[^0-9a-f]', key)))}")
+
+          common = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/common")
+          print("=== Servidor ===")
+          server_ok = False
+          try:
+              info = common.version()
+              server_ok = True
+              print(f"Odoo responde: version {info.get('server_version')}")
+          except Exception as exc:
+              print(f"Odoo NO responde: {type(exc).__name__}: {str(exc)[:200]}")
+
+          print("=== Prueba 1: authenticate(DB, LOGIN, KEY), igual que el import ===")
+          uid = None
+          try:
+              uid = common.authenticate(db, login, key, {})
+              print("RESULTADO: OK, uid=%s" % uid if uid else "RESULTADO: RECHAZADO")
+          except Exception as exc:
+              print(f"RESULTADO: EXCEPCION {type(exc).__name__}: {str(exc)[:200]}")
+
+          print("=== Prueba 2: la KEY sola contra el usuario de cano (uid 2), sin usar LOGIN ===")
+          key_ok = False
+          try:
+              models = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/object")
+              n = models.execute_kw(db, 2, key, "res.users", "search_count", [[["id", "=", 2]]])
+              key_ok = True
+              print(f"RESULTADO: KEY VALIDA para cano (search_count={n})")
+          except Exception as exc:
+              print(f"RESULTADO: KEY RECHAZADA ({type(exc).__name__})")
+
+          # Hipotesis (14-dic): el modulo website filtra el login por el sitio del dominio
+          # de la peticion. cano tiene website_id = 13 "We Oulalab" (https://we.oulalab.com)
+          # y ningun sitio tiene el dominio oulalab.odoo.com.
+          print("=== Prueba 3: authenticate(DB, LOGIN, KEY) entrando por https://we.oulalab.com ===")
+          uid_we = None
+          try:
+              common_we = xmlrpc.client.ServerProxy("https://we.oulalab.com/xmlrpc/2/common")
+              uid_we = common_we.authenticate(db, login, key, {})
+              print("RESULTADO: OK, uid=%s" % uid_we if uid_we else "RESULTADO: RECHAZADO")
+          except Exception as exc:
+              print(f"RESULTADO: EXCEPCION {type(exc).__name__}: {str(exc)[:200]}")
+          if uid_we and not uid:
+              print(">> CAUSA: el login depende del dominio (sitio web del usuario). "
+                    "Por we.oulalab.com autentica; por la URL del secret, no.")
+
+          print("=== Diagnostico ===")
+          if not server_ok:
+              print(">> Odoo no responde en esa URL: revisa ODOO_URL antes que la key o el login.")
+          elif uid:
+              print(">> TODO OK: con estos secrets el import autentica.")
+          elif key_ok and login == "cano@oulalab.com":
+              print(">> KEY y LOGIN correctos, pero authenticate rechaza: posible bloqueo "
+                    "temporal por intentos fallidos u otra restriccion del login.")
+          elif key_ok:
+              print(">> La KEY es valida. El problema es ODOO_LOGIN: no es exactamente cano@oulalab.com.")
+          else:
+              print(">> La KEY guardada en ODOO_API_KEY no es valida para cano "
+                    "(truncada, con caracteres extra, otra key o revocada).")
+          PY
