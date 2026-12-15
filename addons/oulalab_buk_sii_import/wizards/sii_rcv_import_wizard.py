@@ -207,7 +207,9 @@ class SiiRcvImportWizard(models.TransientModel):
             else:
                 doc_type_code = get_val(row, 'Tipo Doc')
                 folio = get_val(row, 'Folio')
-                rut = get_val(row, 'RUT Proveedor', 'Rut cliente', 'RUT Emisor')
+                # 'RUT Receptor': así viene el RUT en el detalle de boletas (39/41)
+                # que el SII entrega por Descargas Diferidas (RCV_VENTA_BOLETAS_*).
+                rut = get_val(row, 'RUT Proveedor', 'Rut cliente', 'RUT Emisor', 'RUT Receptor')
                 partner_name = get_val(row, 'Razon Social', 'Razón Social')
                 date_str = get_val(row, 'Fecha Docto')
                 exempt = get_val(row, 'Monto Exento')
