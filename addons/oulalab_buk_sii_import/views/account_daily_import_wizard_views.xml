@@ -9,9 +9,11 @@
                     <div class="oe_title">
                         <h1>Carga Diaria Contable</h1>
                         <p>
-                            Sube el <b>.zip de Contabilidad del GitHub Action</b> (contabilidad-...).
+                            Sube el <b>.zip de Contabilidad del GitHub Action</b> (contabilidad-...)
+                            y/o el <b>Excel de Centralización Contable de BUK</b> (mensual, tal como lo descargas).
                             El asistente importa el <b>settlement de Mercado Pago</b>, los <b>RCV del SII</b>
-                            y la <b>centralización de remuneraciones de BUK</b> (un mes ya importado se omite).
+                            y las <b>remuneraciones de BUK</b>: el mes y la empresa se leen del Excel,
+                            y un mes ya importado se omite.
                             Los CSV de BackOffice se ignoran aquí.
                         </p>
                     </div>

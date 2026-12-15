@@ -19,7 +19,7 @@ jobs:
 
       - name: Instalar dependencias
         run: |
-          pip install playwright requests openpyxl
+          pip install playwright requests
           playwright install chromium
           playwright install-deps chromium
 
@@ -52,19 +52,9 @@ jobs:
           SII_MONTHS: '2'
         run: python scripts/export_sii_rcv.py
 
-      - name: Exportar centralización contable de BUK (API)
-        # Mes de remuneración cerrado (el anterior), vía API de BUK. Sin el secret
-        # BUK_API_TOKEN el paso se omite sin error. Corre aunque falle BO (es independiente)
-        # y continue-on-error: un fallo de BUK no debe tumbar el resto del export.
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        env:
-          BUK_API_TOKEN: ${{ secrets.BUK_API_TOKEN }}
-          BUK_URL: https://blacksheep.buk.cl
-          BUK_MONTHS: '1'
-        run: python scripts/export_buk.py
-
-      - name: Preparar carpeta de Contabilidad (settlement MP + RCV SII + BUK)
+      # BUK no se exporta aquí: el plan de BUK no incluye API. La centralización es
+      # mensual y se descarga a mano; se sube directo en Carga Diaria Contable.
+      - name: Preparar carpeta de Contabilidad (settlement MP + RCV SII)
         if: always()
         run: |
           mkdir -p contabilidad
@@ -89,7 +79,7 @@ jobs:
           retention-days: 7
 
       # ZIP 2: módulo de Contabilidad (oulalab_buk_sii_import > Carga Diaria Contable).
-      - name: Subir ZIP para Contabilidad (settlement MP + RCV SII + BUK)
+      - name: Subir ZIP para Contabilidad (settlement MP + RCV SII)
         uses: actions/upload-artifact@v4
         if: always()
         with:
