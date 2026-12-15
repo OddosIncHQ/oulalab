@@ -91,12 +91,15 @@ class OulalabBoStagingBatch(models.Model):
             batch.approved_pending_count = len(lines.filtered(lambda l: l.review_decision == 'approved'))
             batch.applied_lines_count = len(lines.filtered(lambda l: l.review_decision == 'applied'))
 
+    # Devuelven True: llamados por XML-RPC (carga diaria), un None no se puede
+    # transmitir y Odoo responde "cannot marshal None", revirtiendo la aprobación.
     def action_approve_all_valid(self):
         for batch in self:
             to_approve = batch.line_ids.filtered(
                 lambda l: l.review_decision == 'pending' and l.validation_status in ('ok', 'warning') and l.projected_action in ('created', 'updated')
             )
             to_approve.write({'review_decision': 'approved'})
+        return True
 
     def action_approve_only_clean_ok(self):
         for batch in self:
@@ -104,6 +107,7 @@ class OulalabBoStagingBatch(models.Model):
                 lambda l: l.review_decision == 'pending' and l.validation_status == 'ok' and l.projected_action in ('created', 'updated')
             )
             to_approve.write({'review_decision': 'approved'})
+        return True
 
     def action_discard_warnings(self):
         for batch in self:

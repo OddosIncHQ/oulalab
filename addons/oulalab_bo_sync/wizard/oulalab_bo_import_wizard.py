@@ -36,6 +36,9 @@ class OulalabBoImportWizard(models.TransientModel):
             ('appointments', '11. Citas Showroom (appointments-*.csv -> calendar.event)'),
             ('subscriptions', '12. Suscripciones -> Contrato OULAPLAN (sale.order)'),
             ('payments', '13. Pagos BO -> Contrato OULAPLAN (sale.order)'),
+            # Sin esta opción la carga diaria descartaba mp_preapproval-*.csv: al asignar
+            # el tipo detectado, Odoo rechazaba el valor y el archivo quedaba omitido.
+            ('mp_preapproval', '13b. Preapprovals Mercado Pago (mp_preapproval-*.csv -> estado real)'),
             ('mercadopago_sales', '14. Ventas Mercado Pago (.xlsx/.csv) -> Conciliación OULAPLAN'),
             ('rentals', '15. Órdenes de Alquiler -> RO/STKOUT/BTL (sale.order)'),
             ('orders', '16. Detalle Pedidos / Ítems -> RO/STKOUT/BTL (sale.order)'),

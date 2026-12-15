@@ -157,7 +157,8 @@ def main():
         if APPLY == "safe" and ent not in SAFE_ENTITIES:
             held.append(f"{ent}({b['id']})")
             continue
-        call("oulalab.bo.staging.batch", "action_approve_all_valid", [b["id"]])
+        # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
+        call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
         call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
         applied.append(f"{ent}({b['id']})")
     print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
