@@ -445,13 +445,30 @@ class SaleOrder(models.Model):
                     f"es anterior a la vigencia actual en Odoo ({existing.next_invoice_date})."
                 )
 
-        if existing and is_cancelled and 'subscription_state' in existing._fields and existing.subscription_state == '3_progress':
-            if not next_dt or (existing.next_invoice_date and next_dt.date() <= existing.next_invoice_date):
-                return 'skipped', existing, (
-                    f"Cancelación histórica omitida para {existing.name}: ciclo antiguo "
-                    f"({next_dt.date() if next_dt else 'sin fecha'}) no puede cancelar contrato activo "
-                    f"vigente hasta {existing.next_invoice_date or 'N/A'}."
+        if existing and is_cancelled and 'subscription_state' in existing._fields and existing.subscription_state in ('3_progress', '5_renewed'):
+            # Una cancelación que llega por un CICLO MENSUAL de BO no prueba que la
+            # suscripción esté dada de baja: BO genera subciclos mensuales para calzar cada
+            # cobro en el webhook de Mercado Pago. La fuente de verdad del estado real
+            # (authorized / paused / cancelled) es el preapproval de MP. Por eso NO se
+            # cancela un contrato vigente salvo que MP confirme la baja.
+            mp_status = None
+            try:
+                mp_status = self.env['oulalab.mp.preapproval'].status_for(
+                    external_reference=bo_sub_id, email=email, bo_sub_id=bo_sub_id,
                 )
+            except KeyError:
+                mp_status = None
+            if mp_status != 'cancelled':
+                motivo = {
+                    'active': "Mercado Pago informa la suscripción VIGENTE",
+                    'paused': "Mercado Pago informa la suscripción pausada (no cancelada)",
+                }.get(mp_status, "sin dato de Mercado Pago que confirme la baja")
+                return 'skipped', existing, (
+                    f"Cancelación NO aplicada al contrato vigente {existing.name}: {motivo}. "
+                    f"Un ciclo mensual cancelado en BO no da de baja la suscripción; se requiere "
+                    f"confirmación de la baja en Mercado Pago (preapproval)."
+                )
+            # Mercado Pago confirma la baja -> continúa el flujo normal de cancelación.
 
         # Proteger contrato activo contra ciclos futuros pre-creados (ej. 3 días antes por cron BO)
         today = fields.Date.today()

@@ -206,6 +206,8 @@ class OulalabBoImportWizard(models.TransientModel):
         hset = {h.strip().lower() for h in headers}
         fname = (self.file_name or '').lower()
 
+        if {'external_reference', 'payer_email', 'status'}.issubset(hset) or 'preapproval' in fname:
+            return 'mp_preapproval'
         if {'external_reference', 'billing_status'}.issubset(hset) or (
             'preapproval_plan_id' in hset and ('last_charge_amount' in hset or 'next_payment_date' in hset)
         ):
