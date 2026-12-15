@@ -64,11 +64,16 @@ class OulalabMpPreapproval(models.Model):
             'last_sync_at': fields.Datetime.now(),
         }
 
+        # Cada preapproval de MP es su propio registro, identificado por su ID. Un
+        # cliente puede tener varias con la misma referencia externa (una antigua
+        # cancelada y la vigente). Antes, si el ID no existía, se reutilizaba el
+        # registro de la misma referencia y una preapproval pisaba a la otra
+        # (dic-2026: Magdalena Rodríguez figuraba "cancelled" estando al día).
         existing = self.browse()
         if mp_id:
             existing = self.search([('mp_id', '=', mp_id)], limit=1)
-        if not existing and ext:
-            existing = self.search([('external_reference', '=', ext)], limit=1)
+        elif ext:
+            existing = self.search([('external_reference', '=', ext), ('mp_id', '=', False)], limit=1)
 
         label = mp_id or ext or email
         if dry_run:
@@ -87,27 +92,38 @@ class OulalabMpPreapproval(models.Model):
         Resuelve primero por referencia/UUID (external_reference o mp_id), con
         coincidencia exacta y luego parcial; cae a email del pagador como ultimo
         recurso. Devuelve None cuando no hay dato de MP para esa suscripcion.
+
+        Si varias preapprovals coinciden (p. ej. una antigua cancelada y la vigente
+        con la misma referencia), manda la vigente: 'active' antes que 'paused' y
+        'paused' antes que 'cancelled'.
         """
-        rec = self.browse()
+        recs = self.browse()
         for key in (self._norm(external_reference), self._norm(bo_sub_id)):
             if not key:
                 continue
-            rec = self.search(['|', ('external_reference', '=', key), ('mp_id', '=', key)], limit=1)
-            if not rec:
-                rec = self.search([('external_reference', 'ilike', key)], limit=1)
-            if rec:
+            recs = self.search(['|', ('external_reference', '=', key), ('mp_id', '=', key)], limit=50)
+            if not recs:
+                recs = self.search([('external_reference', 'ilike', key)], limit=50)
+            if recs:
                 break
-        if not rec:
+        if not recs:
             mail = self._norm(email).lower()
             if mail:
-                rec = self.search([('payer_email', '=', mail)], order='last_sync_at desc', limit=1)
-        if not rec:
-            return None
-        st = (rec.status or '').lower()
-        if st in self.CANCELLED_STATES:
-            return 'cancelled'
-        if st in self.ACTIVE_STATES:
-            return 'active'
-        if st == 'paused':
-            return 'paused'
+                recs = self.search([('payer_email', '=', mail)], limit=50)
+        return self._summary_status(recs)
+
+    @api.model
+    def _summary_status(self, records):
+        found = set()
+        for rec in records:
+            st = (rec.status or '').lower()
+            if st in self.ACTIVE_STATES:
+                found.add('active')
+            elif st == 'paused':
+                found.add('paused')
+            elif st in self.CANCELLED_STATES:
+                found.add('cancelled')
+        for st in ('active', 'paused', 'cancelled'):
+            if st in found:
+                return st
         return None
