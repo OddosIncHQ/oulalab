@@ -105,8 +105,10 @@ def main():
     #    asistente: ... customers(9) ... mp_preapproval(12), subscriptions(13),
     #    payments(14) ...). El id creciente preserva ese orden y respeta las
     #    dependencias (partner antes que suscripcion; preapproval antes que subscripcion).
+    # 'fields' va como OPCION (kwarg), no como dato posicional: pasado como dict
+    # posicional, Odoo 19 lo toma como lista de campos -> "Invalid field 'fields'".
     batches = call("oulalab.bo.staging.batch", "read", batch_ids,
-                   {"fields": ["id", "entity_type"]})
+                   fields=["id", "entity_type"])
     batches.sort(key=lambda b: b["id"])
     applied, held = [], []
     for b in batches:
