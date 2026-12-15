@@ -44,6 +44,18 @@ CORRELATIVOS_DEFAULT = {
 }
 
 
+def _rut_core(value):
+    """'76.684.407-3' / '76684407-3' / 'CL766844073' -> '766844073' (para comparar RUTs)."""
+    text = re.sub(r'^\s*CL', '', str(value or '').strip().upper())
+    return re.sub(r'[^0-9K]', '', text)
+
+
+def _numero_final(text):
+    """Número al final de un texto ('FAC 001557' -> 1557), o None."""
+    numeros = re.findall(r'\d+', str(text or ''))
+    return int(numeros[-1]) if numeros else None
+
+
 class SiiImportService(models.AbstractModel):
     _name = 'sii.import.service'
     _description = 'Servicio de Importación SII (CSV y API)'
@@ -170,6 +182,49 @@ class SiiImportService(models.AbstractModel):
             if digitos and numeros and int(numeros[-1]) == int(digitos):
                 return move
         return Move.browse()
+
+    @api.model
+    def find_existing_purchase_document(self, doc_type, code, folio, rut):
+        """Documento de compra ya registrado en Odoo con ese proveedor, tipo y número.
+
+        Un proveedor no puede emitir dos documentos del mismo tipo con el mismo folio,
+        así que RUT + tipo + folio identifican el documento. Se busca sin importar cómo
+        se registró ni su estado (salvo anulado): por la ref que fijan los importadores
+        ('SII 33-1557', 'DTE 33-1557') o por el número al final del 'name'
+        ('FAC 001557', 'FNA 000164', 'N/C 000006', 'BHE 000758'). El proveedor se compara
+        por RUT y no por contacto, porque un mismo RUT puede tener más de un contacto.
+        """
+        Move = self.env['account.move']
+        folio = str(folio or '').strip()
+        rut = _rut_core(rut)
+        digitos = re.sub(r'\D', '', folio)
+        if not folio or not rut:
+            return Move.browse()
+        refs = [f'SII {code}-{folio}', f'DTE {code}-{folio}']
+        domain = [
+            ('company_id', '=', self.env.company.id),
+            ('move_type', 'in', ('in_invoice', 'in_refund')),
+            ('l10n_latam_document_type_id', '=', doc_type.id),
+            ('state', '!=', 'cancel'),
+        ]
+        if digitos:
+            domain += ['|', ('ref', 'in', refs), ('name', 'ilike', str(int(digitos)))]
+        else:
+            domain += [('ref', 'in', refs)]
+        for move in Move.search(domain, order='id'):
+            partner = move.commercial_partner_id or move.partner_id
+            if _rut_core(partner.vat) != rut:
+                continue
+            if move.ref in refs:
+                return move
+            if digitos and _numero_final(move.name) == int(digitos):
+                return move
+        return Move.browse()
+
+    def _mismo_total(self, move, doc):
+        """True si el total del documento de Odoo calza con el del SII (±1 peso)."""
+        total = abs(self.parse_amount(doc.get('amount_total', 0.0)))
+        return abs(abs(move.amount_total or 0.0) - total) <= 1.0
 
     def _mismo_documento(self, move, doc):
         """True si el documento de Odoo es el del SII: misma fecha y mismo total (±1 peso)."""
@@ -302,6 +357,20 @@ class SiiImportService(models.AbstractModel):
                     'SII %s-%s ya existe en Odoo (%s) con otra fecha o total: no se crea.',
                     code, folio, existing.name)
                 return (existing, 'skipped_conflict')
+        else:
+            # Compras (y BHE): RUT + tipo + folio identifican el documento, venga de donde
+            # venga (registrado a mano como 'FAC 001557', importado del RCV o del XML) y en
+            # cualquier estado salvo anulado. Así una re-importación no crea borradores de
+            # documentos ya contabilizados. Si el total no calza se informa para revisar.
+            existing = self.find_existing_purchase_document(doc_type, code, folio, doc.get('rut'))
+            if existing:
+                if self._mismo_total(existing, doc):
+                    self._mark_matched_sii(existing)
+                    return (existing, 'skipped_duplicate')
+                _logger.warning(
+                    'Compra SII %s-%s (RUT %s) ya existe en Odoo (%s) con otro total: no se crea.',
+                    code, folio, doc.get('rut'), existing.name)
+                return (existing, 'skipped_conflict')
 
         # Boletas sin RUT de receptor (o con el genérico 66.666.666-6): a nombre
         # de "Consumidor Final Anónimo".
@@ -314,27 +383,6 @@ class SiiImportService(models.AbstractModel):
                 doc.get('partner_name'),
                 is_supplier=(direction == 'purchase' or is_bhe),
             )
-
-        if not es_venta:
-            # Compras: validar duplicados por partner + tipo doc + referencia SII
-            # (el folio se repite entre proveedores).
-            # NOTA: en Odoo 19 'l10n_latam_document_number' es un campo COMPUTADO NO
-            # ALMACENADO, por lo que NO puede usarse en un search() (ValueError:
-            # "Cannot convert ... to SQL because it is not stored"). Deduplicamos por
-            # 'ref', que este importador fija como 'SII <code>-<folio>' y sí está
-            # almacenado. (Cubre re-importaciones de este módulo; documentos cargados
-            # por otra vía con otro 'ref' no se detectan aquí.)
-            sii_ref = f'SII {code}-{folio}'
-            existing = Move.search([
-                ('company_id', '=', company.id),
-                ('partner_id', '=', partner.id),
-                ('l10n_latam_document_type_id', '=', doc_type.id),
-                ('ref', '=', sii_ref),
-                ('state', '!=', 'cancel'),
-            ], limit=1)
-            if existing:
-                self._mark_matched_sii(existing)
-                return (existing, 'skipped_duplicate')
 
         invoice_lines = []
         if is_bhe:
