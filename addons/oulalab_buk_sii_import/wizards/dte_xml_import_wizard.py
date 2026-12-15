@@ -198,24 +198,16 @@ class DteXmlImportWizard(models.TransientModel):
                     skipped_wrong_rut += 1
                     continue
 
-                partner = svc.find_or_create_partner(rut_emisor, rzn_emisor, is_supplier=True)
                 doc_type = svc.get_document_type(tipo_dte)
-                formatted_number = folio.zfill(6) if folio.isdigit() and len(folio) < 6 else folio
-
-                # Control de duplicados por 'ref' (campo almacenado). En Odoo 19
-                # 'l10n_latam_document_number' es computado NO almacenado y no puede
-                # usarse en search() (ValueError SQL). El create fija
-                # ref = 'DTE <tipo>-<folio>'.
-                existing = Move.search([
-                    ('company_id', '=', company.id),
-                    ('partner_id', '=', partner.id),
-                    ('l10n_latam_document_type_id', '=', doc_type.id),
-                    ('ref', '=', f'DTE {tipo_dte}-{folio}'),
-                    ('state', '!=', 'cancel'),
-                ], limit=1)
-                if existing:
+                # Duplicados: RUT emisor + tipo + folio, venga de donde venga el documento
+                # (registrado a mano como 'FAC 001557', importado del RCV o de otro XML).
+                # Se revisa antes de resolver el contacto para no crear contactos de más.
+                if svc.find_existing_purchase_document(doc_type, tipo_dte, folio, rut_emisor):
                     skipped_dup += 1
                     continue
+
+                partner = svc.find_or_create_partner(rut_emisor, rzn_emisor, is_supplier=True)
+                formatted_number = folio.zfill(6) if folio.isdigit() and len(folio) < 6 else folio
 
                 move_type = 'in_refund' if tipo_dte == '61' else 'in_invoice'
                 vat_tax = company.sii_purchase_vat_tax_id

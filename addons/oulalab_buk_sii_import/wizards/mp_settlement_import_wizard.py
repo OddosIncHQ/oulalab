@@ -25,8 +25,10 @@ class MpSettlementImportWizard(models.TransientModel):
     )
     create_statement_lines = fields.Boolean(
         string='Crear Líneas de Extracto Bancario (Conciliación)',
-        default=True,
-        help='Importa los movimientos en el diario bancario de Mercado Pago para conciliar en Contabilidad.',
+        default=False,
+        help='Crea los movimientos del settlement como líneas del diario bancario de Mercado Pago. '
+             'Solo para un diario que NO se alimenta con la cartola (estado de cuenta) de Mercado Pago: '
+             'el settlement no trae transferencias ni retiros, así que sobre una cartola la duplica.',
     )
     bank_journal_id = fields.Many2one(
         'account.journal',
@@ -56,6 +58,22 @@ class MpSettlementImportWizard(models.TransientModel):
             raise UserError(_('Debe seleccionar el Diario Banco Mercado Pago para crear las líneas de extracto.'))
 
         svc = self.env['mp.settlement.service']
+        if self.create_statement_lines:
+            cartola_count, cartola_last = svc.journal_cartola_summary(self.bank_journal_id)
+            if cartola_count:
+                raise UserError(_(
+                    'El diario «%(journal)s» ya se alimenta con la cartola de Mercado Pago '
+                    '(%(count)d movimientos, el último del %(last)s). El settlement no trae '
+                    'transferencias ni retiros, así que crear líneas de extracto desde él duplica '
+                    'la cartola y descuadra el saldo.\n\n'
+                    'Importa el settlement solo para complementar las boletas (desmarca «Crear '
+                    'Líneas de Extracto Bancario») y carga la cartola desde los informes de '
+                    'Balance de Mercado Pago.'
+                ) % {
+                    'journal': self.bank_journal_id.display_name,
+                    'count': cartola_count,
+                    'last': cartola_last and cartola_last.strftime('%d-%m-%Y') or '-',
+                })
         text = self._decode_csv(base64.b64decode(self.file_data))
 
         # Detectar delimitador (settlement_v2 usa ';')

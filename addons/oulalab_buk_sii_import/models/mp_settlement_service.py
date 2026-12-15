@@ -1,6 +1,9 @@
+import html
 import logging
 import re
 from datetime import datetime
+
+from markupsafe import Markup
 
 from odoo import api, fields, models, _
 
@@ -136,16 +139,19 @@ class MpSettlementService(models.AbstractModel):
         if vals:
             move.write(vals)
 
-        if post_chatter_note:
-            note = _(
+        tx_type = row_data.get('tx_type', '-')
+        # Una nota por movimiento (pago + tipo): re-importar el mismo settlement, o el
+        # de días siguientes que repite movimientos, no vuelve a escribir en el chatter.
+        if post_chatter_note and not self._settlement_note_exists(move, source_id, tx_type):
+            note = Markup(_(
                 'Información de pago complementada desde Liquidación Mercado Pago (settlement_v2):<br/>'
                 '• <b>ID Pago (SOURCE_ID):</b> %(source_id)s<br/>'
                 '• <b>Tipo:</b> %(tx_type)s | <b>Medio:</b> %(method)s<br/>'
                 '• <b>Monto Bruto:</b> %(gross).0f | <b>Comisión MP:</b> %(fee).0f | <b>Neto Liberado:</b> %(net).0f<br/>'
                 '• <b>Fecha Liquidación:</b> %(settle_date)s | <b>Cód. Autorización:</b> %(auth)s'
-            ) % {
+            )) % {
                 'source_id': source_id or '-',
-                'tx_type': row_data.get('tx_type', '-'),
+                'tx_type': tx_type,
                 'method': payment_method_label or '-',
                 'gross': row_data.get('gross_amount', 0.0),
                 'fee': row_data.get('fee_amount', 0.0),
@@ -156,6 +162,46 @@ class MpSettlementService(models.AbstractModel):
             move.message_post(body=note, subtype_xmlid='mail.mt_note')
 
         return bool(vals)
+
+    @api.model
+    def _settlement_note_exists(self, move, source_id, tx_type):
+        """True si el documento ya tiene la nota de este movimiento (mismo pago y tipo)."""
+        if not source_id:
+            return False
+        notes = self.env['mail.message'].sudo().search([
+            ('model', '=', move._name),
+            ('res_id', '=', move.id),
+            ('body', 'ilike', 'settlement_v2'),
+            ('body', 'ilike', str(source_id)),
+        ])
+        # Las notas antiguas quedaron con el HTML escapado; se comparan sin escapar.
+        tipo = re.compile(r'Tipo:\s*(?:</b>)?\s*' + re.escape(str(tx_type)) + r'\b')
+        return any(tipo.search(html.unescape(str(note.body or ''))) for note in notes)
+
+    @api.model
+    def journal_cartola_summary(self, journal):
+        """(cantidad, última fecha) de líneas de extracto del diario que no vienen del settlement.
+
+        Las que crea este importador tienen unique_import_id 'MP-...' (campo de Enterprise)
+        y una descripción 'MP <TIPO> #<id> ...' o 'Comisión Mercado Pago #<id> ...'; el
+        resto es la cartola (estado de cuenta) cargada por otra vía.
+        """
+        StatementLine = self.env['account.bank.statement.line']
+        fnames = ['date', 'payment_ref']
+        if 'unique_import_id' in StatementLine._fields:
+            fnames.append('unique_import_id')
+        desde_settlement = re.compile(r'^(MP [A-Z_]+ #\d|Comisión Mercado Pago #\d)')
+
+        def es_del_settlement(line):
+            uid = str(line.get('unique_import_id') or '')
+            if uid:
+                return uid.startswith('MP-')
+            return bool(desde_settlement.match(str(line.get('payment_ref') or '')))
+
+        lines = StatementLine.search_read([('journal_id', '=', journal.id)], fnames)
+        cartola = [line for line in lines if not es_del_settlement(line)]
+        last = max((line['date'] for line in cartola), default=False)
+        return len(cartola), last
 
     @api.model
     def find_settlement_partner(self, source_id, external_ref, subscription_id=None):
