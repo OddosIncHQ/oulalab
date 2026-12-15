@@ -17,6 +17,17 @@ QUÉ PRODUCE:
   oulalab_buk_sii_import (CSV separado por ';', columnas Tipo Doc / Folio / RUT ...).
   Si el portal entrega el detalle como .csv.gz (descarga diferida), se descomprime
   y se guarda como .csv para que el wizard lo lea sin cambios.
+  Las boletas (39 y 41) el SII solo las entrega por descarga diferida; ese archivo
+  sale como RCV_VENTA_BOLETAS_<rutempresa>_<AAAAMM>.csv (también empieza por
+  RCV_VENTA, así que el wizard contable lo reconoce como venta).
+
+DESCARGAS DIFERIDAS (pestaña "Descargas Diferidas"):
+  Cada solicitud es una foto del día en que se pidió. Se baja, en este orden: un
+  archivo TERMINADO pedido después del cierre del mes (trae el mes completo); el
+  de la solicitud hecha en esta corrida, cuando termina; o el terminado más
+  reciente, avisando que puede estar incompleto. El botón "Descargar" de cada fila
+  puede ser enlace o botón: se busca por texto dentro de la fila. Cada corrida deja
+  en el log las filas que vio (DIAG) y el texto de los avisos del SII.
 
 CREDENCIALES (secrets de GitHub, NUNCA en el repo):
   SII_RUT          RUT de login a sii.cl (con DV, ej: 76207028-6)
@@ -38,6 +49,8 @@ import os
 import pathlib
 import re
 import sys
+import unicodedata
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
@@ -240,67 +253,330 @@ def save_download(download, dest_base):
         tmp.unlink()
     except OSError:
         pass
-    log(f"  OK -> {dest} ({len(data)} bytes)")
+    # Filas y cabecera en el log: así se puede revisar el formato sin bajar el artifact.
+    try:
+        texto = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texto = data.decode("latin-1")
+    lineas = [ln for ln in texto.splitlines() if ln.strip()]
+    cabecera = lineas[0][:160] if lineas else ""
+    log(f"  OK -> {dest} ({len(data)} bytes, {max(len(lineas) - 1, 0)} filas) cabecera: {cabecera}")
     return dest
 
 
-def descargar_detalle(page, seccion, dest_base):
-    """
-    Intenta la descarga del detalle de la pestaña actual.
-    1) Descarga directa: el botón dispara un download inmediato.
-    2) Descarga diferida: aparece modal 'Confirmar' -> se encola -> se baja desde
-       la pestaña 'Descargas Diferidas' cuando el estado es TERMINADA.
-    """
-    boton = page.get_by_role("button", name=re.compile("Descargar Detalles", re.I)).first
+# El SII entrega el detalle de dos formas:
+#  - directa: "Descargar Detalles" baja el CSV de inmediato (facturas, notas...);
+#  - diferida: el SII arma el archivo en segundo plano y lo deja en la pestaña
+#    "Descargas Diferidas" (Fecha petición / Periodo / Tipo Documento / Estado /
+#    Archivo CSV). Así llegan las boletas (39 y 41).
+TZ_CL = ZoneInfo("America/Santiago")
+FECHA_RE = re.compile(r"(\d{2})/(\d{2})/(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?")
+PERIODO_RE = re.compile(r"\b(20\d{2}(?:0[1-9]|1[0-2]))\b")
+ESTADO_RE = re.compile(r"TERMINAD[AO]|EN PROCESO|PROCESANDO|PENDIENTE|INICIAD[AO]|ERROR|RECHAZAD[AO]", re.I)
+BOTON_CONFIRMAR = re.compile(r"^\s*(Confirmar|Aceptar|S[ií]|Solicitar|Continuar)\s*$", re.I)
+BOTON_CERRAR = re.compile(r"^\s*(Cerrar|Cancelar|OK|Volver|Close|×)\s*$", re.I)
+DIF_INTENTOS = int(os.environ.get("SII_DIF_INTENTOS", "20"))
+DIF_ESPERA_MS = int(os.environ.get("SII_DIF_ESPERA_MS", "15000"))
+DIF_APARICION = int(os.environ.get("SII_DIF_APARICION", "3"))
 
-    # (1) Intento de descarga directa.
+
+def ahora_cl():
+    """Hora de Chile sin zona (el SII muestra las fechas en hora de Chile)."""
+    return datetime.datetime.now(TZ_CL).replace(tzinfo=None)
+
+
+def parse_fecha(texto):
+    """'11/12/2026 12:36:59' -> datetime; None si no hay fecha."""
+    m = FECHA_RE.search(texto or "")
+    if not m:
+        return None
+    d, mo, y, h, mi, s = (int(x) if x else 0 for x in m.groups())
     try:
-        with page.expect_download(timeout=9000) as dl_info:
-            boton.click()
-        return save_download(dl_info.value, dest_base)
-    except PWTimeout:
-        pass  # No hubo descarga directa: probablemente es diferida.
-
-    # (2) ¿Apareció un modal de confirmación? Confirmar para encolar el trabajo.
-    confirmar = page.get_by_role("button", name=re.compile(r"^Confirmar$", re.I))
-    if confirmar.count() and confirmar.first.is_visible():
-        confirmar.first.click()
-        log("  Descarga encolada (diferida). Esperando a que esté TERMINADA...")
-
-    # Cerrar cualquier modal informativo ('Atención' / 'Cerrar').
-    cerrar = page.get_by_role("button", name=re.compile(r"^Cerrar$", re.I))
-    if cerrar.count() and cerrar.first.is_visible():
-        cerrar.first.click()
-
-    return descargar_desde_diferidas(page, seccion, dest_base)
+        return datetime.datetime(y, mo, d, h, mi, s)
+    except ValueError:
+        return None
 
 
-def descargar_desde_diferidas(page, seccion, dest_base, intentos=20, espera_ms=15000):
-    """Va a 'Descargas Diferidas', refresca hasta TERMINADA y baja el .csv.gz."""
+def fin_de_periodo(anio, mes):
+    """Primer instante del mes siguiente: un archivo pedido desde ahí trae el mes completo."""
+    return datetime.datetime(anio + 1, 1, 1) if mes == 12 else datetime.datetime(anio, mes + 1, 1)
+
+
+def _norm(s):
+    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def fila_desde_js(raw):
+    """Convierte una fila leída del DOM (JS_FILAS) en un dict con fecha, periodo, tipo y estado."""
+    celdas = raw.get("celdas") or {}
+
+    def campo(*claves):
+        for k, v in celdas.items():
+            if any(c in _norm(k) for c in claves):
+                return v or ""
+        return ""
+
+    texto = raw.get("texto") or ""
+    m_per = PERIODO_RE.search(campo("periodo") or texto)
+    m_est = ESTADO_RE.search(campo("estado") or texto)
+    return {
+        "idx": raw.get("idx"),
+        "seccion": (raw.get("seccion") or "").strip(),
+        "fecha": parse_fecha(campo("fecha") or texto),
+        "periodo": m_per.group(1) if m_per else "",
+        "tipo": campo("tipo"),
+        "estado": m_est.group(0).upper() if m_est else "",
+        "descarga": bool(raw.get("descarga")),
+        "texto": texto,
+    }
+
+
+def es_terminada(f):
+    return f["estado"].startswith("TERMINAD") and f["descarga"]
+
+
+def elegir_fila(filas, seccion, periodo, fin_periodo, pedido_desde=None,
+                intento=1, intentos=None, espera_aparicion=None):
+    """Decide qué hacer en 'Descargas Diferidas'.
+
+    Devuelve ('bajar', fila) | ('esperar', motivo) | ('fallar', motivo). Preferencia:
+      1. un archivo TERMINADO pedido después del cierre del periodo (mes completo);
+      2. el de la solicitud hecha en esta corrida (pedido_desde), cuando termina;
+         mientras está en proceso se espera; si no aparece tras unos intentos se
+         asume que el SII no creó una nueva;
+      3. el archivo terminado más reciente, aunque sea parcial.
+    """
+    intentos = intentos or DIF_INTENTOS
+    espera_aparicion = espera_aparicion or DIF_APARICION
+    con_seccion = any(f["seccion"] for f in filas)
+    propias = [f for f in filas
+               if (not con_seccion or f["seccion"].lower() == seccion.lower())
+               and (not f["periodo"] or f["periodo"] == periodo)]
+
+    def clave(f):
+        return f["fecha"] or datetime.datetime.min
+
+    terminadas = sorted((f for f in propias if es_terminada(f)), key=clave, reverse=True)
+    completas = [f for f in terminadas if f["fecha"] and f["fecha"] >= fin_periodo]
+    if completas:
+        return "bajar", completas[0]
+    ultimo = intento >= intentos
+    if pedido_desde is not None:
+        nuevas = [f for f in propias if f["fecha"] and f["fecha"] >= pedido_desde]
+        nuevas_ok = [f for f in terminadas if f in nuevas]
+        if nuevas_ok:
+            return "bajar", nuevas_ok[0]
+        if nuevas and not ultimo:
+            return "esperar", "la solicitud de esta corrida sigue en proceso"
+        if not nuevas and intento < espera_aparicion:
+            return "esperar", "la solicitud de esta corrida aún no aparece"
+    if terminadas:
+        return "bajar", terminadas[0]
+    if not propias and pedido_desde is None:
+        return "fallar", "no hay solicitudes para esta sección y periodo"
+    if ultimo:
+        return "fallar", "ninguna solicitud quedó TERMINADA a tiempo"
+    return "esperar", "hay solicitudes en proceso"
+
+
+def nombre_diferida(seccion, rut_emp, periodo, tipo, hubo_directa):
+    """Nombre base del CSV de una descarga diferida."""
+    codigos = set(re.findall(r"\d+", tipo or ""))
+    if codigos and codigos <= {"39", "41"}:
+        return f"RCV_{seccion}_BOLETAS_{rut_emp}_{periodo}"
+    if hubo_directa:
+        return f"RCV_{seccion}_DIFERIDA_{rut_emp}_{periodo}"
+    return f"RCV_{seccion}_{rut_emp}_{periodo}"
+
+
+# Lee las filas de todas las tablas de la página y, para cada una, la sección
+# (el título "Compra" o "Venta" más cercano que la precede), sus celdas por
+# encabezado y si tiene un control "Descargar" (enlace o botón). Marca la fila y
+# su control con data-oula-* para poder hacer clic después.
+JS_FILAS = r"""
+() => {
+  const propio = el => [...el.childNodes].filter(n => n.nodeType === 3)
+      .map(n => n.textContent).join(' ').replace(/\s+/g, ' ').trim();
+  const limpio = el => (el.textContent || '').replace(/\s+/g, ' ').trim();
+  const titulos = [...document.querySelectorAll('body *')].filter(el => /^(compra|venta)$/i.test(propio(el)));
+  document.querySelectorAll('[data-oula-row]').forEach(el => el.removeAttribute('data-oula-row'));
+  document.querySelectorAll('[data-oula-dl]').forEach(el => el.removeAttribute('data-oula-dl'));
+  const out = [];
+  const vistos = new Set();
+  let i = 0;
+  for (const tabla of document.querySelectorAll('table')) {
+    const ths = [...tabla.querySelectorAll('th')].map(limpio);
+    for (const tr of tabla.querySelectorAll('tr')) {
+      if (vistos.has(tr)) continue;
+      vistos.add(tr);
+      const tds = [...tr.children].filter(c => c.tagName === 'TD');
+      if (!tds.length) continue;
+      let seccion = '';
+      for (const t of titulos) {
+        if (t.compareDocumentPosition(tr) & Node.DOCUMENT_POSITION_FOLLOWING) seccion = propio(t);
+      }
+      const celdas = {};
+      tds.forEach((td, k) => { celdas[ths[k] || ('col' + k)] = limpio(td); });
+      const controles = [...tr.querySelectorAll('a, button, input[type=button], input[type=submit], [role=button], [role=link]')];
+      const dl = controles.find(c => /descargar/i.test([c.textContent, c.value, c.getAttribute('title'),
+                                                        c.getAttribute('aria-label')].filter(Boolean).join(' ')));
+      tr.setAttribute('data-oula-row', String(i));
+      if (dl) dl.setAttribute('data-oula-dl', String(i));
+      out.push({idx: i, seccion, celdas, texto: limpio(tr), descarga: !!dl});
+      i++;
+    }
+  }
+  return out;
+}
+"""
+
+# Texto de los avisos visibles (modales y alertas) del portal.
+JS_AVISO = r"""
+() => {
+  const visible = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+                          return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  return [...document.querySelectorAll('.modal, [role=dialog], [role=alertdialog], .swal2-popup, .bootbox, .alert')]
+      .filter(visible)
+      .map(c => (c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean).join(' | ');
+}
+"""
+
+
+def texto_aviso(page):
+    try:
+        return page.evaluate(JS_AVISO) or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def clic_visible(page, patron):
+    """Clic en el primer botón visible cuyo nombre calce con el patrón. True si hizo clic."""
+    botones = page.get_by_role("button", name=patron)
+    for i in range(botones.count()):
+        b = botones.nth(i)
+        try:
+            if b.is_visible():
+                b.click()
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def leer_filas(page):
+    return [fila_desde_js(r) for r in (page.evaluate(JS_FILAS) or [])]
+
+
+def log_filas(filas):
+    if not filas:
+        log("  DIAG diferidas: sin filas")
+    for f in filas:
+        fecha = f["fecha"].strftime("%d/%m/%Y %H:%M:%S") if f["fecha"] else "?"
+        log(f"  DIAG diferidas: {f['seccion'] or '?'} | {fecha} | {f['periodo'] or '?'} | "
+            f"tipo {f['tipo'] or '?'} | {f['estado'] or '?'} | descarga: {'sí' if f['descarga'] else 'no'}")
+
+
+def ir_a_diferidas(page):
     page.get_by_role("link", name=re.compile("Descargas Diferidas", re.I)).first.click()
     page.wait_for_timeout(1500)
 
-    for intento in range(1, intentos + 1):
-        # Buscar una fila TERMINADA con enlace Descargar dentro del bloque de la sección.
-        filas = page.locator("tr", has_text=re.compile("TERMINADA", re.I))
-        for k in range(filas.count()):
-            fila = filas.nth(k)
-            enlace = fila.get_by_role("link", name=re.compile("Descargar", re.I))
-            if enlace.count():
-                try:
-                    with page.expect_download(timeout=20000) as dl_info:
-                        enlace.first.click()
-                    return save_download(dl_info.value, dest_base)
-                except PWTimeout:
-                    continue
-        # Refrescar y reintentar.
-        refrescar = page.get_by_role("button", name=re.compile("Refrescar", re.I))
-        if refrescar.count():
-            refrescar.first.click()
-        log(f"  esperando descarga diferida ({intento}/{intentos})...")
-        page.wait_for_timeout(espera_ms)
 
-    raise RuntimeError(f"La descarga diferida de {seccion} no quedó TERMINADA a tiempo.")
+def bajar_fila(page, fila, dest_base):
+    control = page.locator(f"[data-oula-dl='{fila['idx']}']").first
+    with page.expect_download(timeout=20000) as dl_info:
+        control.click()
+    return save_download(dl_info.value, dest_base)
+
+
+def descargar_detalle(page, seccion, rut_emp, anio, mes, periodo):
+    """
+    Baja el detalle de la pestaña actual (COMPRA o VENTA). Devuelve (archivos, avisos).
+    1) Descarga directa: "Descargar Detalles" baja el CSV al tiro.
+    2) Si el SII muestra un aviso, se deja en el log (texto y captura) y, si ofrece
+       confirmar, se confirma: así se pide un archivo diferido nuevo.
+    3) Se va a "Descargas Diferidas" si no hubo descarga directa, si se confirmó una
+       solicitud o si es VENTA (las boletas 39/41 solo llegan por ahí). Si ya hubo
+       descarga directa, no encontrar un archivo diferido no es un error.
+    """
+    base = OUT_DIR / f"RCV_{seccion}_{rut_emp}_{periodo}"
+    boton = page.get_by_role("button", name=re.compile("Descargar Detalles", re.I)).first
+    directa = None
+    try:
+        with page.expect_download(timeout=9000) as dl_info:
+            boton.click()
+        directa = save_download(dl_info.value, base)
+    except PWTimeout:
+        pass  # sin descarga directa: el SII la deja diferida
+
+    page.wait_for_timeout(1500)
+    pedido_desde = None
+    aviso = texto_aviso(page)
+    if aviso:
+        log(f"  Aviso del SII: {aviso[:300]}")
+        shot(page, f"{seccion}_{periodo}_aviso")
+        hora = ahora_cl() - datetime.timedelta(minutes=10)
+        if clic_visible(page, BOTON_CONFIRMAR):
+            pedido_desde = hora
+            log("  Aviso confirmado (si el SII lo ofrecía, queda pedido un archivo diferido nuevo).")
+            page.wait_for_timeout(1500)
+            otro = texto_aviso(page)
+            if otro:
+                log(f"  Aviso del SII: {otro[:300]}")
+        if not clic_visible(page, BOTON_CERRAR) and texto_aviso(page):
+            page.keyboard.press("Escape")
+
+    archivos = [directa] if directa else []
+    if directa and pedido_desde is None and seccion != "VENTA":
+        return archivos, []
+    try:
+        ruta, avisos = descargar_desde_diferidas(page, seccion, rut_emp, anio, mes, periodo,
+                                                 pedido_desde, hubo_directa=bool(directa))
+    except Exception as exc:  # noqa: BLE001
+        if not directa:
+            raise
+        log(f"  (sin archivo diferido de {seccion} {periodo}: {exc})")
+        return archivos, []
+    return archivos + [ruta], avisos
+
+
+def descargar_desde_diferidas(page, seccion, rut_emp, anio, mes, periodo, pedido_desde=None,
+                              hubo_directa=False, intentos=None, espera_ms=None):
+    """Va a 'Descargas Diferidas', elige la solicitud (elegir_fila) y baja su archivo."""
+    intentos = intentos or DIF_INTENTOS
+    espera_ms = DIF_ESPERA_MS if espera_ms is None else espera_ms
+    fin = fin_de_periodo(anio, mes)
+    ir_a_diferidas(page)
+    visto = None
+    for intento in range(1, intentos + 1):
+        filas = leer_filas(page)
+        resumen = [(f["seccion"], f["fecha"], f["periodo"], f["tipo"], f["estado"], f["descarga"]) for f in filas]
+        if resumen != visto:
+            log_filas(filas)
+            visto = resumen
+        accion, x = elegir_fila(filas, seccion, periodo, fin, pedido_desde, intento, intentos)
+        if accion == "fallar":
+            raise RuntimeError(f"Descarga diferida de {seccion} {periodo}: {x}.")
+        if accion == "bajar":
+            base = OUT_DIR / nombre_diferida(seccion, rut_emp, periodo, x["tipo"], hubo_directa)
+            try:
+                ruta = bajar_fila(page, x, base)
+            except PWTimeout:
+                log("  el control 'Descargar' no inició una descarga; reintento")
+            else:
+                avisos = []
+                if x["fecha"] and x["fecha"] < fin and (pedido_desde is None or x["fecha"] < pedido_desde):
+                    msg = (f"{seccion} {periodo}: el archivo del SII se pidió el {x['fecha']:%d/%m/%Y %H:%M}, "
+                           f"antes del cierre del periodo; puede faltar lo posterior a esa fecha")
+                    log(f"  OJO: {msg}")
+                    avisos.append(msg)
+                return ruta, avisos
+        elif intento == 1 or intento % 5 == 0:
+            log(f"  esperando descarga diferida ({intento}/{intentos}): {x}")
+        clic_visible(page, re.compile("Refrescar", re.I))
+        page.wait_for_timeout(espera_ms)
+    raise RuntimeError(f"La descarga diferida de {seccion} {periodo} no quedó TERMINADA a tiempo.")
 
 
 # --------------------------------------------------------------------------- #
@@ -314,6 +590,7 @@ def main():
 
     rut_emp = rut_digits(SII_RUT_EMPRESA).replace("-", "")
     errores = []
+    avisos = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -340,10 +617,10 @@ def main():
                 continue
 
             for seccion, tab in (("COMPRA", "COMPRA"), ("VENTA", "VENTA")):
-                dest = OUT_DIR / f"RCV_{seccion}_{rut_emp}_{periodo}"
                 try:
                     ir_a_tab(page, tab)
-                    descargar_detalle(page, seccion, dest)
+                    _, av = descargar_detalle(page, seccion, rut_emp, anio, mes_num, periodo)
+                    avisos.extend(av)
                 except Exception as exc:  # noqa: BLE001
                     shot(page, f"{seccion}_{periodo}")
                     log(f"  ERROR descargando {seccion} {periodo}: {exc}")
@@ -356,6 +633,10 @@ def main():
 
         browser.close()
 
+    if avisos:
+        log(f"Avisos ({len(avisos)}):")
+        for a in avisos:
+            log(f"  - {a}")
     if errores:
         log(f"Terminado con {len(errores)} fallo(s): {', '.join(errores)}")
         # No abortamos el workflow: lo ya descargado se sube igual por el artifact.
