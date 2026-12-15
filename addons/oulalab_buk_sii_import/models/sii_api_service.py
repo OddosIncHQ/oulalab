@@ -28,6 +28,11 @@ SII_SALE_DOC_MAP = {
     '61': 'out_refund',   # Nota de Crédito Electrónica
 }
 
+# Boletas (39/41): si el detalle del SII no trae RUT de receptor, o trae el RUT
+# genérico 66.666.666-6, se registran a nombre de "Consumidor Final Anónimo".
+BOLETA_CODES = ('39', '41')
+RUT_CONSUMIDOR_FINAL = '66666666-6'
+
 
 class SiiImportService(models.AbstractModel):
     _name = 'sii.import.service'
@@ -99,6 +104,71 @@ class SiiImportService(models.AbstractModel):
         return partner
 
     @api.model
+    def get_consumidor_final_anonimo(self):
+        """Contacto genérico para boletas sin RUT de receptor (RUT 66.666.666-6).
+
+        Usa el que trae la localización chilena (l10n_cl.par_cfa); si no está
+        activo, el contacto activo con ese RUT; y solo si no hay ninguno, lo crea.
+        """
+        partner = self.env.ref('l10n_cl.par_cfa', raise_if_not_found=False)
+        if partner and partner.active:
+            return partner
+        Partner = self.env['res.partner']
+        rut_no_dash = RUT_CONSUMIDOR_FINAL.replace('-', '')
+        partner = Partner.search(
+            [('vat', 'in', [RUT_CONSUMIDOR_FINAL, f'CL{rut_no_dash}', rut_no_dash])], limit=1)
+        if partner:
+            return partner
+        cl_country = self.env.ref('base.cl', raise_if_not_found=False)
+        rut_id_type = self.env.ref('l10n_cl.it_RUT', raise_if_not_found=False)
+        vals = {
+            'name': 'Consumidor Final Anónimo',
+            'vat': RUT_CONSUMIDOR_FINAL,
+            'country_id': cl_country.id if cl_country else False,
+            'company_type': 'person',
+            'customer_rank': 1,
+        }
+        if rut_id_type and 'l10n_latam_identification_type_id' in Partner._fields:
+            vals['l10n_latam_identification_type_id'] = rut_id_type.id
+        return Partner.create(vals)
+
+    @api.model
+    def find_existing_sale_document(self, doc_type, code, folio):
+        """Documento de venta ya registrado en Odoo con ese tipo y número.
+
+        Se busca sin importar el contacto ni cómo se registró: por la ref que fija
+        este importador ('SII 39-17040') o por el número al final del 'name'
+        ('BEL 017040'; 'l10n_latam_document_number' no está almacenado y no sirve
+        en un search). Los documentos anulados no cuentan.
+        """
+        Move = self.env['account.move']
+        folio = str(folio or '').strip()
+        sii_ref = f'SII {code}-{folio}'
+        digitos = re.sub(r'\D', '', folio)
+        patron = str(int(digitos)) if digitos else folio
+        candidatos = Move.search([
+            ('company_id', '=', self.env.company.id),
+            ('l10n_latam_document_type_id', '=', doc_type.id),
+            ('state', '!=', 'cancel'),
+            '|', ('ref', '=', sii_ref), ('name', 'ilike', patron),
+        ])
+        for move in candidatos:
+            if move.ref == sii_ref:
+                return move
+            numeros = re.findall(r'\d+', move.name or '')
+            if digitos and numeros and int(numeros[-1]) == int(digitos):
+                return move
+        return Move.browse()
+
+    def _mark_matched_sii(self, move):
+        """Si existe oulalab_bo_sync, marca el documento como cuadrado con SII."""
+        if 'x_bo_sii_status' in move._fields and move.x_bo_sii_status == 'pending':
+            move.write({
+                'x_bo_sii_status': 'matched_sii',
+                'x_bo_tax_last_sync_at': fields.Datetime.now(),
+            })
+
+    @api.model
     def get_document_type(self, code):
         code_str = str(code).strip()
         doc_type = self.env['l10n_latam.document.type'].search([
@@ -161,37 +231,53 @@ class SiiImportService(models.AbstractModel):
         if amount_exempt == 0.0 and amount_net == 0.0 and amount_total == 0.0:
             return (False, 'skipped_zero')
 
-        partner = self.find_or_create_partner(
-            doc.get('rut'),
-            doc.get('partner_name'),
-            is_supplier=(direction == 'purchase' or is_bhe),
-        )
         doc_type = self.get_document_type(code)
         formatted_number = folio.zfill(6) if folio.isdigit() and len(folio) < 6 else folio
+        es_venta = direction == 'sale' and not is_bhe
 
-        # Validar duplicados por partner + tipo doc + referencia SII.
-        # NOTA: en Odoo 19 'l10n_latam_document_number' es un campo COMPUTADO NO
-        # ALMACENADO, por lo que NO puede usarse en un search() (ValueError:
-        # "Cannot convert ... to SQL because it is not stored"). Deduplicamos por
-        # 'ref', que este importador fija como 'SII <code>-<folio>' y sí está
-        # almacenado. (Cubre re-importaciones de este módulo; documentos cargados
-        # por otra vía con otro 'ref' no se detectan aquí.)
-        sii_ref = f'SII {code}-{folio}'
-        existing = Move.search([
-            ('company_id', '=', company.id),
-            ('partner_id', '=', partner.id),
-            ('l10n_latam_document_type_id', '=', doc_type.id),
-            ('ref', '=', sii_ref),
-            ('state', '!=', 'cancel'),
-        ], limit=1)
-        if existing:
-            # Si existe oulalab_bo_sync, marcamos como cuadrado con SII si corresponde
-            if 'x_bo_sii_status' in existing._fields and existing.x_bo_sii_status == 'pending':
-                existing.write({
-                    'x_bo_sii_status': 'matched_sii',
-                    'x_bo_tax_last_sync_at': fields.Datetime.now(),
-                })
-            return (existing, 'skipped_duplicate')
+        # Ventas: el número no se repite dentro de un tipo de documento (lo emite
+        # la empresa), así que antes de crear se revisa que no esté ya en Odoo por
+        # cualquier vía: emitido desde Odoo (p. ej. 'BEL 017040' con la ref del
+        # contrato) o importado antes. Se revisa ANTES de resolver el contacto,
+        # para no crear contactos por documentos que ya están.
+        if es_venta:
+            existing = self.find_existing_sale_document(doc_type, code, folio)
+            if existing:
+                self._mark_matched_sii(existing)
+                return (existing, 'skipped_duplicate')
+
+        # Boletas sin RUT de receptor (o con el genérico 66.666.666-6): a nombre
+        # de "Consumidor Final Anónimo".
+        rut_norm = self.normalize_rut(doc.get('rut'))
+        if es_venta and code in BOLETA_CODES and rut_norm in ('', RUT_CONSUMIDOR_FINAL):
+            partner = self.get_consumidor_final_anonimo()
+        else:
+            partner = self.find_or_create_partner(
+                doc.get('rut'),
+                doc.get('partner_name'),
+                is_supplier=(direction == 'purchase' or is_bhe),
+            )
+
+        if not es_venta:
+            # Compras: validar duplicados por partner + tipo doc + referencia SII
+            # (el folio se repite entre proveedores).
+            # NOTA: en Odoo 19 'l10n_latam_document_number' es un campo COMPUTADO NO
+            # ALMACENADO, por lo que NO puede usarse en un search() (ValueError:
+            # "Cannot convert ... to SQL because it is not stored"). Deduplicamos por
+            # 'ref', que este importador fija como 'SII <code>-<folio>' y sí está
+            # almacenado. (Cubre re-importaciones de este módulo; documentos cargados
+            # por otra vía con otro 'ref' no se detectan aquí.)
+            sii_ref = f'SII {code}-{folio}'
+            existing = Move.search([
+                ('company_id', '=', company.id),
+                ('partner_id', '=', partner.id),
+                ('l10n_latam_document_type_id', '=', doc_type.id),
+                ('ref', '=', sii_ref),
+                ('state', '!=', 'cancel'),
+            ], limit=1)
+            if existing:
+                self._mark_matched_sii(existing)
+                return (existing, 'skipped_duplicate')
 
         invoice_lines = []
         if is_bhe:
