@@ -35,6 +35,16 @@ jobs:
           MP_REPORT_DAYS: '45'
         run: python scripts/export_mp_settlement.py
 
+      - name: Exportar Reporte de Liberaciones de Mercado Pago (cartola, API)
+        # Cartola de la cuenta MP (cobros liberados, devoluciones, comisiones y retiros).
+        # continue-on-error: si falla, el resto del export sigue; la cartola se completa
+        # con la corrida siguiente (el importador no duplica movimientos ya cargados).
+        continue-on-error: true
+        env:
+          MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
+          MP_RELEASE_DAYS: '45'
+        run: python scripts/export_mp_release.py
+
       - name: Exportar preapproval (estado de suscripciones) de Mercado Pago
         # continue-on-error: un fallo del preapproval no debe tumbar el resto del export.
         continue-on-error: true
@@ -54,11 +64,12 @@ jobs:
 
       # BUK no se exporta aquí: el plan de BUK no incluye API. La centralización es
       # mensual y se descarga a mano; se sube directo en Carga Diaria Contable.
-      - name: Preparar carpeta de Contabilidad (settlement MP + RCV SII)
+      - name: Preparar carpeta de Contabilidad (settlement y cartola MP + RCV SII)
         if: always()
         run: |
           mkdir -p contabilidad
           cp bo_exports/settlement* contabilidad/ 2>/dev/null || true
+          cp bo_exports/release* contabilidad/ 2>/dev/null || true
           cp bo_exports/RCV_* contabilidad/ 2>/dev/null || true
           ls -la contabilidad
 
@@ -73,13 +84,14 @@ jobs:
             bo_exports/*.csv
             bo_exports/*.csv.gz
             !bo_exports/settlement*
+            !bo_exports/release*
             !bo_exports/RCV_*
             !bo_exports/*sii_*
             !bo_exports/*mp_tax*
           retention-days: 7
 
       # ZIP 2: módulo de Contabilidad (oulalab_buk_sii_import > Carga Diaria Contable).
-      - name: Subir ZIP para Contabilidad (settlement MP + RCV SII)
+      - name: Subir ZIP para Contabilidad (settlement y cartola MP + RCV SII)
         uses: actions/upload-artifact@v4
         if: always()
         with:

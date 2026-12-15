@@ -1,0 +1,32 @@
+name: Prueba temporal - Reporte de Liberaciones MP
+
+# TEMPORAL: solo para probar scripts/export_mp_release.py en la rama antes del PR.
+# Se elimina antes de mergear. No toca BO, SII ni Odoo.
+on:
+  push:
+    branches: [feat/cartola-mp-liberaciones]
+    paths:
+      - 'scripts/export_mp_release.py'
+      - '.github/workflows/mp_release_probe.yml'
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - name: Exportar Reporte de Liberaciones
+        env:
+          MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
+          MP_RELEASE_DAYS: '45'
+        run: python scripts/export_mp_release.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mp-release-${{ github.run_id }}
+          path: bo_exports/release*
+          retention-days: 3
+          if-no-files-found: warn

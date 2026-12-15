@@ -66,7 +66,7 @@ SAFE_ENTITIES = {
     "return_orders",
 }
 # CSVs que NO van por este sync (contabilidad: se importan en oulalab_buk_sii_import).
-SKIP_TOKENS = ("settlement", "rcv_", "mp_tax", "sii_")
+SKIP_TOKENS = ("settlement", "release", "rcv_", "mp_tax", "sii_")
 
 
 def resolve_uid(common, models):
