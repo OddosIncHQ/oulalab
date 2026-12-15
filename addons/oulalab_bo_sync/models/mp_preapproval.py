@@ -93,9 +93,8 @@ class OulalabMpPreapproval(models.Model):
         coincidencia exacta y luego parcial; cae a email del pagador como ultimo
         recurso. Devuelve None cuando no hay dato de MP para esa suscripcion.
 
-        Si varias preapprovals coinciden (p. ej. una antigua cancelada y la vigente
-        con la misma referencia), manda la vigente: 'active' antes que 'paused' y
-        'paused' antes que 'cancelled'.
+        Si varias preapprovals coinciden con la misma referencia (p. ej. un intento
+        cancelado y la vigente), el estado se resume en _summary_status.
         """
         recs = self.browse()
         for key in (self._norm(external_reference), self._norm(bo_sub_id)):
@@ -114,16 +113,21 @@ class OulalabMpPreapproval(models.Model):
 
     @api.model
     def _summary_status(self, records):
-        found = set()
-        for rec in records:
-            st = (rec.status or '').lower()
-            if st in self.ACTIVE_STATES:
-                found.add('active')
-            elif st == 'paused':
-                found.add('paused')
-            elif st in self.CANCELLED_STATES:
-                found.add('cancelled')
-        for st in ('active', 'paused', 'cancelled'):
-            if st in found:
-                return st
+        """Estado de una suscripción con una o más preapprovals de MP.
+
+        Orden: autorizada > pausada > cancelada > solo pendiente. Una 'pending' es
+        un checkout que no se completó (en dic-2026 eran 250 de 486), así que no
+        debe tapar una cancelada ni una autorizada. Si solo hay pendientes se
+        mantiene el criterio previo ('active'): no cancelar una suscripción cuyo
+        primer cobro aún se está procesando.
+        """
+        sts = {(rec.status or '').lower() for rec in records}
+        if 'authorized' in sts:
+            return 'active'
+        if 'paused' in sts:
+            return 'paused'
+        if sts & set(self.CANCELLED_STATES):
+            return 'cancelled'
+        if sts & set(self.ACTIVE_STATES):
+            return 'active'
         return None
