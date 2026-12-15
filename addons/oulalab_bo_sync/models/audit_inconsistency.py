@@ -381,6 +381,41 @@ class OulalabSystemAudit(models.Model):
                         can_auto_fix=True,
                     )
 
+            # Arriendo activo en BO cuya prenda está en ubicación DISPONIBLE y SIN reserva.
+            # Es tomable por otra orden pese a estar comprometida -> riesgo de doble reserva.
+            # (La prenda reservada en Showroom antes del despacho es legítima y NO se marca.)
+            if getattr(order, 'bo_rental_state', False) == 'active':
+                ghost_lines = []
+                for l in order.order_line.filtered(
+                    lambda x: x.product_id and x.product_id.type == 'consu'
+                ):
+                    q = Quant.search([
+                        ('product_id', '=', l.product_id.id),
+                        ('location_id', 'in', avail_locs.ids),
+                        ('quantity', '>', 0),
+                        ('reserved_quantity', '=', 0),
+                    ], limit=1)
+                    if q:
+                        ghost_lines.append((l, q))
+                if ghost_lines:
+                    names = ", ".join(
+                        (l.product_id.default_code or l.product_id.name) for l, _ in ghost_lines
+                    )
+                    delivered_n = sum(1 for l, _ in ghost_lines if l.qty_delivered >= 1)
+                    add(
+                        'rental_ops', 'high', 'RENTAL_ACTIVE_UNRESERVED_AVAIL',
+                        f"Prenda(s) de arriendo activo disponibles y sin reservar en {order.name}",
+                        f"{len(ghost_lines)} prenda(s) del arriendo activo {order.name} "
+                        f"({order.partner_id.name}) están en ubicación de stock DISPONIBLE y sin "
+                        f"reserva ({delivered_n} ya entregada(s)): {names}. Odoo las muestra tomables "
+                        f"por otra orden pese a estar comprometidas en un arriendo vigente.",
+                        "Si la prenda está con la clienta, trasladarla a Alquiler TCN/BTL (o la "
+                        "ubicación de proceso real); si sigue en Showroom, generar la reserva. No dejar "
+                        "prendas de arriendos activos como stock disponible.",
+                        'sale.order', order.id, order.name, 0.0,
+                        can_auto_fix=False,
+                    )
+
             if 'bo_sync_status' in order._fields and order.bo_sync_status == 'manual_review':
                 add(
                     'bo_sync', 'high', 'BO_ORDER_CONFLICT',

@@ -395,7 +395,7 @@ class OulalabBoStagingLine(models.Model):
             except ValueError:
                 bo_stock = bo_avail = 0
 
-            units = self.env['product.template']._get_candidate_units_for_bo_sku(bo_sku=sku, garment_name=garment_name)
+            units = self.env['product.template']._get_candidate_units_for_bo_sku(bo_sku=sku, garment_name=garment_name, allow_name_fallback=False)
             odoo_unit_count = len(units)
             stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
             avail_locs = stock_cfg.get_available_locations_tree()
@@ -410,7 +410,7 @@ class OulalabBoStagingLine(models.Model):
 
             if bo_avail > bo_stock:
                 blockers.append(f"Incongruencia en BO: Disponible ({bo_avail}) mayor que Stock total ({bo_stock}).")
-            if odoo_unit_count == 0:
+            if odoo_unit_count == 0 and (bo_stock > 0 or bo_avail > 0):
                 warnings.append(f"SKU '{sku}' no existe en Odoo: se creará ficha nueva desde cero.")
             elif bo_stock != odoo_unit_count:
                 warnings.append(

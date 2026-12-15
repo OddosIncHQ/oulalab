@@ -52,13 +52,59 @@ jobs:
           SII_MONTHS: '2'
         run: python scripts/export_sii_rcv.py
 
-      - name: Subir ZIP con los CSVs del día
+      # BUK no se exporta aquí: el plan de BUK no incluye API. La centralización es
+      # mensual y se descarga a mano; se sube directo en Carga Diaria Contable.
+      - name: Preparar carpeta de Contabilidad (settlement MP + RCV SII)
+        if: always()
+        run: |
+          mkdir -p contabilidad
+          cp bo_exports/settlement* contabilidad/ 2>/dev/null || true
+          cp bo_exports/RCV_* contabilidad/ 2>/dev/null || true
+          ls -la contabilidad
+
+      # ZIP 1: módulo sync (oulalab_bo_sync). Solo CSVs operativos de BO; se excluyen
+      # los contables (mismos tokens que SKIP_TOKENS de scripts/import_to_odoo.py).
+      - name: Subir ZIP para Sincronización BO (módulo sync)
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bo-csvs-${{ github.run_id }}
+          name: sync-bo-${{ github.run_id }}
           path: |
             bo_exports/*.csv
             bo_exports/*.csv.gz
-            bo_debug/*.png
+            !bo_exports/settlement*
+            !bo_exports/RCV_*
+            !bo_exports/*sii_*
+            !bo_exports/*mp_tax*
           retention-days: 7
+
+      # ZIP 2: módulo de Contabilidad (oulalab_buk_sii_import > Carga Diaria Contable).
+      - name: Subir ZIP para Contabilidad (settlement MP + RCV SII)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: contabilidad-${{ github.run_id }}
+          path: contabilidad/
+          retention-days: 7
+
+      - name: Subir capturas de depuración (solo si hubo fallos)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debug-${{ github.run_id }}
+          path: bo_debug/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Importar a Odoo (sincronización automática)
+        if: always()
+        continue-on-error: true
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          # all = aplicar todos los lotes válidos | safe = aplicar solo bajo riesgo
+          # y dejar los financieros en revisión | none = solo crear lotes a revisar
+          ODOO_SYNC_APPLY: safe
+        run: python scripts/import_to_odoo.py

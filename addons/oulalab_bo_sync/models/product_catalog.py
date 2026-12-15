@@ -2,7 +2,8 @@ import re
 import base64
 import urllib.request
 from markupsafe import Markup
-from odoo import api, fields, models
+from odoo import _, api, fields, models
+from odoo.exceptions import ValidationError
 
 UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 UNIT_SUFFIX_RE = re.compile(r'-\d{4,6}$')
@@ -151,6 +152,45 @@ class ProductTag(models.Model):
 class ProductTemplate(models.Model):
     _inherit = 'product.template'
 
+    @api.constrains('categ_id', 'barcode', 'default_code', 'active')
+    def _check_no_rental_sale_category_duplicate(self):
+        """Regla OulaLab: una misma prenda (por barcode o referencia interna) no puede
+        existir a la vez en una categoría de ARRIENDO (árbol 'Leaseback Products') y en
+        la de VENTA ('Venta Directa y Subastas'). Arriendo y venta son excluyentes: al
+        retirar una prenda a venta debe cambiar de categoría, no duplicarse."""
+        Categ = self.env['product.category']
+        rental_root = Categ.search([('name', '=', 'Leaseback Products')], limit=1)
+        sale_root = Categ.search([('name', '=', 'Venta Directa y Subastas')], limit=1)
+        if not rental_root or not sale_root:
+            return
+        rental_ids = set(Categ.search([('id', 'child_of', rental_root.id)]).ids)
+        sale_ids = set(Categ.search([('id', 'child_of', sale_root.id)]).ids)
+        for rec in self.filtered('active'):
+            cat = rec.categ_id.id
+            if cat in rental_ids:
+                opposite = list(sale_ids)
+            elif cat in sale_ids:
+                opposite = list(rental_ids)
+            else:
+                continue
+            keys = []
+            if rec.barcode:
+                keys.append(('barcode', '=', rec.barcode))
+            if rec.default_code:
+                keys.append(('default_code', '=', rec.default_code))
+            if not keys:
+                continue
+            key_dom = (['|'] * (len(keys) - 1)) + keys
+            conflict = self.sudo().search(
+                [('id', '!=', rec.id), ('active', '=', True),
+                 ('categ_id', 'in', opposite)] + key_dom, limit=1)
+            if conflict:
+                raise ValidationError(_(
+                    "«%(code)s» no puede estar en arriendo y en venta a la vez: ya existe "
+                    "«%(other)s» con el mismo código/barcode en la categoría opuesta. Una "
+                    "prenda retirada a venta debe cambiar de categoría, no duplicarse."
+                ) % {'code': rec.display_name, 'other': conflict.display_name})
+
     x_bo_operational_status = fields.Char(string='Estado Operativo BO', copy=False)
     x_bo_photo_urls = fields.Text(string='URLs Fotos BO', copy=False)
     x_bo_sku = fields.Char(string='Código SKU BO Sync', index=True, copy=False)
@@ -289,58 +329,38 @@ class ProductTemplate(models.Model):
         return {k: v for k, v in vals.items() if k in self._fields}
 
     # -------------------------------------------------------------------------
-    # MAPA DE UBICACIONES FÍSICAS (Bod Shw Rm = Disponible | OPR & Alquileres = Reservado)
+    # MAPA DE UBICACIONES FÍSICAS (fuente: oulalab.bo.stock.config | Disponible vs Flota en uso)
     # -------------------------------------------------------------------------
     @api.model
     def _get_bo_rental_locations(self):
         """
-        Retorna:
-        - avail_locs: Ubicaciones internas bajo 'Bod Shw Rm' (The Collection/TCN Garments/Racks, BTL/Garmets BTL, etc.),
-          excluyendo 'Sale Assets' (Liquidaciones) y 'Repuestos'.
-        - reserved_locs: Ubicaciones operativas y de arriendo activo ('Oui/OPR/*' y 'Oui/Alquileres*'):
-          Prep. Orders, Packing Zone, Alquileres (TCN/BTL), PickUp Returns, QC, Int. Sanitize, 5aSec, Reparaciones Internas.
+        Fuente de verdad: oulalab.bo.stock.config (IDs de ubicación + child_of),
+        robusto a renombres y re-parentings del árbol de stock (Odoo reorganizó
+        la jerarquía: desapareció 'Bod Shw Rm', 'Oui' pasó a view, etc.).
+        - avail_locs: árbol DISPONIBLE/booking (available_location_ids): Racks + Garmets BTL.
+        - reserved_locs: resto de la flota EN USO/PROCESO (fleet - available):
+          Alquiler TCN/BTL, Clutch Rentals, QC, Returns, Prep, Packing, 5àsec,
+          Reparaciones, Sanitize, Repair, Repuestos, Sale Assets, y las showroom
+          NO disponibles (Clutch BTL, Oulabags BTL, TCN Clutches, TCN Rental Packaging).
+        Solo si el config quedara vacío (DB nueva) se cae a una heurística por nombre.
         """
         Location = self.env['stock.location']
-        shw_roots = Location.search([
-            ('usage', '=', 'internal'),
-            '|',
-            ('complete_name', '=', 'Oui/Bod Shw Rm'),
-            ('complete_name', 'ilike', 'Bod Shw Rm'),
-        ])
-        excluded_shw = Location.search([
-            ('usage', '=', 'internal'),
-            '|',
-            ('complete_name', 'ilike', 'Bod Shw Rm/Sale Assets'),
-            ('complete_name', 'ilike', 'Bod Shw Rm/Repuestos'),
-        ])
+        stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
+        avail_locs = stock_cfg.get_available_locations_tree()
+        fleet_locs = stock_cfg.get_fleet_locations_tree()
+        reserved_locs = fleet_locs - avail_locs
 
-        if shw_roots:
-            avail_locs = Location.search([
-                ('usage', '=', 'internal'),
-                ('id', 'child_of', shw_roots.ids),
+        # Fallback de seguridad (config sin ubicaciones): tolerante a la jerarquía.
+        if not avail_locs:
+            roots = Location.search([
+                '|',
+                ('complete_name', 'ilike', 'TCN Garments/Racks'),
+                ('complete_name', 'ilike', 'Garmets BTL'),
             ])
-            if excluded_shw:
-                excluded_tree = Location.search([('id', 'child_of', excluded_shw.ids)])
-                avail_locs -= excluded_tree
-        else:
-            stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
-            avail_locs = stock_cfg.get_available_locations_tree()
-
-        opr_roots = Location.search([
-            ('usage', '=', 'internal'),
-            '|', '|',
-            ('complete_name', '=ilike', 'Oui/OPR%'),
-            ('complete_name', '=ilike', 'Oui/Alquileres%'),
-            ('complete_name', 'ilike', '/Alquiler%'),
-        ])
-        if opr_roots:
-            reserved_locs = Location.search([
-                ('usage', '=', 'internal'),
-                ('id', 'child_of', opr_roots.ids),
-            ])
-        else:
-            stock_cfg = self.env['oulalab.bo.stock.config'].get_active_config()
-            reserved_locs = stock_cfg.get_fleet_locations_tree() - avail_locs
+            avail_locs = Location.search([('id', 'child_of', roots.ids)]) if roots else Location.browse()
+        if not reserved_locs:
+            fleet_internal = Location.search([('usage', 'in', ('internal', 'transit'))])
+            reserved_locs = fleet_internal - avail_locs
 
         return avail_locs, (reserved_locs - avail_locs)
 
@@ -507,11 +527,17 @@ class ProductTemplate(models.Model):
         return list(grouped.values()), updated_units
 
     @api.model
-    def _get_candidate_units_for_bo_sku(self, bo_sku=None, garment_name=None, include_non_rental=False):
+    def _get_candidate_units_for_bo_sku(self, bo_sku=None, garment_name=None, include_non_rental=False, allow_name_fallback=True):
         # include_non_rental=True: también considera productos con Alquiler desactivado
         # (rent_ok=False). Se usa SOLO para detectar que una ficha ya existe (y así
         # actualizarla en vez de duplicarla); la SELECCIÓN de unidades para arrendar
         # mantiene el filtro rent_ok=True (include_non_rental=False, por defecto).
+        # allow_name_fallback=False: NO caer al match por nombre/descripción de prenda
+        # cuando el SKU no encuentra unidad. El nombre de prenda es COMPARTIDO por todas
+        # las tallas (p.ej. "Abrigo Balmoral" = M, S, XS, L, XL), así que el fallback
+        # pega una talla vacía a la unidad de otra talla. En inventario el match debe ser
+        # estricto por SKU/talla (allow_name_fallback=False) para evitar esas falsas
+        # incongruencias y, peor, que el reconcile toque la unidad de otra talla.
         Product = self.env['product.product']
         rent_f = [] if include_non_rental else [('rent_ok', '=', True)]
         token = (bo_sku or '').strip()
@@ -545,7 +571,7 @@ class ProductTemplate(models.Model):
                 ]
                 candidates |= Product.search(domain)
 
-        if not candidates and garment_name:
+        if allow_name_fallback and not candidates and garment_name:
             name_clean = garment_name.strip()
             candidates |= Product.search([('name', '=ilike', name_clean), ('active', '=', True), *rent_f])
             if not candidates and 'x_studio_descripcion' in Product._fields:
@@ -741,7 +767,9 @@ class ProductTemplate(models.Model):
             'type': 'consu',
             'tracking': 'none',
             'is_storable': True,
-            'sale_ok': True,
+            # Prenda de catálogo = arriendo: NO marcar como venta. Pasa a venta solo
+            # cuando se retira/liquida (regla OulaLab: alquiler y venta son excluyentes).
+            'sale_ok': False,
             'rent_ok': True,
             **vals,
         }
@@ -795,7 +823,14 @@ class ProductTemplate(models.Model):
             and 'OULABAG' not in (t.default_code or '').upper()
         )
         if tmpls:
-            tmpls.with_context(skip_bo_outbound=True).write({'active': False, 'rent_ok': False})
+            # Prenda vendida: queda como venta (sale_ok), deja de arrendarse (rent_ok) y se
+            # archiva. Archivar también la(s) variante(s): el write sobre la plantilla no
+            # siempre cascada a product.product, dejando variantes activas huérfanas.
+            tmpls.with_context(skip_bo_outbound=True).write(
+                {'active': False, 'rent_ok': False, 'sale_ok': True})
+            variants = tmpls.with_context(active_test=False).mapped('product_variant_ids')
+            variants.filtered(lambda v: v.active).with_context(skip_bo_outbound=True).write(
+                {'active': False})
         return len(tmpls)
 
     def _reconcile_bo_unit_count_and_stock(self, bo_sku, target_stocked, target_in_stock, base_vals, garment_name, dry_run=False):
@@ -804,7 +839,7 @@ class ProductTemplate(models.Model):
         con cantidad = 1 sin uso de números de serie/lote (tracking='none'), ubicando las unidades
         disponibles en 'Oui/Bod Shw Rm' (Racks TCN o Garmets BTL).
         """
-        units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
+        units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name, allow_name_fallback=False)
         tmpls = units.mapped('product_tmpl_id')
         avail_locs, reserved_locs = self._get_bo_rental_locations()
         fleet_locs = avail_locs | reserved_locs
@@ -848,7 +883,9 @@ class ProductTemplate(models.Model):
                         'name': garment_name or bo_sku,
                         'x_studio_descripcion': garment_name or False,
                         'type': 'consu',
-                        'sale_ok': True,
+                        # La unidad hereda el modo del maestro: si es arrendable (rent_ok),
+                        # NO es de venta; si está retirada, sí. Alquiler y venta excluyentes.
+                        'sale_ok': not base_vals.get('rent_ok', True),
                         'rent_ok': True,
                         **unit_specific_vals,
                     }
@@ -857,7 +894,7 @@ class ProductTemplate(models.Model):
                 created_extra += 1
 
         if not dry_run and target_loc and bo_sku:
-            units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
+            units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name, allow_name_fallback=False)
             avail_quants = Quant.search([
                 ('product_id', 'in', units.ids),
                 ('location_id', 'in', avail_locs.ids),
@@ -900,7 +937,7 @@ class ProductTemplate(models.Model):
         # automatico de la regla de inventario (antes solo existia como saneo manual).
         if not dry_run and bo_sku:
             operator = self.env['oulalab.barcode.operator'].sudo()
-            final_units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name)
+            final_units = self._get_candidate_units_for_bo_sku(bo_sku=bo_sku, garment_name=garment_name, allow_name_fallback=False)
             for unit in final_units:
                 try:
                     operator.enforce_single_unit_no_serial(unit)
@@ -941,7 +978,7 @@ class ProductTemplate(models.Model):
 
         sku_base = UNIT_SUFFIX_RE.sub('', sku).strip().upper()
         existing_tmpls = self._get_candidate_units_for_bo_sku(
-            bo_sku=sku_base, garment_name=garment_name, include_non_rental=True,
+            bo_sku=sku_base, garment_name=garment_name, include_non_rental=True, allow_name_fallback=False,
         ).mapped('product_tmpl_id')
         if not existing_tmpls and variant_uuid and 'x_studio_id_bo_variante' in self._fields:
             existing_tmpls |= self.search([('x_studio_id_bo_variante', '=', variant_uuid)])
@@ -955,7 +992,7 @@ class ProductTemplate(models.Model):
         # no vuelve a estar disponible). Evita duplicar fichas de prendas ya dadas de baja.
         if not existing_tmpls and (bo_stock_qty >= 1 or bo_avail_qty >= 1):
             archived_tmpls = self.with_context(active_test=False)._get_candidate_units_for_bo_sku(
-                bo_sku=sku_base, garment_name=garment_name, include_non_rental=True,
+                bo_sku=sku_base, garment_name=garment_name, include_non_rental=True, allow_name_fallback=False,
             ).mapped('product_tmpl_id').filtered(lambda t: not t.active)
             if archived_tmpls:
                 codes = ', '.join([c for c in archived_tmpls.mapped('default_code') if c][:5]) or \
@@ -971,6 +1008,9 @@ class ProductTemplate(models.Model):
         is_retired = op_status.lower() in ('retirado', 'baja', 'inactivo', 'archived')
         vals = {
             'rent_ok': not is_retired,
+            # Venta y arriendo excluyentes: una prenda retirada pasa a venta (sale_ok=True)
+            # y deja de ser arrendable; una prenda en flota es arriendo y NO venta.
+            'sale_ok': is_retired,
             'tracking': 'none',
             'x_bo_sku': sku_base or False,
         }
@@ -1056,7 +1096,7 @@ class ProductTemplate(models.Model):
             'type': 'consu',
             'tracking': 'none',
             'is_storable': True,
-            'sale_ok': True,
+            'sale_ok': is_retired,
             'rent_ok': not is_retired,
             **vals,
         }

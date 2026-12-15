@@ -630,6 +630,14 @@ class SaleOrder(models.Model):
             mp_ext_ref=ref_raw,
         )
 
+        # Si el contrato resuelto no cubre el periodo del pago pero el cliente tiene otro
+        # contrato cuyo periodo (inicio–fin) sí contiene la fecha del pago, reasignar a ese.
+        # Corrige pagos que, por match por cliente, caían en el contrato equivocado cuando
+        # el cliente tiene varios periodos/contratos (p.ej. pago de junio -> contrato de junio).
+        _pay_dt_sel, _ = parse_bo_iso_datetime(paid_at_str)
+        if partner and _pay_dt_sel:
+            sub = self._bo_contract_for_period(partner, _pay_dt_sel, current=sub) or sub
+
         if not sub:
             # Cliente nuevo sin contrato OULAPLAN: si el pago está validado y es de un
             # plan real de suscripción (no BTL, no test), crear su contrato en vez de
@@ -723,6 +731,20 @@ class SaleOrder(models.Model):
         if not dry_run:
             if vals:
                 sub.write(self._filter_existing_fields(vals))
+            # Estampar la referencia del pago en la factura del MISMO periodo (match por glosa),
+            # para dejar en cada factura la ref MP del pago que la cubrió (trazabilidad por factura).
+            # Prioridad: un pago 'paid' con ref MP real siempre estampa (pisa lo que haya); un
+            # pago no preferido (abandoned/failed/pending, o btl/efectivo) solo rellena si la
+            # factura está vacía. Así el pago real gana sobre intentos fallidos o ajustes.
+            if ref_raw and paid_dt:
+                inv = sub._bo_invoice_for_payment_period(paid_dt)
+                if inv and 'x_bo_mp_external_ref' in inv._fields:
+                    preferido = (
+                        status_raw == 'paid'
+                        and not ref_raw.startswith(('btl:', 'efectivo'))
+                    )
+                    if preferido or not inv.x_bo_mp_external_ref:
+                        inv.x_bo_mp_external_ref = ref_raw
             sub.message_post(
                 body=Markup(
                     f"<b>Referencia de Pago BO ({pay_id}) — Solo informativo (conciliación contable vía MP/Cartola)</b><br/>"
@@ -731,6 +753,87 @@ class SaleOrder(models.Model):
                 )
             )
         return 'updated', sub, f"Referencia pago BO ({status_raw} - {amount_clp:,.0f} CLP) registrada en {sub.name} (sin alterar precios ni conciliación MP)"
+
+    @api.model
+    def _bo_contract_for_period(self, partner, pay_dt, current=None):
+        """Contrato OULAPLAN del cliente cuyo periodo (start_date–end_date) contiene la
+        fecha del pago. Si el contrato actual ya la contiene, lo deja (no reasigna). Solo
+        corrige cuando el actual NO cubre el periodo y existe otro del cliente que sí.
+        Devuelve `current` si no hay mejor candidato (no empeora matches correctos)."""
+        if not partner or not pay_dt:
+            return current
+        pay_d = pay_dt.date()
+
+        def contains(order):
+            s, e = order.start_date, order.end_date
+            return bool(s and e and s <= pay_d <= e)
+
+        if current and contains(current):
+            return current
+        cands = self.search([
+            ('partner_id', '=', partner.id),
+            ('name', '=like', 'OULAPLAN%'),
+        ])
+        inperiod = cands.filtered(contains)
+        if inperiod:
+            # si varios periodos contienen la fecha, el que empezó más tarde (más específico)
+            return inperiod.sorted('start_date')[-1:]
+        return current
+
+    # Periodo de servicio declarado en la glosa de la línea de factura, p.ej.
+    # "1 mes 27-09-2026 hasta 26-10-2026". Es el periodo REAL que cubre el pago,
+    # aunque la factura se haya emitido el mes siguiente.
+    _BO_GLOSA_PERIOD_RE = re.compile(r'(\d{2}-\d{2}-\d{4})\s+hasta\s+(\d{2}-\d{2}-\d{4})')
+
+    def _bo_invoice_for_payment_period(self, pay_dt):
+        """Factura (out_invoice) de este contrato cuyo PERIODO corresponde al pago.
+
+        Prioridad de match:
+        1. Periodo declarado en la glosa de la línea ("DD-MM-YYYY hasta DD-MM-YYYY"):
+           la factura cuyo periodo CONTIENE la fecha del pago. Es el criterio correcto
+           porque la factura puede emitirse el mes siguiente pero su glosa indica el
+           periodo que cubre.
+        2. Fallback: mes calendario de la fecha de factura == mes del pago.
+        3. Fallback: la factura por fecha más cercana dentro de 25 días.
+        Devuelve recordset vacío si no hay candidata razonable."""
+        self.ensure_one()
+        Move = self.env['account.move']
+        if not pay_dt or 'invoice_ids' not in self._fields:
+            return Move.browse()
+        pay_d = pay_dt.date()
+        invs = self.invoice_ids.filtered(lambda m: m.move_type == 'out_invoice')
+        if not invs:
+            return Move.browse()
+
+        # 1. Por periodo de la glosa (contención de la fecha de pago).
+        for inv in invs:
+            for line in inv.invoice_line_ids:
+                mt = self._BO_GLOSA_PERIOD_RE.search(line.name or '')
+                if not mt:
+                    continue
+                try:
+                    d1 = datetime.strptime(mt.group(1), '%d-%m-%Y').date()
+                    d2 = datetime.strptime(mt.group(2), '%d-%m-%Y').date()
+                except ValueError:
+                    continue
+                if d1 <= pay_d <= d2:
+                    return inv
+                break  # una línea de plan por factura basta
+
+        # 2. Por mes de la fecha de factura.
+        dated = invs.filtered(lambda m: m.invoice_date)
+        same = dated.filtered(
+            lambda m: m.invoice_date.year == pay_d.year and m.invoice_date.month == pay_d.month
+        )
+        if same:
+            return same.sorted('invoice_date')[-1:]
+
+        # 3. Más cercana por fecha de factura dentro de 25 días.
+        if dated:
+            nearest = min(dated, key=lambda m: abs((m.invoice_date - pay_d).days))
+            if abs((nearest.invoice_date - pay_d).days) <= 25:
+                return nearest
+        return Move.browse()
 
     @api.model
     def _contract_from_validated_payment(self, status_raw, client_name, partner,

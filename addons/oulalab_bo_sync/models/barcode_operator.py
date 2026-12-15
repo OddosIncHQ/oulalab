@@ -266,6 +266,21 @@ class OulalabBarcodeOperator(models.AbstractModel):
             dom_parts = ['|', ('barcode', '=', product.barcode)] + dom_parts
         related_products = Product.search(dom_parts)
 
+        # Guard anti-fantasma (rental-aware): si la prenda está físicamente en una
+        # ubicación de FLOTA EN USO (árboles Alquileres / OPR: Alquiler TCN/BTL, QC,
+        # Returns, Prep, Packing, 5àsec, Reparaciones, Sanitize), NO consolidarla hacia
+        # disponible (Racks/Garmets). Se respeta su posición de flota aunque se haya
+        # pasado un target de disponible. Evita re-materializar una unidad fantasma
+        # disponible/booking mientras el arriendo sigue vigente.
+        _, reserved_locs = self.env['product.template']._get_bo_rental_locations()
+        inuse_quant = Quant.search([
+            ('product_id', 'in', related_products.ids),
+            ('location_id', 'in', reserved_locs.ids),
+            ('quantity', '>', 0),
+        ], order='write_date desc, id desc', limit=1)
+        if inuse_quant and (not target_location or target_location.id not in reserved_locs.ids):
+            target_location = inuse_quant.location_id
+
         if not target_location:
             curr_loc = self._get_product_current_location(product)
             if curr_loc and curr_loc.usage == 'internal':
