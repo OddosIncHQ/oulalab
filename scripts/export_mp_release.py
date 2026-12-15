@@ -62,16 +62,26 @@ COLUMNS_MIN = [
 sys.stdout.reconfigure(line_buffering=True)
 
 
-def _config_body(columns):
-    return {
-        "file_name_prefix": "release-report",
-        "include_withdrawal": True,
+def _config_bodies(columns):
+    """Cuerpos para crear la configuración, del más completo al mínimo.
+
+    La referencia de la API documenta include_withdrawal_at_end (no include_withdrawal,
+    que solo aparece en la guía); se prueban ambas variantes y, al final, el mínimo.
+    """
+    base = {
+        "file_name_prefix": "release-report-oulalab",
         "display_timezone": "GMT-03",
         "separator": ";",
+        "notification_email_list": [],
         # frequency no programa nada por sí sola: solo aplica si se activa /schedule.
         "frequency": {"hour": 0, "type": "monthly", "value": 1},
         "columns": [{"key": c} for c in columns],
     }
+    docs = dict(base, include_withdrawal_at_end=True, execute_after_withdrawal=False,
+                check_available_balance=False, compensate_detail=False)
+    yield "referencia API", docs
+    yield "guía (include_withdrawal)", dict(docs, include_withdrawal=True)
+    yield "mínimo", {k: base[k] for k in ("file_name_prefix", "frequency", "columns")}
 
 
 def _cfg_para_log(cfg):
@@ -102,46 +112,58 @@ EDITABLE = (
 )
 
 
-def ensure_config():
-    """Deja una configuración que incluya los retiros y las columnas que usa el importador.
-
-    Solo escribe si hace falta: crea la configuración cuando no existe, y si existe
-    activa include_withdrawal (cuando viene en false) y agrega las columnas que falten.
-    Todo cambio queda impreso en el log.
-    """
+def get_config():
+    """Configuración vigente, o None si la cuenta no tiene (404)."""
     r = requests.get(f"{BASE}/config", headers=H_GET, timeout=30)
-    cfg = r.json() if r.status_code == 200 and r.content else None
-    if isinstance(cfg, dict) and cfg:
-        print(f"  Configuración vigente: {_cfg_para_log(cfg)}")
-        cambios = {}
-        if cfg.get("include_withdrawal") is False:
-            cambios["include_withdrawal"] = True
-        actuales = [c.get("key") for c in (cfg.get("columns") or []) if isinstance(c, dict)]
-        faltan = [c for c in REQUIRED if c not in actuales]
-        if faltan:
-            cambios["columns"] = [{"key": c} for c in actuales + faltan]
-        if not cambios:
-            print("  Configuración OK (no se modifica).")
-            return cfg
-        body = {k: v for k, v in cfg.items() if k in EDITABLE}
-        body.update(cambios)
-        print(f"  Se actualiza la configuración: include_withdrawal="
-              f"{body.get('include_withdrawal')} | columnas agregadas: {faltan or '-'}")
-        pr = requests.put(f"{BASE}/config", json=body, headers=H_JSON, timeout=30)
-        if pr.status_code not in (200, 201):
-            print(f"  AVISO: no se pudo actualizar la configuración: HTTP {pr.status_code} -> {pr.text[:300]}")
-            return cfg
-        return pr.json() if pr.content else body
-    print(f"  Sin configuración (HTTP {r.status_code}): se crea una con retiros incluidos.")
+    if r.status_code == 404:
+        print("  La cuenta no tiene configuración del Reporte de Liberaciones (se usan los valores de MP).")
+        return None
+    r.raise_for_status()
+    cfg = r.json() if r.content else {}
+    print(f"  Configuración vigente: {_cfg_para_log(cfg)}")
+    return cfg
+
+
+def update_config(cfg):
+    """Si a la configuración existente le faltan columnas o los retiros, la completa."""
+    cambios = {}
+    if cfg.get("include_withdrawal") is False:
+        cambios["include_withdrawal"] = True
+    actuales = [c.get("key") for c in (cfg.get("columns") or []) if isinstance(c, dict)]
+    faltan = [c for c in REQUIRED if c not in actuales]
+    if faltan:
+        cambios["columns"] = [{"key": c} for c in actuales + faltan]
+    if not cambios:
+        print("  Configuración OK (no se modifica).")
+        return
+    body = {k: v for k, v in cfg.items() if k in EDITABLE}
+    body.update(cambios)
+    print(f"  Se actualiza la configuración: {sorted(cambios)} | columnas agregadas: {faltan or '-'}")
+    pr = requests.put(f"{BASE}/config", json=body, headers=H_JSON, timeout=30)
+    if pr.status_code not in (200, 201):
+        print(f"  AVISO: no se pudo actualizar la configuración: HTTP {pr.status_code} -> {pr.text[:300]}")
+
+
+def create_config():
     for cols in (COLUMNS, COLUMNS_MIN):
-        pr = requests.post(f"{BASE}/config", json=_config_body(cols), headers=H_JSON, timeout=30)
-        if pr.status_code in (200, 201):
-            cfg = pr.json() if pr.content else _config_body(cols)
-            print(f"  Configuración creada: {_cfg_para_log(cfg)}")
-            return cfg
-        print(f"  Configuración rechazada con {len(cols)} columnas: HTTP {pr.status_code} -> {pr.text[:300]}")
-    print("ERROR: no se pudo crear la configuración del Reporte de Liberaciones.")
-    sys.exit(1)
+        for nombre, body in _config_bodies(cols):
+            pr = requests.post(f"{BASE}/config", json=body, headers=H_JSON, timeout=30)
+            if pr.status_code in (200, 201):
+                cfg = pr.json() if pr.content else body
+                print(f"  Configuración creada ({nombre}, {len(cols)} columnas): {_cfg_para_log(cfg)}")
+                return cfg
+            print(f"  Configuración rechazada ({nombre}, {len(cols)} columnas): HTTP {pr.status_code} -> {pr.text[:200]}")
+    return None
+
+
+def generate(body):
+    cr = requests.post(BASE, json=body, headers=H_JSON, timeout=30)
+    if cr.status_code in (200, 201, 202):
+        print(f"  Generación aceptada (HTTP {cr.status_code}). Esperando a que esté listo...")
+        return True
+    # 203 = MP pide reenviar con las mismas fechas; cualquier otro = error.
+    print(f"  Generación rechazada: HTTP {cr.status_code} -> {cr.text[:300]}")
+    return False
 
 
 def _list_reports():
@@ -149,6 +171,8 @@ def _list_reports():
     r = requests.get(f"{BASE}/list", headers=H_GET, timeout=30)
     if r.status_code in (404, 405):
         r = requests.post(f"{BASE}/list", headers=H_JSON, timeout=30)
+    if r.status_code == 404:
+        return []
     r.raise_for_status()
     data = r.json()
     if isinstance(data, dict):
@@ -212,7 +236,9 @@ def main():
         sys.exit(1)
 
     try:
-        ensure_config()
+        cfg = get_config()
+        if cfg:
+            update_config(cfg)
         before = _names(_list_reports())
     except requests.RequestException as exc:
         print(f"ERROR consultando la API de reportes (token inválido o sin permiso?): {exc}")
@@ -225,12 +251,14 @@ def main():
         "end_date": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     print(f"Solicitando Reporte de Liberaciones {body['begin_date']} -> {body['end_date']} ...")
-    cr = requests.post(BASE, json=body, headers=H_JSON, timeout=30)
-    if cr.status_code not in (200, 201, 202):
-        # 203 = MP pide reenviar con las mismas fechas; cualquier otro = error.
-        print(f"ERROR al generar reporte: HTTP {cr.status_code} -> {cr.text[:300]}")
+    ok = generate(body)
+    if not ok and cfg is None:
+        print("  Se crea la configuración del reporte y se reintenta.")
+        if create_config():
+            ok = generate(body)
+    if not ok:
+        print("ERROR: Mercado Pago no generó el Reporte de Liberaciones.")
         sys.exit(1)
-    print(f"  Generación aceptada (HTTP {cr.status_code}). Esperando a que esté listo...")
 
     new_file = None
     for attempt in range(1, POLL_MAX + 1):
