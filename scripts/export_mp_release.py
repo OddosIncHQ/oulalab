@@ -30,6 +30,7 @@ import datetime
 import io
 import os
 import pathlib
+import re
 import sys
 import time
 from collections import Counter, defaultdict
@@ -39,7 +40,9 @@ import requests
 TOKEN = os.environ.get("MP_ACCESS_TOKEN")
 DAYS = int(os.environ.get("MP_RELEASE_DAYS", "45"))
 POLL_SECONDS = int(os.environ.get("MP_POLL_SECONDS", "15"))
-POLL_MAX = int(os.environ.get("MP_POLL_MAX", "40"))  # 40 x 15s = 10 min
+# El Reporte de Liberaciones a veces tarda más que el settlement (15-dic-2026: no estuvo
+# listo en 10 min): se espera hasta 15 min y, si no llega, se usa el último disponible.
+POLL_MAX = int(os.environ.get("MP_RELEASE_POLL_MAX", "60"))  # 60 x 15s = 15 min
 
 OUT_DIR = pathlib.Path("bo_exports")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -187,6 +190,12 @@ def _names(reports):
     return {d.get("file_name") for d in reports if d.get("file_name")}
 
 
+def _orden_reporte(name):
+    """Clave para ordenar reportes por la fecha y hora que trae el nombre (…-AAAA-MM-DD-HHMMSS)."""
+    m = re.search(r"(\d{4}-\d{2}-\d{2})-(\d{6})", name or "")
+    return (m.group(1), m.group(2), name) if m else ("", "", name or "")
+
+
 def _num(value):
     try:
         return float(str(value or "0").replace(",", "."))
@@ -270,8 +279,20 @@ def main():
         print(f"  esperando... ({attempt}/{POLL_MAX})")
 
     if not new_file:
-        print("ERROR: el Reporte de Liberaciones no quedó listo a tiempo.")
-        sys.exit(1)
+        # Respaldo: el reporte más reciente que ya existe. El importador de cartola solo
+        # carga lo que falta, así que uno de unas horas antes no duplica nada.
+        try:
+            names = sorted((n for n in _names(_list_reports()) if n), key=_orden_reporte)
+        except requests.RequestException as exc:
+            print(f"ERROR listando reportes: {exc}")
+            sys.exit(1)
+        print(f"  Últimos reportes en la cuenta: {', '.join(names[-5:]) or '(ninguno)'}")
+        if not names:
+            print("ERROR: el Reporte de Liberaciones no quedó listo y no hay uno anterior para usar.")
+            sys.exit(1)
+        new_file = names[-1]
+        print(f"AVISO: Mercado Pago no entregó el reporte nuevo en {POLL_MAX * POLL_SECONDS // 60} min; "
+              f"se usa el más reciente disponible: {new_file}")
 
     dr = None
     for intento in range(1, 7):

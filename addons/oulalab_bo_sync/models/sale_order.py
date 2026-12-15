@@ -3,6 +3,7 @@ import re
 from markupsafe import Markup
 from odoo import api, fields, models
 from . import bo_rental_matching as brm
+from .bo_sync_rules import bo_payment_is_latest, bo_payment_note_matches
 from .res_partner import parse_bo_iso_datetime
 
 
@@ -532,7 +533,12 @@ class SaleOrder(models.Model):
                 f"en estado '{status_raw}' y no debe alterar el contrato activo en curso."
             )
 
-        if partner and not dry_run:
+        # Una fila cancelada de un contrato antiguo no toca a la clienta si ella tiene otro
+        # contrato vigente (p. ej. volvió a suscribirse): no se la marca como ex-miembro ni
+        # se le cambia el tope de prendas con el plan del contrato viejo.
+        if partner and not dry_run and not (
+            is_cancelled and self._bo_partner_has_other_live_contract(partner, exclude=existing)
+        ):
             p_vals = {
                 'is_oulalab_member': not is_cancelled,
                 'x_studio_bo_active': not is_cancelled,
@@ -578,12 +584,17 @@ class SaleOrder(models.Model):
                             )
                         )
 
+                # Estado y nota solo cuando el estado cambia: el export trae cada día todas
+                # las suscripciones, y un contrato ya dado de baja recibía otra vez la nota
+                # "Suscripción Cancelada desde BO" en cada aplicación.
                 if is_cancelled and 'subscription_state' in existing._fields:
-                    existing.subscription_state = '6_churn'
-                    existing.message_post(body=Markup("<b>Suscripción Cancelada desde BO.</b>"))
+                    if existing.subscription_state != '6_churn':
+                        existing.subscription_state = '6_churn'
+                        existing.message_post(body=Markup("<b>Suscripción Cancelada desde BO.</b>"))
                 elif is_paused and 'subscription_state' in existing._fields:
-                    existing.subscription_state = '4_paused'
-                    existing.message_post(body=Markup("<b>Suscripción Pausada desde BO.</b>"))
+                    if existing.subscription_state != '4_paused':
+                        existing.subscription_state = '4_paused'
+                        existing.message_post(body=Markup("<b>Suscripción Pausada desde BO.</b>"))
                 elif (
                     status_raw in ('active', 'trial')
                     and 'subscription_state' in existing._fields
@@ -623,6 +634,31 @@ class SaleOrder(models.Model):
             elif is_paused and 'subscription_state' in existing._fields:
                 existing.subscription_state = '4_paused'
         return 'created', existing, f"Nuevo contrato creado ({existing.name if existing else 'OULAPLAN'} - {client_name})"
+
+    @api.model
+    def _bo_partner_has_other_live_contract(self, partner, exclude=None):
+        """True si la clienta tiene un contrato de suscripción vigente fuera de `exclude`."""
+        if not partner or 'subscription_state' not in self._fields:
+            return False
+        domain = [
+            ('partner_id', '=', partner.id),
+            ('subscription_state', 'in', ('2_renewal', '3_progress', '4_paused')),
+        ]
+        if exclude:
+            domain.append(('id', 'not in', exclude.ids))
+        return bool(self.search_count(domain, limit=1))
+
+    def _bo_payment_note_exists(self, pay_id, status_raw):
+        """True si el contrato ya tiene la nota "Referencia de Pago BO" de ese pago y estado."""
+        self.ensure_one()
+        if not pay_id:
+            return False
+        notes = self.env['mail.message'].sudo().search([
+            ('model', '=', self._name),
+            ('res_id', '=', self.id),
+            ('body', 'ilike', str(pay_id)),
+        ])
+        return any(bo_payment_note_matches(note.body, pay_id, status_raw) for note in notes)
 
     # -------------------------------------------------------------------------
     # 2. PAGOS BO (payments-*.csv -> Solo referencia informativa; conciliación real vía MP / Cartola)
@@ -740,19 +776,34 @@ class SaleOrder(models.Model):
             sub = new_sub
 
         paid_dt, _ = parse_bo_iso_datetime(paid_at_str)
+        alta_dt, _ = parse_bo_iso_datetime(_pick(row, ['Fecha de alta']))
+        event_dt = paid_dt or alta_dt
+        # "Último pago" solo avanza: el export trae los pagos del más nuevo al más antiguo
+        # y el lote se aplica en ese orden, así que si cada fila pisara estos campos el
+        # contrato terminaba mostrando el pago MÁS ANTIGUO (ver bo_payment_is_latest).
+        is_latest = bo_payment_is_latest(
+            sub.x_bo_last_payment_id, sub.x_bo_last_payment_date, sub.x_bo_last_payment_status,
+            pay_id, event_dt, status_raw,
+        )
         now_dt = fields.Datetime.now()
         vals = {
             'x_bo_last_sync_at': now_dt,
             'bo_last_sync': now_dt,
-            'x_bo_last_payment_id': pay_id or False,
-            'x_bo_last_payment_status': status_raw or False,
-            'x_bo_last_payment_amount': amount_clp,
-            'x_bo_last_payment_method': method_raw or False,
         }
-        if paid_dt:
-            vals['x_bo_last_payment_date'] = paid_dt
+        if is_latest:
+            vals.update({
+                'x_bo_last_payment_id': pay_id or False,
+                'x_bo_last_payment_status': status_raw or False,
+                'x_bo_last_payment_amount': amount_clp,
+                'x_bo_last_payment_method': method_raw or False,
+            })
+            if event_dt:
+                vals['x_bo_last_payment_date'] = event_dt
         if sub_uuid:
-            vals['x_bo_subscription_id'] = sub_uuid
+            # La suscripción BO del contrato es la del pago más reciente: un pago antiguo
+            # no vuelve a apuntar el contrato a una suscripción anterior.
+            if is_latest:
+                vals['x_bo_subscription_id'] = sub_uuid
             # Si el contrato queda identificado como suscripción por un pago pero aún
             # no tiene canal, estampar 'subscription' para que filtros/reportes por
             # x_bo_channel lo incluyan. Solo si está vacío: no pisar 'btl' ni un valor ya puesto.
@@ -792,13 +843,16 @@ class SaleOrder(models.Model):
                     )
                     if preferido or not inv.x_bo_mp_external_ref:
                         inv.x_bo_mp_external_ref = ref_raw
-            sub.message_post(
-                body=Markup(
-                    f"<b>Referencia de Pago BO ({pay_id}) — Solo informativo (conciliación contable vía MP/Cartola)</b><br/>"
-                    f"Estado BO: <b>{status_raw}</b> | Monto Ref: <b>{amount_clp:,.0f} CLP</b> | "
-                    f"Método: {method_raw} | Ref: <code>{ref_raw}</code> | Fecha: {paid_at_str or 'Pendiente'}"
+            # Una nota por pago y estado: el export trae todos los pagos cada día, y sin
+            # este control cada aplicación repetía la nota de cada pago en el contrato.
+            if not sub._bo_payment_note_exists(pay_id, status_raw):
+                sub.message_post(
+                    body=Markup(
+                        f"<b>Referencia de Pago BO ({pay_id}) — Solo informativo (conciliación contable vía MP/Cartola)</b><br/>"
+                        f"Estado BO: <b>{status_raw}</b> | Monto Ref: <b>{amount_clp:,.0f} CLP</b> | "
+                        f"Método: {method_raw} | Ref: <code>{ref_raw}</code> | Fecha: {paid_at_str or 'Pendiente'}"
+                    )
                 )
-            )
         return 'updated', sub, f"Referencia pago BO ({status_raw} - {amount_clp:,.0f} CLP) registrada en {sub.name} (sin alterar precios ni conciliación MP)"
 
     @api.model
