@@ -23,14 +23,6 @@ jobs:
           MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
           MP_RELEASE_DAYS: '45'
         run: python scripts/export_mp_release.py
-      - name: Volcar CSV al log (solo prueba; el log se borra después de leerlo)
-        if: always()
-        run: |
-          for f in bo_exports/release*.csv; do
-            echo "=====INICIO $f"
-            cat "$f"
-            echo "=====FIN $f"
-          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

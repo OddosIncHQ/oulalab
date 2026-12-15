@@ -14,8 +14,11 @@ Endpoints (oficiales, mismos que usa export_mp_settlement.py para el settlement)
   GET  https://api.mercadopago.com/v1/account/release_report/list            -> lista (file_name)
   GET  https://api.mercadopago.com/v1/account/release_report/<file>          -> descarga CSV
 
-La configuración debe incluir los retiros (include_withdrawal); si no existe se crea,
-y si existe sin esa opción se activa (el resto de la configuración no se toca).
+Configuración del reporte en la cuenta MP: si no existe, MP genera el reporte con sus
+columnas por defecto (y deja creada esa configuración). Si existe y le faltan columnas
+que usa el importador de cartola (EXTERNAL_REFERENCE para reconocer préstamos y clientes,
+RECORD_TYPE, METADATA...), se agregan; si trae include_withdrawal en false, se activa.
+El resto de la configuración no se toca y todo cambio queda impreso en el log.
 
 El CSV queda en bo_exports/ y el workflow lo copia al ZIP de Contabilidad. Al final se
 imprime un resumen (tipos de movimiento, totales y saldos) para revisar la corrida
@@ -220,14 +223,6 @@ def resumen(raw):
     fechas = sorted(r.get("DATE", "") for r in rows if r.get("DATE"))
     if fechas:
         print(f"[MP] Fechas: {fechas[0]} -> {fechas[-1]}")
-    muestra = ("DATE", "SOURCE_ID", "RECORD_TYPE", "DESCRIPTION", "NET_CREDIT_AMOUNT",
-               "NET_DEBIT_AMOUNT", "GROSS_AMOUNT", "MP_FEE_AMOUNT", "BALANCE_AMOUNT")
-    vistos = Counter()
-    for r in rows:
-        k = (r.get("RECORD_TYPE", ""), r.get("DESCRIPTION", ""))
-        if vistos[k] < 2:
-            vistos[k] += 1
-            print("[MP]   ej. " + " | ".join(f"{c}={r.get(c, '')}" for c in muestra if c in r))
 
 
 def main():

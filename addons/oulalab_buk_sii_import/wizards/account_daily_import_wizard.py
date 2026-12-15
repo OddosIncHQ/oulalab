@@ -92,15 +92,16 @@ def _buk_info(raw):
 class AccountDailyImportWizard(models.TransientModel):
     """Carga diaria contable: toma el .zip de Contabilidad que produce el GitHub
     Action (export diario) y/o archivos sueltos, y rutea cada archivo de la capa
-    contable a su importador existente: settlement de Mercado Pago, RCV del SII y
-    la centralización de remuneraciones de BUK (Excel mensual que se descarga a
-    mano de BUK; se reconoce por su contenido). Los CSV operativos de BO que
+    contable a su importador existente: settlement de Mercado Pago, cartola de
+    Mercado Pago (Reporte de Liberaciones), RCV del SII y la centralización de
+    remuneraciones de BUK (Excel mensual que se descarga a mano de BUK; se
+    reconoce por su contenido). Los CSV operativos de BO que
     vengan en el zip se ignoran aquí (esos van por la Sincronización Diaria de
     oulalab_bo_sync).
     """
 
     _name = 'account.daily.import.wizard'
-    _description = 'Carga Diaria Contable (SII RCV + MP Settlement + BUK desde ZIP)'
+    _description = 'Carga Diaria Contable (SII RCV + MP Settlement y Cartola + BUK desde ZIP)'
 
     attachment_ids = fields.Many2many(
         'ir.attachment',
@@ -111,10 +112,11 @@ class AccountDailyImportWizard(models.TransientModel):
         required=True,
         help='Sube el .zip de Contabilidad descargado del GitHub Action (contabilidad-...) '
              'y/o el Excel de Centralización Contable descargado de BUK (mensual). El '
-             'asistente importa el settlement de Mercado Pago (settlement_v2), los RCV del '
-             'SII (RCV_COMPRA / RCV_VENTA) y la centralización de BUK (se reconoce por su '
-             'contenido; el mes y la empresa se leen del archivo). Un mes de BUK ya '
-             'importado se omite. Los CSV de BackOffice se ignoran aquí.',
+             'asistente importa el settlement de Mercado Pago (settlement_v2), la cartola de '
+             'Mercado Pago (Reporte de Liberaciones: solo los movimientos que aún no están en '
+             'el diario), los RCV del SII (RCV_COMPRA / RCV_VENTA) y la centralización de BUK '
+             '(se reconoce por su contenido; el mes y la empresa se leen del archivo). Un mes '
+             'de BUK ya importado se omite. Los CSV de BackOffice se ignoran aquí.',
     )
     auto_post = fields.Boolean(
         string='Publicar documentos automáticamente',
@@ -156,6 +158,15 @@ class AccountDailyImportWizard(models.TransientModel):
     def _classify(self, fname, b64=None):
         """Clasifica SOLO archivos de la capa contable. None = no es de este módulo."""
         n = (fname or '').lower()
+        # Cartola de Mercado Pago (Reporte de Liberaciones): por nombre o por sus
+        # encabezados (BALANCE_AMOUNT / RECORD_TYPE), porque el prefijo del archivo
+        # depende de la configuración del reporte en la cuenta MP.
+        if n.endswith('.csv'):
+            if 'release' in n:
+                return 'mp_release'
+            if 'settlement' not in n and b64 and \
+                    self.env['mp.release.service'].is_release_report(base64.b64decode(b64)[:4000]):
+                return 'mp_release'
         if 'settlement' in n:
             return 'mp_settlement'
         if n.startswith('rcv_compra') or ('rcv' in n and 'compra' in n):
@@ -276,13 +287,25 @@ class AccountDailyImportWizard(models.TransientModel):
             raise UserError(_('No se encontraron archivos .csv / .xls / .xlsx / .gz válidos en lo adjunto.'))
 
         done, soft, ignored = [], [], 0
+        classified = []
         for fname, b64 in files:
             kind = self._classify(fname, b64)
             if not kind:
                 ignored += 1  # CSV de BO u otro: no es de la capa contable
                 continue
+            classified.append((fname, b64, kind))
+        # La cartola va al final: el settlement del mismo zip completa antes el ID de
+        # pago en las boletas, que es con lo que se reconoce al cliente de cada cobro.
+        classified.sort(key=lambda item: item[2] == 'mp_release')
+        for fname, b64, kind in classified:
             try:
-                if kind == 'mp_settlement':
+                if kind == 'mp_release':
+                    svc = self.env['mp.release.service']
+                    res = svc.import_release_report(
+                        self.env.company.mp_bank_journal_id, base64.b64decode(b64), fname)
+                    line = f'{fname}  ->  cartola Mercado Pago: {svc.summary_text(res)}'
+                    (done if res['created_count'] else soft).append(line)
+                elif kind == 'mp_settlement':
                     wiz = self.env['mp.settlement.import.wizard'].create({
                         'file_data': b64,
                         'file_name': fname,
@@ -326,7 +349,7 @@ class AccountDailyImportWizard(models.TransientModel):
         if ignored:
             parts.append(f'({ignored} archivo(s) de BackOffice ignorados: van por la Sincronización Diaria de BO.)')
         if not done and not soft:
-            parts.append('El zip no contenía archivos contables (settlement MP / RCV SII / BUK).')
+            parts.append('El zip no contenía archivos contables (settlement o cartola MP / RCV SII / BUK).')
         self.result_log = '\n\n'.join(parts)
 
         return {

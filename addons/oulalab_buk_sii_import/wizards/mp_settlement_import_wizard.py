@@ -67,8 +67,8 @@ class MpSettlementImportWizard(models.TransientModel):
                     'transferencias ni retiros, así que crear líneas de extracto desde él duplica '
                     'la cartola y descuadra el saldo.\n\n'
                     'Importa el settlement solo para complementar las boletas (desmarca «Crear '
-                    'Líneas de Extracto Bancario») y carga la cartola desde los informes de '
-                    'Balance de Mercado Pago.'
+                    'Líneas de Extracto Bancario»). La cartola se carga con el Reporte de '
+                    'Liberaciones de Mercado Pago en la Carga Diaria Contable.'
                 ) % {
                     'journal': self.bank_journal_id.display_name,
                     'count': cartola_count,
