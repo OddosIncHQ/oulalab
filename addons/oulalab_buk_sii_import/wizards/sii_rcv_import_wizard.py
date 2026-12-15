@@ -260,6 +260,9 @@ class SiiRcvImportWizard(models.TransientModel):
 
         direction = 'sale' if self.import_type == 'sale' else 'purchase'
         created_moves = self.env['account.move']
+        # Documentos cuyo número ya está en Odoo pero con otra fecha o total: no se
+        # crean y se muestran en la lista para revisarlos.
+        conflict_moves = self.env['account.move']
         skipped_dup = 0
         skipped_zero = 0
 
@@ -271,10 +274,12 @@ class SiiRcvImportWizard(models.TransientModel):
                 created_moves |= move
             elif status == 'skipped_duplicate':
                 skipped_dup += 1
+            elif status == 'skipped_conflict' and move:
+                conflict_moves |= move
             elif status == 'skipped_zero':
                 skipped_zero += 1
 
-        if not created_moves:
+        if not created_moves and not conflict_moves:
             raise UserError(
                 _(
                     'No se crearon documentos nuevos. Duplicados omitidos: %d | Anuladas omitidas: %d | Monto 0 omitidos: %d.'
@@ -283,10 +288,10 @@ class SiiRcvImportWizard(models.TransientModel):
 
         return {
             'type': 'ir.actions.act_window',
-            'name': _('Documentos SII Importados (%d nuevos, %d duplicados, %d anuladas omitidas)') % (
-                len(created_moves), skipped_dup, skipped_cancelled
+            'name': _('Documentos SII Importados (%d nuevos, %d duplicados, %d ya en Odoo con otra fecha o total, %d anuladas omitidas)') % (
+                len(created_moves), skipped_dup, len(conflict_moves), skipped_cancelled
             ),
             'res_model': 'account.move',
             'view_mode': 'list,form',
-            'domain': [('id', 'in', created_moves.ids)],
+            'domain': [('id', 'in', (created_moves | conflict_moves).ids)],
         }

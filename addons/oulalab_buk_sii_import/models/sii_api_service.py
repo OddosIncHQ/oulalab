@@ -33,6 +33,16 @@ SII_SALE_DOC_MAP = {
 BOLETA_CODES = ('39', '41')
 RUT_CONSUMIDOR_FINAL = '66666666-6'
 
+# Correlativos de folio (campo 'Folio Correlativo' = x_studio_folio_correlativo,
+# etiquetas de Documentos). El SII entregó secuencias distintas al facturador del
+# SII y al servicio de MP; cada una empieza en un folio y el correlativo de un
+# número es el de mayor inicio <= número. Se puede cambiar sin tocar código con el
+# parámetro del sistema 'oulalab_buk_sii_import.correlativos_<tipo>'
+# (formato "inicio:etiqueta;inicio:etiqueta;...").
+CORRELATIVOS_DEFAULT = {
+    '39': '1:Fact. SII 01;5000:Fact. SII 5000;15000:MP 015;17000:MP 017',
+}
+
 
 class SiiImportService(models.AbstractModel):
     _name = 'sii.import.service'
@@ -136,10 +146,10 @@ class SiiImportService(models.AbstractModel):
     def find_existing_sale_document(self, doc_type, code, folio):
         """Documento de venta ya registrado en Odoo con ese tipo y número.
 
-        Se busca sin importar el contacto ni cómo se registró: por la ref que fija
-        este importador ('SII 39-17040') o por el número al final del 'name'
-        ('BEL 017040'; 'l10n_latam_document_number' no está almacenado y no sirve
-        en un search). Los documentos anulados no cuentan.
+        Se busca sin importar el contacto, el estado ni cómo se registró: por la
+        ref que fija este importador ('SII 39-17040') o por el número al final del
+        'name' ('BEL 017040'; 'l10n_latam_document_number' no está almacenado y no
+        sirve en un search).
         """
         Move = self.env['account.move']
         folio = str(folio or '').strip()
@@ -148,8 +158,9 @@ class SiiImportService(models.AbstractModel):
         patron = str(int(digitos)) if digitos else folio
         candidatos = Move.search([
             ('company_id', '=', self.env.company.id),
+            # Solo documentos de cliente: el tipo 33 también se usa en compras.
+            ('move_type', 'in', ('out_invoice', 'out_refund')),
             ('l10n_latam_document_type_id', '=', doc_type.id),
-            ('state', '!=', 'cancel'),
             '|', ('ref', '=', sii_ref), ('name', 'ilike', patron),
         ])
         for move in candidatos:
@@ -159,6 +170,45 @@ class SiiImportService(models.AbstractModel):
             if digitos and numeros and int(numeros[-1]) == int(digitos):
                 return move
         return Move.browse()
+
+    def _mismo_documento(self, move, doc):
+        """True si el documento de Odoo es el del SII: misma fecha y mismo total (±1 peso)."""
+        fecha = doc.get('date')
+        if isinstance(fecha, str):
+            fecha = self.parse_sii_date(fecha)
+        total = abs(self.parse_amount(doc.get('amount_total', 0.0)))
+        mismo_total = abs(abs(move.amount_total or 0.0) - total) <= 1.0
+        misma_fecha = not fecha or not move.invoice_date or move.invoice_date == fecha
+        return mismo_total and misma_fecha
+
+    @api.model
+    def get_correlativo_tag(self, code, folio):
+        """Etiqueta 'Folio Correlativo' (documents.tag) que corresponde al folio.
+
+        Usa el parámetro 'oulalab_buk_sii_import.correlativos_<tipo>' o el valor
+        por defecto de CORRELATIVOS_DEFAULT. Devuelve un recordset vacío (o False
+        sin la app Documentos) si no corresponde ninguna.
+        """
+        if 'documents.tag' not in self.env:
+            return False
+        Tag = self.env['documents.tag']
+        conf = self.env['ir.config_parameter'].sudo().get_param(
+            f'oulalab_buk_sii_import.correlativos_{code}', CORRELATIVOS_DEFAULT.get(code, ''))
+        digitos = re.sub(r'\D', '', str(folio or ''))
+        if not conf or not digitos:
+            return Tag.browse()
+        tramos = []
+        for parte in conf.split(';'):
+            inicio, _sep, nombre = parte.partition(':')
+            if inicio.strip().isdigit() and nombre.strip():
+                tramos.append((int(inicio), nombre.strip()))
+        elegido = None
+        for inicio, nombre in sorted(tramos):
+            if int(digitos) >= inicio:
+                elegido = nombre
+        if not elegido:
+            return Tag.browse()
+        return Tag.search([('name', '=', elegido)], limit=1)
 
     def _mark_matched_sii(self, move):
         """Si existe oulalab_bo_sync, marca el documento como cuadrado con SII."""
@@ -235,16 +285,23 @@ class SiiImportService(models.AbstractModel):
         formatted_number = folio.zfill(6) if folio.isdigit() and len(folio) < 6 else folio
         es_venta = direction == 'sale' and not is_bhe
 
-        # Ventas: el número no se repite dentro de un tipo de documento (lo emite
-        # la empresa), así que antes de crear se revisa que no esté ya en Odoo por
-        # cualquier vía: emitido desde Odoo (p. ej. 'BEL 017040' con la ref del
-        # contrato) o importado antes. Se revisa ANTES de resolver el contacto,
-        # para no crear contactos por documentos que ya están.
+        # Ventas: un número que ya está en Odoo para ese tipo de documento no se
+        # vuelve a crear, venga de donde venga (emitido desde Odoo, p. ej.
+        # 'BEL 017040' con la ref del contrato, o importado antes) y en cualquier
+        # estado (una boleta recibida por el SII se anula con nota de crédito, no
+        # desaparece). Si la fecha y el total calzan es el mismo documento; si no,
+        # se informa como diferencia para revisar. Se revisa ANTES de resolver el
+        # contacto, para no crear contactos por documentos que ya están.
         if es_venta:
             existing = self.find_existing_sale_document(doc_type, code, folio)
             if existing:
-                self._mark_matched_sii(existing)
-                return (existing, 'skipped_duplicate')
+                if self._mismo_documento(existing, doc):
+                    self._mark_matched_sii(existing)
+                    return (existing, 'skipped_duplicate')
+                _logger.warning(
+                    'SII %s-%s ya existe en Odoo (%s) con otra fecha o total: no se crea.',
+                    code, folio, existing.name)
+                return (existing, 'skipped_conflict')
 
         # Boletas sin RUT de receptor (o con el genérico 66.666.666-6): a nombre
         # de "Consumidor Final Anónimo".
@@ -331,6 +388,12 @@ class SiiImportService(models.AbstractModel):
             'invoice_line_ids': invoice_lines,
         }
 
+        # Folio Correlativo (etiqueta) según el rango del número.
+        if es_venta and 'x_studio_folio_correlativo' in Move._fields:
+            tag = self.get_correlativo_tag(code, folio)
+            if tag:
+                move_vals['x_studio_folio_correlativo'] = [Command.set(tag.ids)]
+
         # Compatibilidad con campo custom de oulalab_bo_sync si está instalado
         if 'x_bo_sii_status' in Move._fields:
             move_vals['x_bo_sii_status'] = 'matched_sii'
@@ -412,13 +475,16 @@ class SiiImportService(models.AbstractModel):
                 try:
                     docs = svc.fetch_simpleapi_rcv(direction, today.month, today.year)
                     created = 0
+                    conflictos = 0
                     for d in docs:
-                        _, status = svc.create_move_from_sii_dict(d, direction=direction, auto_post=False)
+                        _move, status = svc.create_move_from_sii_dict(d, direction=direction, auto_post=False)
                         if status == 'created':
                             created += 1
+                        elif status == 'skipped_conflict':
+                            conflictos += 1
                     _logger.info(
-                        'Cron SII RCV (%s) compañía %s: %d documentos creados.',
-                        direction, company.name, created,
+                        'Cron SII RCV (%s) compañía %s: %d documentos creados, %d ya en Odoo con otra fecha o total.',
+                        direction, company.name, created, conflictos,
                     )
                 except Exception as exc:
                     _logger.error('Error en cron SII RCV (%s) para %s: %s', direction, company.name, exc)
