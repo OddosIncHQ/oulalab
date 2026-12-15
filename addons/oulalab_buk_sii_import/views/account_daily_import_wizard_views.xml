@@ -11,7 +11,9 @@
                         <p>
                             Sube el <b>.zip de Contabilidad del GitHub Action</b> (contabilidad-...)
                             y/o el <b>Excel de Centralización Contable de BUK</b> (mensual, tal como lo descargas).
-                            El asistente importa el <b>settlement de Mercado Pago</b>, los <b>RCV del SII</b>
+                            El asistente importa el <b>settlement de Mercado Pago</b>, la <b>cartola de Mercado Pago</b>
+                            (Reporte de Liberaciones: solo los movimientos que aún no están en el diario, y
+                            compara el saldo con el de Mercado Pago), los <b>RCV del SII</b>
                             y las <b>remuneraciones de BUK</b>: el mes y la empresa se leen del Excel,
                             y un mes ya importado se omite.
                             Los CSV de BackOffice se ignoran aquí.
