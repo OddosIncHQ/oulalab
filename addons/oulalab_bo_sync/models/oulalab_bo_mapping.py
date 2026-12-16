@@ -66,6 +66,16 @@ class OulalabBoRentalSequence(models.Model):
 
     @api.model
     def get_next_order_name(self, channel='subscription'):
+        # Primero la regla propia del canal (p. ej. "Órdenes Book The Look (BTL)" -> BTL-RO-),
+        # aunque no sea la de creación por defecto: antes 'btl' tomaba la regla general por
+        # defecto (RO-) y las órdenes BTL creadas por el sync salían con nombre RO-.
+        own = self.search([
+            ('active', '=', True),
+            ('channel_scope', '=', channel),
+            ('ir_sequence_id', '!=', False),
+        ], order='sequence asc, id asc', limit=1)
+        if own:
+            return own.ir_sequence_id.next_by_id()
         candidates = self.search([
             ('active', '=', True),
             ('is_default_creation', '=', True),

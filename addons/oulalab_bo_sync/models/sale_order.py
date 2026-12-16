@@ -4,9 +4,17 @@ from markupsafe import Markup
 from odoo import api, fields, models
 from . import bo_rental_matching as brm
 from .bo_sync_rules import (
+    BTL_NO_ACTION,
     bo_manual_reservation_skip_reason,
     bo_payment_is_latest,
     bo_payment_note_matches,
+    btl_booking_phase,
+    btl_link_reason,
+    btl_net_price,
+    btl_order_code,
+    btl_parse_clock,
+    btl_set_piece_count,
+    btl_window_utc,
 )
 from .res_partner import parse_bo_iso_datetime
 
@@ -99,6 +107,7 @@ class SaleOrder(models.Model):
     x_bo_return_status = fields.Char(string='Estado Devolución BO', copy=False, readonly=True)
     x_bo_order_code = fields.Char(string='Código Pedido / Suscripción BO', index=True, copy=False, readonly=True)
     x_bo_rental_id = fields.Char(string='ID Alquiler BO', index=True, copy=False, readonly=True)
+    x_bo_btl_booking_id = fields.Char(string='ID Reserva Book The Look (BO)', index=True, copy=False, readonly=True)
     x_bo_subscription_id = fields.Char(string='ID Suscripción BO', index=True, copy=False, readonly=True)
     x_bo_channel = fields.Char(string='Canal Origen BO', copy=False, readonly=True)
     x_bo_last_sync_at = fields.Datetime(string='Fecha Última Sync BO', copy=False, readonly=True)
@@ -1937,6 +1946,417 @@ class SaleOrder(models.Model):
             'Referencia externa': ext_ref,
         }
         return self.upsert_from_mercadopago_sale(normalized_row, dry_run=False)
+
+    # -------------------------------------------------------------------------
+    # Reservas Book The Look (btl-bookings-*.csv): una orden BTL-RO-* por reserva
+    # -------------------------------------------------------------------------
+    @api.model
+    def _bo_btl_parse_row(self, row):
+        booking_id = _pick(row, ['ID reserva BTL'])
+        status = _pick(row, ['Estado']).lower()
+        order_uuid = _pick(row, ['ID pedido BO'])
+        try:
+            amount = float(_pick(row, ['Monto (CLP)']) or 0)
+        except ValueError:
+            amount = 0.0
+        return {
+            'booking_id': booking_id,
+            'short': booking_id[:8],
+            'status': status,
+            'phase': btl_booking_phase(status),
+            'email': _pick(row, ['Email']).lower(),
+            'name': _pick(row, ['Nombre del cliente']),
+            'sku': _pick(row, ['SKU']),
+            'variant_id': _pick(row, ['ID de variante']),
+            'bo_stock': _pick(row, ['Stock BO']),
+            'garment': _pick(row, ['Prenda']),
+            'clutch_sku': _pick(row, ['SKU clutch']),
+            'clutch_variant_id': _pick(row, ['ID de variante clutch']),
+            'delivery_on': _pick(row, ['Fecha de entrega'])[:10],
+            'return_on': _pick(row, ['Fecha de devolución', 'Fin de uso'])[:10],
+            'tier': _pick(row, ['Tarifa']).lower(),
+            'amount': amount,
+            'order_code': _pick(row, ['Código pedido BO']) or btl_order_code(order_uuid),
+            'payment_id': _pick(row, ['ID pago BO']),
+            'created_at': _pick(row, ['Fecha de creación']),
+        }
+
+    @api.model
+    def _bo_btl_window(self, info):
+        """Inicio y devolución (UTC) de la reserva con la hora de la configuración BTL."""
+        cfg = self.env['oulalab.bo.stock.config'].get_active_config()
+        start_clock = btl_parse_clock(cfg.btl_delivery_window if cfg else '', (10, 0))
+        return_clock = btl_parse_clock(cfg.btl_return_cutoff_time if cfg else '', (18, 0))
+        return btl_window_utc(info['delivery_on'], info['return_on'], start_clock, return_clock)
+
+    @api.model
+    def _bo_btl_departed(self, order):
+        """True si la prenda ya salió (Odoo registró la entrega de la línea de alquiler)."""
+        if 'rental_status' in order._fields and order.rental_status in ('return', 'returned'):
+            return True
+        lines = order.order_line.filtered(lambda l: getattr(l, 'is_rental', False)) or \
+            order.order_line.filtered(lambda l: l.product_id.type != 'service')
+        return any(line.qty_delivered for line in lines)
+
+    @api.model
+    def _bo_btl_find_order(self, info, partner, allow_link=True):
+        """(orden, cómo) de la reserva en Odoo.
+
+        'id': ya vinculada por ID de reserva. Si no, y allow_link, la orden BTL que el equipo
+        creó a mano: 'pedido' (su referencia trae el código del pedido BO) o 'ventana' (misma
+        clienta, misma prenda y fecha de inicio a ±3 días). 'varias': más de una candidata
+        (no se elige ninguna).
+        """
+        if info['booking_id']:
+            order = self.search([('x_bo_btl_booking_id', '=', info['booking_id'])], limit=1)
+            if order:
+                return order, 'id'
+        if not allow_link:
+            return self.browse(), ''
+        try:
+            delivery_day = datetime.strptime(info['delivery_on'], '%Y-%m-%d').date() if info['delivery_on'] else False
+        except ValueError:
+            delivery_day = False
+        commercial = partner.commercial_partner_id if partner else False
+        found = []
+        for cand in self.search([
+            ('x_rental_business_line', '=', 'btl'),
+            ('x_bo_btl_booking_id', '=', False),
+            ('state', '!=', 'cancel'),
+        ], order='id desc', limit=200):
+            start = cand.rental_start_date if 'rental_start_date' in cand._fields else False
+            reason = btl_link_reason(
+                order_ref=' '.join(filter(None, [cand.client_order_ref or '', cand.x_bo_order_code or ''])),
+                unit_codes=cand.order_line.mapped('product_id.default_code'),
+                start_day=start.date() if start else False,
+                same_partner=bool(commercial) and cand.partner_id.commercial_partner_id == commercial,
+                booking_code=info['order_code'],
+                sku=info['sku'],
+                delivery_day=delivery_day,
+            )
+            if reason:
+                found.append((cand, reason))
+        pick = [f for f in found if f[1] == 'pedido'] or found
+        if len(pick) == 1:
+            return pick[0][0], pick[0][1]
+        return self.browse(), ('varias' if pick else '')
+
+    @api.model
+    def _bo_btl_free_units(self, units):
+        """Unidades libres ahora en las ubicaciones de disponible (Racks y afines)."""
+        if not units:
+            return units
+        locs = self.env['oulalab.bo.stock.config'].get_active_config().get_available_locations_tree()
+        quants = self.env['stock.quant'].search([('product_id', 'in', units.ids), ('location_id', 'in', locs.ids)])
+        free_ids = {q.product_id.id for q in quants if q.quantity - q.reserved_quantity >= 1}
+        return units.filtered(lambda u: u.id in free_ids)
+
+    @api.model
+    def _bo_btl_units(self, sku, variant_id, bo_stock):
+        """(unidades, todas_libres, detalle) de la prenda reservada.
+
+        Solo por SKU o ID de variante: el nombre de la prenda es el mismo en todas las tallas
+        y el respaldo por nombre podría tomar otra talla. Un conjunto trae todas sus piezas.
+        """
+        Tmpl = self.env['product.template']
+        key = sku or variant_id
+        units = Tmpl._get_candidate_units_for_bo_sku(bo_sku=key, garment_name=None, allow_name_fallback=False)
+        pieces = btl_set_piece_count(sku, len(units), bo_stock)
+        if pieces == 1 or not units:
+            prod, is_avail, sel_msg = Tmpl._select_available_unit_for_bo_sku(bo_sku=key, garment_name=None)
+            return prod, is_avail, sel_msg
+        if not pieces:
+            return units.browse(), False, (
+                f"Conjunto {sku}: {len(units)} piezas en Odoo no calzan con el stock BO ({bo_stock}); asignarlas a mano."
+            )
+        free = self._bo_btl_free_units(units)
+        chosen = (free + (units - free))[:pieces]
+        all_free = all(u in free for u in chosen)
+        return chosen, all_free, (
+            f"Conjunto {sku}: {len(chosen)} piezas ({', '.join(chosen.mapped('default_code'))})"
+            f"{'' if all_free else ', alguna sin unidad libre en Racks'}"
+        )
+
+    @api.model
+    def _bo_btl_tax_percent(self, product):
+        taxes = product.taxes_id
+        if hasattr(taxes, '_filter_taxes_by_company'):
+            taxes = taxes._filter_taxes_by_company(self.env.company)
+        else:
+            taxes = taxes.filtered(lambda t: not t.company_id or t.company_id == self.env.company)
+        return sum(t.amount for t in taxes if t.amount_type == 'percent' and not t.price_include)
+
+    @api.model
+    def _bo_btl_order_name(self):
+        name = self.env['oulalab.bo.rental.sequence'].get_next_order_name(channel='btl')
+        if name:
+            return name
+        seq = self.env['ir.sequence'].next_by_code('sale.order') or ''
+        return f"BTL-RO-{seq}" if seq else False
+
+    @api.model
+    def _bo_btl_status_vals(self, order, info, link=False):
+        now = fields.Datetime.now()
+        vals = {
+            'x_bo_sync_status': f"btl:{info['status']}",
+            'x_bo_last_sync_at': now,
+            'bo_last_sync': now,
+        }
+        if link:
+            vals['x_bo_btl_booking_id'] = info['booking_id']
+        if not (order and (order.x_bo_channel or order.bo_channel)):
+            vals['x_bo_channel'] = 'book_the_look'
+            vals['bo_channel'] = 'book_the_look'
+        if info['order_code'] and not (order and order.x_bo_order_code):
+            vals['x_bo_order_code'] = info['order_code']
+        if info['payment_id']:
+            vals['x_bo_last_payment_id'] = info['payment_id']
+        return vals
+
+    @api.model
+    def upsert_from_bo_btl_booking(self, row, dry_run=False):
+        """Reserva Book The Look de BO -> orden BTL-RO-* en Odoo (una orden por reserva).
+
+        - Hold sin pagar o vencido, o cancelada sin orden en Odoo: nada que hacer
+          (BTL_NO_ACTION: la línea del lote se descarta sola).
+        - Confirmada, entregada o atrasada sin orden: primero se busca la orden BTL que el
+          equipo creó a mano para esa reserva y se vincula; si no hay, se crea la orden
+          confirmada con la unidad física del SKU, la ventana de BO y el monto BO sin IVA.
+        - Con orden: se actualiza el estado BO; si aún no sale la prenda, también la
+          ventana. Cancelada en BO: se cancela la orden si la prenda no salió.
+        - Nunca registra salidas ni devoluciones de stock: eso lo hace el equipo en Odoo.
+        """
+        info = self._bo_btl_parse_row(row)
+        if not info['booking_id']:
+            return 'skipped', self.browse(), 'Fila BTL sin ID de reserva.'
+        phase = info['phase']
+        label = (
+            f"Reserva BTL {info['short']} ({info['sku'] or info['garment'] or 'sin SKU'}, "
+            f"{info['delivery_on'] or '?'} → {info['return_on'] or '?'}, BO '{info['status'] or 'sin estado'}')"
+        )
+        if phase == 'unknown':
+            return 'skipped', self.browse(), f"{label}: estado de BO desconocido, revisar antes de aplicar."
+
+        Partner = self.env['res.partner']
+        partner = Partner._find_bo_partner(email=info['email']) if info['email'] else Partner.browse()
+        # Una reserva cancelada o sin confirmar solo toca la orden que ya tiene su ID: una orden
+        # hecha a mano para la misma clienta y prenda puede ser la de la reserva que la reemplazó.
+        order, how = self._bo_btl_find_order(
+            info, partner, allow_link=phase in ('reserved', 'with_customer', 'overdue', 'returned')
+        )
+
+        if phase == 'unconfirmed':
+            if order:
+                return 'skipped', order, f"{label}: BO la tiene sin confirmar pero ya existe {order.name}; revisar."
+            return 'skipped', self.browse(), f"{BTL_NO_ACTION}: {label} es un hold sin pagar o vencido."
+
+        if phase == 'cancelled':
+            if not order:
+                return 'skipped', self.browse(), f"{BTL_NO_ACTION}: {label} cancelada y sin orden en Odoo."
+            if order.state == 'cancel':
+                return 'skipped', order, f"{BTL_NO_ACTION}: {label} cancelada; {order.name} ya está cancelada."
+            if self._bo_btl_departed(order):
+                return 'skipped', order, (
+                    f"{label}: cancelada en BO, pero {order.name} ya registró la salida de la prenda; revisar a mano."
+                )
+            if not dry_run:
+                order.write(self._filter_existing_fields(self._bo_btl_status_vals(order, info)))
+                order.with_context(disable_cancel_warning=True).action_cancel()
+                order.message_post(body=Markup("<b>Reserva Book The Look {} cancelada en BO</b>: se cancela la orden (la prenda no había salido).").format(info['booking_id']))
+            return 'updated', order, f"{label}: cancelada en BO; se cancela {order.name} (la prenda no había salido)."
+
+        if how == 'varias':
+            return 'skipped', self.browse(), (
+                f"{label}: hay más de una orden BTL creada a mano que podría ser esta reserva; vincularla a mano."
+            )
+        if order:
+            return self._bo_btl_update_order(order, info, how, label, dry_run=dry_run)
+        if phase == 'returned':
+            return 'skipped', self.browse(), (
+                f"{label}: devuelta en BO y sin orden en Odoo (arriendo no registrado); no se crea sola."
+            )
+        return self._bo_btl_create_order(info, partner, label, dry_run=dry_run)
+
+    @api.model
+    def _bo_btl_update_order(self, order, info, how, label, dry_run=False):
+        changes = []
+        link = how in ('pedido', 'ventana')
+        if link:
+            changes.append(
+                f"se vincula {order.name} (creada a mano) por "
+                f"{'código de pedido BO' if how == 'pedido' else 'clienta, prenda y fecha'}"
+            )
+        new_vals = {}
+        if info['phase'] == 'reserved' and order.state != 'cancel' and not self._bo_btl_departed(order):
+            start, ret = self._bo_btl_window(info)
+            if start and ret and 'rental_start_date' in order._fields and (
+                order.rental_start_date != start or order.rental_return_date != ret
+            ):
+                new_vals = {'rental_start_date': start, 'rental_return_date': ret}
+                changes.append(f"ventana BO {info['delivery_on']} → {info['return_on']}")
+        confirm = order.state in ('draft', 'sent') and info['phase'] in ('reserved', 'with_customer', 'overdue')
+        if confirm:
+            changes.append('se confirma la orden')
+        status_tag = f"btl:{info['status']}"
+        if (order.x_bo_sync_status or '') != status_tag:
+            changes.append(f"estado BO {(order.x_bo_sync_status or 'sin estado').replace('btl:', '')} → {info['status']}")
+        if not dry_run:
+            vals = self._bo_btl_status_vals(order, info, link=link)
+            vals.update(new_vals)
+            order.write(self._filter_existing_fields(vals))
+            if confirm:
+                order.with_context(default_plan_id=False).action_confirm()
+                order._trigger_physical_stock_reservation()
+            if changes:
+                order.message_post(body=Markup("<b>Reserva Book The Look {}</b>: {}.").format(
+                    info['booking_id'], '; '.join(changes)))
+        return 'updated', order, f"{label} -> {order.name}: {'; '.join(changes) if changes else 'sin cambios'}."
+
+    @api.model
+    def _bo_btl_create_order(self, info, partner, label, dry_run=False):
+        Tmpl = self.env['product.template']
+        units, is_avail, sel_msg = self._bo_btl_units(info['sku'], info['variant_id'], info['bo_stock'])
+        if not units:
+            return 'skipped', self.browse(), f"{label}: {sel_msg}"
+        prod = units[0]
+        start, ret = self._bo_btl_window(info)
+        if not (start and ret):
+            return 'skipped', self.browse(), f"{label}: BO no trae fecha de entrega y devolución; no se crea."
+        if not partner and not info['email']:
+            return 'skipped', self.browse(), f"{label}: la reserva no trae email de la clienta; no se crea."
+        net = btl_net_price(info['amount'], self._bo_btl_tax_percent(prod))
+        who = partner.display_name if partner else f"contacto nuevo {info['name'] or info['email']}"
+        msg = (
+            f"{label}: se crea orden BTL para {who} con {', '.join(units.mapped('default_code'))} "
+            f"({'libre en Racks' if is_avail else 'SIN unidad libre ahora'}), "
+            f"{info['amount']:,.0f} CLP IVA incluido, tarifa {info['tier'] or 'sin dato'}."
+        )
+        if dry_run:
+            return 'created', self.browse(), msg
+
+        if not partner:
+            partner = self.env['res.partner'].create({
+                'name': info['name'] or info['email'],
+                'email': info['email'],
+                'company_type': 'person',
+            })
+        # El monto va en la primera pieza; las demás piezas de un conjunto quedan en 0 (como
+        # las órdenes BTL hechas a mano).
+        prices = {unit.id: (net if unit == prod else 0.0) for unit in units}
+        if info['clutch_sku'] or info['clutch_variant_id']:
+            clutch, _avail, _msg = Tmpl._select_available_unit_for_bo_sku(
+                bo_sku=info['clutch_sku'] or info['clutch_variant_id'], garment_name=None)
+            if clutch and clutch.id not in prices:
+                prices[clutch.id] = 0.0
+        lines = [
+            (0, 0, {'product_id': pid, 'product_uom_qty': 1.0, 'price_unit': price, 'is_rental': True})
+            for pid, price in prices.items()
+        ]
+        created_dt, _hour = parse_bo_iso_datetime(info['created_at'])
+        vals = {
+            'partner_id': partner.id,
+            'is_rental_order': True,
+            'is_subscription': False,
+            'plan_id': False,
+            'date_order': created_dt or fields.Datetime.now(),
+            'rental_start_date': start,
+            'rental_return_date': ret,
+            'client_order_ref': info['order_code'] or f"BTL {info['short']}",
+            'x_studio_ciclo': 'BLT',
+            'order_line': lines,
+            **self._bo_btl_status_vals(self.browse(), info, link=True),
+        }
+        name = self._bo_btl_order_name()
+        if name:
+            vals['name'] = name
+        tmpl = self.env['oulalab.bo.cycle.sync']._resolve_order_template(subscription=False, partner=partner, is_btl=True)
+        if tmpl:
+            vals['sale_order_template_id'] = tmpl.id
+        order = self.with_context(default_plan_id=False).create(self._filter_existing_fields(vals))
+        if 'plan_id' in order._fields and order.plan_id:
+            order.sudo().write({'plan_id': False})
+        order.with_context(default_plan_id=False).action_confirm()
+        order._trigger_physical_stock_reservation()
+        # Los precios son los de BO (sin IVA); si un recálculo de Odoo los cambió, se reponen.
+        for line in order.order_line:
+            target = prices.get(line.product_id.id)
+            if target is not None and abs(line.price_unit - target) > 0.01:
+                line.price_unit = target
+        note = Markup(
+            "<b>Orden creada desde la reserva Book The Look {}</b> de BO: estado {}, entrega {}, "
+            "devolución {}, tarifa {}, monto {} CLP (IVA incluido){}."
+        ).format(
+            info['booking_id'], info['status'], info['delivery_on'], info['return_on'],
+            info['tier'] or 'sin dato', f"{info['amount']:,.0f}",
+            f", pedido BO {info['order_code']}" if info['order_code'] else '',
+        )
+        if info['phase'] in ('with_customer', 'overdue'):
+            note += Markup("<br/>BO la informa con la clienta: registrar la salida de la prenda en Odoo.")
+        order.message_post(body=note)
+        return 'created', order, msg
+
+    @api.model
+    def _bo_btl_review(self, row, action, order, message):
+        """(alertas, detalle) de una reserva BTL para la revisión previa del lote."""
+        info = self._bo_btl_parse_row(row)
+        phase = info['phase']
+        warnings, diffs = [], [message]
+        try:
+            delivery_day = datetime.strptime(info['delivery_on'], '%Y-%m-%d').date() if info['delivery_on'] else False
+        except ValueError:
+            delivery_day = False
+        # BO no tiene un estado "entregada": la reserva sigue 'confirmed' mientras la clienta
+        # usa la prenda. Si la entrega ya pasó y Odoo no registró la salida, se avisa.
+        delivery_passed = bool(delivery_day) and delivery_day < fields.Date.context_today(self)
+        if action == 'skipped':
+            if not (message or '').startswith(BTL_NO_ACTION):
+                warnings.append(message)
+            return warnings, diffs
+        if action == 'created':
+            if 'SIN unidad libre' in (message or ''):
+                warnings.append(
+                    f"La prenda {info['sku']} no tiene unidad libre en Racks ahora: revisar que esté disponible "
+                    f"para la entrega del {info['delivery_on']}."
+                )
+            if info['tier'] == 'subscriber' and not self.env['res.partner']._find_bo_partner(email=info['email']):
+                warnings.append(
+                    "Tarifa de suscriptora pero su email no está en Odoo: se creará un contacto nuevo; "
+                    "revisar si ya existe con otro email."
+                )
+            if phase in ('with_customer', 'overdue'):
+                warnings.append(
+                    f"BO la informa {'atrasada' if phase == 'overdue' else 'entregada'}: después de crearla hay que "
+                    "registrar la salida de la prenda en Odoo."
+                )
+            elif delivery_passed:
+                warnings.append(
+                    f"La entrega era el {info['delivery_on']}: si la prenda ya salió, registrar la salida en Odoo "
+                    "después de crear la orden."
+                )
+            return warnings, diffs
+        if order:
+            departed = self._bo_btl_departed(order)
+            returned = 'rental_status' in order._fields and order.rental_status == 'returned'
+            if order.state == 'cancel' and phase in ('reserved', 'with_customer', 'overdue'):
+                warnings.append(f"{order.name} está cancelada en Odoo pero la reserva sigue vigente en BO.")
+            elif phase in ('with_customer', 'overdue') and not departed:
+                warnings.append(
+                    f"BO la informa {'atrasada' if phase == 'overdue' else 'entregada'} y {order.name} no tiene "
+                    "registrada la salida de la prenda."
+                )
+            elif phase == 'reserved' and delivery_passed and not departed and order.state != 'cancel':
+                warnings.append(
+                    f"La entrega era el {info['delivery_on']} y {order.name} no tiene registrada la salida de la prenda."
+                )
+            elif phase == 'returned' and not returned:
+                warnings.append(
+                    f"BO la marca devuelta y {order.name} no tiene registrada la "
+                    f"{'devolución' if departed else 'salida ni la devolución'} de la prenda."
+                )
+            total = order.amount_total or 0.0
+            if info['amount'] and abs(total - info['amount']) > 1:
+                diffs.append(f"Monto BO {info['amount']:,.0f} CLP vs total de {order.name} {total:,.0f} CLP.")
+        return warnings, diffs
 
 
 class SaleOrderLine(models.Model):

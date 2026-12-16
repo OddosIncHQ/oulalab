@@ -44,6 +44,7 @@ class OulalabBoImportWizard(models.TransientModel):
             ('orders', '16. Detalle Pedidos / Ítems -> RO/STKOUT/BTL (sale.order)'),
             ('inventory_reservations', '17. Reservas de Inventario -> RO/STKOUT/BTL (sale.order)'),
             ('return_orders', '18. Órdenes de Devolución -> RO/STKOUT/BTL (sale.order)'),
+            ('btl_bookings', '19. Reservas Book The Look (btl-bookings-*.csv -> BTL-RO)'),
             # SII RCV y documentos tributarios MP se importan ahora en el módulo
             # 'oulalab_buk_sii_import' (una sola capa contable).
         ],
@@ -209,6 +210,9 @@ class OulalabBoImportWizard(models.TransientModel):
         hset = {h.strip().lower() for h in headers}
         fname = (self.file_name or '').lower()
 
+        # Reservas Book The Look (las arma el export diario desde la API de BO).
+        if 'id reserva btl' in hset or 'btl-bookings' in fname or 'btl_bookings' in fname:
+            return 'btl_bookings'
         if {'external_reference', 'payer_email', 'status'}.issubset(hset) or 'preapproval' in fname:
             return 'mp_preapproval'
         if {'external_reference', 'billing_status'}.issubset(hset) or (
@@ -470,6 +474,7 @@ class OulalabBoImportWizard(models.TransientModel):
             'orders': 'sale.order',
             'inventory_reservations': 'sale.order',
             'return_orders': 'sale.order',
+            'btl_bookings': 'sale.order',
             'mp_preapproval': 'oulalab.mp.preapproval',
         }
         target_model = model_map.get(resolved_type)
@@ -503,7 +508,8 @@ class OulalabBoImportWizard(models.TransientModel):
             line_vals_list = []
             for idx, row in indexed_rows:
                 ext_key = (
-                    row.get('Folio')
+                    row.get('ID reserva BTL')
+                    or row.get('Folio')
                     or row.get('Número de operación')
                     or row.get('Código de reserva')
                     or row.get('Email')
@@ -547,7 +553,8 @@ class OulalabBoImportWizard(models.TransientModel):
         line_vals_list = []
         for idx, row in indexed_rows:
             ext_key = (
-                row.get('Folio')
+                row.get('ID reserva BTL')
+                or row.get('Folio')
                 or row.get('Número de operación')
                 or row.get('Código de reserva')
                 or row.get('Email')

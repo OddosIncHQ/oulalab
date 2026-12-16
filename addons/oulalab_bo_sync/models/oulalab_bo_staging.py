@@ -26,6 +26,7 @@ ENTITY_SELECTION = [
     ('orders', 'Detalle Pedidos / Ítems -> RO/STKOUT/BTL (sale.order)'),
     ('inventory_reservations', 'Reservas Inventario -> RO/STKOUT/BTL (sale.order)'),
     ('return_orders', 'Órdenes de Devolución -> RO/STKOUT/BTL (sale.order)'),
+    ('btl_bookings', 'Reservas Book The Look -> BTL-RO (sale.order)'),
     # SII RCV y documentos tributarios MP -> módulo 'oulalab_buk_sii_import'.
     ('webhook_event', 'Evento Webhook BO'),
 ]
@@ -370,6 +371,8 @@ class OulalabBoStagingLine(models.Model):
             return env['sale.order'].upsert_from_bo_inventory_reservation(row, dry_run=dry_run)
         elif resolved_type == 'return_orders':
             return env['sale.order'].upsert_from_bo_return_order(row, dry_run=dry_run)
+        elif resolved_type == 'btl_bookings':
+            return env['sale.order'].upsert_from_bo_btl_booking(row, dry_run=dry_run)
         elif resolved_type in ('sii_rcv_sales', 'mp_tax_documents'):
             # Capa contable movida a 'oulalab_buk_sii_import'. No se crean asientos aquí.
             raise UserError(
@@ -385,6 +388,12 @@ class OulalabBoStagingLine(models.Model):
 
         if action == 'error':
             blockers.append(dry_msg)
+            return blockers, warnings, diffs
+
+        if resolved_type == 'btl_bookings':
+            # Las reservas BTL sin nada que hacer en Odoo (holds vencidos, canceladas sin
+            # orden) se descartan solas; el resto de omisiones queda como alerta.
+            warnings, diffs = self.env['sale.order']._bo_btl_review(row, action, rec, dry_msg)
             return blockers, warnings, diffs
 
         if action == 'skipped':
