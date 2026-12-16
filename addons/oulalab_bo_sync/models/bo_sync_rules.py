@@ -141,6 +141,19 @@ def btl_order_code(order_uuid):
     return raw.split('-')[0][:8].upper() if raw else ''
 
 
+def btl_cycle_value(values):
+    """Valor de la opción Book The Look del campo Studio "Ciclo" (x_studio_ciclo).
+
+    El 16-dic-2026 la opción pasó de 'BLT' a 'BTL'; se usa la que exista en el campo
+    para no escribir un valor que Odoo rechaza. '' si el campo no tiene ninguna.
+    """
+    available = set(values or ())
+    for candidate in ('BTL', 'BLT'):
+        if candidate in available:
+            return candidate
+    return ''
+
+
 def btl_parse_clock(value, default):
     """(hora, minuto) del primer 'HH:MM' de un texto de configuración
     ('10:00-14:00' -> (10, 0)); si no hay una hora válida, devuelve default."""
