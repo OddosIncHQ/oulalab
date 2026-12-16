@@ -2018,8 +2018,8 @@ class SaleOrder(models.Model):
 
         'id': ya vinculada por ID de reserva. Si no, y allow_link, la orden BTL que el equipo
         creó a mano: 'pedido' (su referencia trae el código del pedido BO) o 'ventana' (misma
-        clienta, misma prenda y fecha de inicio a ±3 días). 'varias': más de una candidata
-        (no se elige ninguna).
+        prenda y fecha de inicio a ±3 días, y misma clienta si BO la identifica). 'varias':
+        más de una candidata (no se elige ninguna).
         """
         if info['booking_id']:
             order = self.search([('x_bo_btl_booking_id', '=', info['booking_id'])], limit=1)
@@ -2043,7 +2043,7 @@ class SaleOrder(models.Model):
                 order_ref=' '.join(filter(None, [cand.client_order_ref or '', cand.x_bo_order_code or ''])),
                 unit_codes=cand.order_line.mapped('product_id.default_code'),
                 start_day=start.date() if start else False,
-                same_partner=bool(commercial) and cand.partner_id.commercial_partner_id == commercial,
+                same_partner=(cand.partner_id.commercial_partner_id == commercial) if commercial else None,
                 booking_code=info['order_code'],
                 sku=info['sku'],
                 delivery_day=delivery_day,
@@ -2237,7 +2237,10 @@ class SaleOrder(models.Model):
         if not (start and ret):
             return 'skipped', self.browse(), f"{label}: BO no trae fecha de entrega y devolución; no se crea."
         if not partner and not info['email']:
-            return 'skipped', self.browse(), f"{label}: la reserva no trae email de la clienta; no se crea."
+            return 'skipped', self.browse(), (
+                f"{label}: BO no identifica a la clienta (perfil sin email); crear la orden BTL a mano "
+                "con la prenda y las fechas: la próxima carga la vincula sola."
+            )
         net = btl_net_price(info['amount'], self._bo_btl_tax_percent(prod))
         who = partner.display_name if partner else f"contacto nuevo {info['name'] or info['email']}"
         msg = (

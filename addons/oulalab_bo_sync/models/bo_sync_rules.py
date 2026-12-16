@@ -211,13 +211,16 @@ def btl_link_reason(order_ref, unit_codes, start_day, same_partner, booking_code
 
     - 'pedido': la referencia de la orden (o su código BO) trae el código del pedido BO
       de la reserva (las órdenes manuales lo tienen como referencia del cliente).
-    - 'ventana': misma clienta, misma prenda (código de unidad = SKU o SKU + '-0000N') y
-      la fecha de inicio a no más de max_days de la entrega que informa BO.
+    - 'ventana': misma prenda (código de unidad = SKU o SKU + '-0000N') y la fecha de
+      inicio a no más de max_days de la entrega que informa BO, con la misma clienta.
+      same_partner=None (BO no identifica a la clienta: 4 perfiles de reservas BTL dan
+      404 en BO) no la exige: una misma unidad física no puede estar en dos arriendos
+      en las mismas fechas.
     """
     code = (booking_code or '').strip().upper()
     if code and code in (order_ref or '').upper():
         return 'pedido'
-    if not (same_partner and sku and start_day and delivery_day):
+    if same_partner is False or not (sku and start_day and delivery_day):
         return ''
     sku_up = sku.strip().upper()
     if not any(
