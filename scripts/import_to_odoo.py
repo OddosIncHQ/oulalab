@@ -154,9 +154,12 @@ def descartar_lotes_reemplazados(call, nuevos):
 
     El export de BO es una foto completa del dia, asi que el lote nuevo de un tipo
     reemplaza a los anteriores del mismo tipo que nadie aplico. De cada lote viejo
-    se descartan las lineas pendientes o aprobadas sin aplicar; las aplicadas no se
-    tocan. El lote queda 'discarded' solo si no tenia ninguna linea aplicada; si
-    tenia, conserva su estado ('Aplicado Parcialmente').
+    se descartan las lineas pendientes; las aplicadas no se tocan y las aprobadas a
+    mano que aun no se aplican se conservan (16-dic-2026: con cargas varias veces al
+    dia, alguien puede estar revisando el lote anterior; aplicarlas despues no
+    duplica nada, porque cada importador busca el registro por su ID de BO). El
+    lote queda 'discarded' solo si no tenia lineas aplicadas ni aprobadas; si
+    tenia, conserva su estado.
 
     Se usan write/search por RPC (devuelven valores transmisibles) en vez de
     action_discard_batch, que devuelve None y por XML-RPC fallaria con
@@ -176,12 +179,12 @@ def descartar_lotes_reemplazados(call, nuevos):
         if b["id"] >= ultimo[b["entity_type"]]:
             continue  # es el lote nuevo (o uno posterior): no se toca
         abiertas = call("oulalab.bo.staging.line", "search",
-                        [["batch_id", "=", b["id"]], ["review_decision", "in", ["pending", "approved"]]])
+                        [["batch_id", "=", b["id"]], ["review_decision", "=", "pending"]])
         if abiertas:
             call("oulalab.bo.staging.line", "write", abiertas, {"review_decision": "discarded"})
-        aplicadas = call("oulalab.bo.staging.line", "search_count",
-                         [["batch_id", "=", b["id"]], ["review_decision", "=", "applied"]])
-        if not aplicadas:
+        conservadas = call("oulalab.bo.staging.line", "search_count",
+                           [["batch_id", "=", b["id"]], ["review_decision", "in", ["applied", "approved"]]])
+        if not conservadas:
             call("oulalab.bo.staging.batch", "write", [b["id"]], {"state": "discarded"})
         hechos.append(f"{b['entity_type']}({b['id']})")
     return hechos
