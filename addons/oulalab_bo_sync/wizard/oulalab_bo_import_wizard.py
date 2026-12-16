@@ -446,6 +446,26 @@ class OulalabBoImportWizard(models.TransientModel):
         indexed_rows, skipped_cancelled, skipped_test, skipped_no_plan = self._filter_bo_order_rows(
             resolved_type, indexed_rows
         )
+        # Registros de antes de la migración que ya no están vigentes, y registros que ya se
+        # aplicaron en Odoo y BO trae sin cambios: no se vuelven a revisar.
+        Fingerprint = self.env['oulalab.bo.sync.fingerprint']
+        rows_before = len(indexed_rows)
+        indexed_rows, skipped_pre_migration = Fingerprint.filter_pre_migration(resolved_type, indexed_rows)
+        indexed_rows, skipped_unchanged = Fingerprint.filter_unchanged(resolved_type, indexed_rows)
+        if rows_before and not indexed_rows:
+            return {
+                'type': 'ir.actions.client',
+                'tag': 'display_notification',
+                'params': {
+                    'title': 'Sin registros nuevos ni cambiados',
+                    'message': (
+                        f"{self.file_name or resolved_type}: {skipped_unchanged} sin cambios desde su última "
+                        f"aplicación y {skipped_pre_migration} anteriores a la migración. No se creó lote."
+                    ),
+                    'type': 'info',
+                    'sticky': False,
+                },
+            }
         if not indexed_rows:
             raise UserError(
                 f"No quedaron filas válidas para importar después del filtro "
@@ -494,6 +514,10 @@ class OulalabBoImportWizard(models.TransientModel):
             filter_parts.append(
                 f"Canceladas BO: {skipped_cancelled}, Pruebas/internos: {skipped_test}, Sin OULAPLAN (no BTL): {skipped_no_plan}"
             )
+        if skipped_pre_migration:
+            filter_parts.append(f"Anteriores a la migración (no vigentes) omitidos: {skipped_pre_migration}")
+        if skipped_unchanged:
+            filter_parts.append(f"Ya aplicados y sin cambios en BO omitidos: {skipped_unchanged}")
         filter_note = f" | Filtro BO aplicado -> {' | '.join(filter_parts)}" if filter_parts else ''
 
         if self.execution_mode == 'review':

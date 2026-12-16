@@ -14,4 +14,20 @@
         <field name="key">oulalab_bo_sync.marca_siglas</field>
         <field name="value">IQ,DKNY,BCBG,CH,COS,DVF,MNG,MSGM,ASOS,MCM,APC</field>
     </record>
+    <!-- Fecha de la migración a BO (AAAA-MM-DD). La carga diaria omite los registros
+         transaccionales anteriores que ya no están vigentes: pagos, pedidos, arriendos,
+         devoluciones, reservas, citas y suscripciones terminadas antes de esa fecha (los
+         arriendos activos o atrasados y las suscripciones vigentes se siguen sincronizando).
+         "0" lo apaga. -->
+    <record id="param_migration_date" model="ir.config_parameter">
+        <field name="key">oulalab_bo_sync.migration_date</field>
+        <field name="value">2026-08-30</field>
+    </record>
+    <!-- "1": la carga diaria no vuelve a revisar los registros que ya se aplicaron en Odoo y
+         que BO trae sin cambios (clientes, leads, citas, preapprovals MP, pagos, pedidos,
+         arriendos, reservas de inventario y devoluciones). "0" revisa todo como antes. -->
+    <record id="param_skip_unchanged" model="ir.config_parameter">
+        <field name="key">oulalab_bo_sync.skip_unchanged</field>
+        <field name="value">1</field>
+    </record>
 </odoo>
