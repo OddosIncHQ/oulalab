@@ -3,6 +3,8 @@ import re
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
+from .bo_sync_rules import bo_manual_reservation_needs_review
+
 
 ENTITY_SELECTION = [
     ('plans', 'Planes BO (oulalab.bo.plan.map)'),
@@ -562,6 +564,17 @@ class OulalabBoStagingLine(models.Model):
             if names:
                 comp_alerts = self.env['oulalab.bo.cycle.family.rule'].evaluate_order_composition(names)
                 warnings.extend(comp_alerts)
+
+        elif resolved_type == 'inventory_reservations':
+            # Reserva manual que se suma a un arriendo vigente: si la prenda no está libre en
+            # Racks, no se aplica sola (puede estar ya con la clienta o en otra orden).
+            if bo_manual_reservation_needs_review(row.get('Origen de la reserva'), action, dry_msg):
+                bo_note = (row.get('Descripción / nota') or '').strip()
+                warnings.append(
+                    f"Reserva manual de BO{f' ({bo_note})' if bo_note else ''} sin unidad libre en Racks: "
+                    "revisar antes de aplicar; la prenda puede estar ya con la clienta o reservada por otra orden."
+                )
+            diffs.append(dry_msg)
 
         elif resolved_type == 'leads':
             bo_commune = (row.get('Comuna') or '').strip()
