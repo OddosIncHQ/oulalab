@@ -141,6 +141,19 @@ def btl_order_code(order_uuid):
     return raw.split('-')[0][:8].upper() if raw else ''
 
 
+def btl_cycle_value(values):
+    """Valor de la opción Book The Look del campo Studio "Ciclo" (x_studio_ciclo).
+
+    El 16-dic-2026 la opción pasó de 'BLT' a 'BTL'; se usa la que exista en el campo
+    para no escribir un valor que Odoo rechaza. '' si el campo no tiene ninguna.
+    """
+    available = set(values or ())
+    for candidate in ('BTL', 'BLT'):
+        if candidate in available:
+            return candidate
+    return ''
+
+
 def btl_parse_clock(value, default):
     """(hora, minuto) del primer 'HH:MM' de un texto de configuración
     ('10:00-14:00' -> (10, 0)); si no hay una hora válida, devuelve default."""
@@ -198,13 +211,16 @@ def btl_link_reason(order_ref, unit_codes, start_day, same_partner, booking_code
 
     - 'pedido': la referencia de la orden (o su código BO) trae el código del pedido BO
       de la reserva (las órdenes manuales lo tienen como referencia del cliente).
-    - 'ventana': misma clienta, misma prenda (código de unidad = SKU o SKU + '-0000N') y
-      la fecha de inicio a no más de max_days de la entrega que informa BO.
+    - 'ventana': misma prenda (código de unidad = SKU o SKU + '-0000N') y la fecha de
+      inicio a no más de max_days de la entrega que informa BO, con la misma clienta.
+      same_partner=None (BO no identifica a la clienta: 4 perfiles de reservas BTL dan
+      404 en BO) no la exige: una misma unidad física no puede estar en dos arriendos
+      en las mismas fechas.
     """
     code = (booking_code or '').strip().upper()
     if code and code in (order_ref or '').upper():
         return 'pedido'
-    if not (same_partner and sku and start_day and delivery_day):
+    if same_partner is False or not (sku and start_day and delivery_day):
         return ''
     sku_up = sku.strip().upper()
     if not any(

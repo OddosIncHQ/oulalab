@@ -9,6 +9,7 @@ from .bo_sync_rules import (
     bo_payment_is_latest,
     bo_payment_note_matches,
     btl_booking_phase,
+    btl_cycle_value,
     btl_link_reason,
     btl_net_price,
     btl_order_code,
@@ -1620,8 +1621,9 @@ class SaleOrder(models.Model):
         }
         if 'plan_id' in self._fields:
             vals['plan_id'] = False
-        if is_btl_order and 'x_studio_ciclo' in self._fields:
-            vals['x_studio_ciclo'] = 'BLT'
+        btl_cycle = self._bo_btl_cycle_value() if is_btl_order else ''
+        if btl_cycle:
+            vals['x_studio_ciclo'] = btl_cycle
         if order_code and 'x_studio_bo_order_code' in self._fields:
             vals['x_studio_bo_order_code'] = order_code
         if active_sub and 'x_studio_suscripcion_id' in self._fields and not (existing and existing.x_studio_suscripcion_id):
@@ -1982,6 +1984,18 @@ class SaleOrder(models.Model):
         }
 
     @api.model
+    def _bo_btl_cycle_value(self):
+        """Opción Book The Look del campo Studio x_studio_ciclo ('BTL'; antes 'BLT')."""
+        field = self._fields.get('x_studio_ciclo')
+        if not field or field.type != 'selection':
+            return ''
+        try:
+            values = field.get_values(self.env)
+        except Exception:  # noqa: BLE001 (selección dinámica o campo sin opciones)
+            values = []
+        return btl_cycle_value(values)
+
+    @api.model
     def _bo_btl_window(self, info):
         """Inicio y devolución (UTC) de la reserva con la hora de la configuración BTL."""
         cfg = self.env['oulalab.bo.stock.config'].get_active_config()
@@ -2004,8 +2018,8 @@ class SaleOrder(models.Model):
 
         'id': ya vinculada por ID de reserva. Si no, y allow_link, la orden BTL que el equipo
         creó a mano: 'pedido' (su referencia trae el código del pedido BO) o 'ventana' (misma
-        clienta, misma prenda y fecha de inicio a ±3 días). 'varias': más de una candidata
-        (no se elige ninguna).
+        prenda y fecha de inicio a ±3 días, y misma clienta si BO la identifica). 'varias':
+        más de una candidata (no se elige ninguna).
         """
         if info['booking_id']:
             order = self.search([('x_bo_btl_booking_id', '=', info['booking_id'])], limit=1)
@@ -2029,7 +2043,7 @@ class SaleOrder(models.Model):
                 order_ref=' '.join(filter(None, [cand.client_order_ref or '', cand.x_bo_order_code or ''])),
                 unit_codes=cand.order_line.mapped('product_id.default_code'),
                 start_day=start.date() if start else False,
-                same_partner=bool(commercial) and cand.partner_id.commercial_partner_id == commercial,
+                same_partner=(cand.partner_id.commercial_partner_id == commercial) if commercial else None,
                 booking_code=info['order_code'],
                 sku=info['sku'],
                 delivery_day=delivery_day,
@@ -2223,7 +2237,10 @@ class SaleOrder(models.Model):
         if not (start and ret):
             return 'skipped', self.browse(), f"{label}: BO no trae fecha de entrega y devolución; no se crea."
         if not partner and not info['email']:
-            return 'skipped', self.browse(), f"{label}: la reserva no trae email de la clienta; no se crea."
+            return 'skipped', self.browse(), (
+                f"{label}: BO no identifica a la clienta (perfil sin email); crear la orden BTL a mano "
+                "con la prenda y las fechas: la próxima carga la vincula sola."
+            )
         net = btl_net_price(info['amount'], self._bo_btl_tax_percent(prod))
         who = partner.display_name if partner else f"contacto nuevo {info['name'] or info['email']}"
         msg = (
@@ -2262,13 +2279,15 @@ class SaleOrder(models.Model):
             'rental_start_date': start,
             'rental_return_date': ret,
             'client_order_ref': info['order_code'] or f"BTL {info['short']}",
-            'x_studio_ciclo': 'BLT',
             'order_line': lines,
             **self._bo_btl_status_vals(self.browse(), info, link=True),
         }
         name = self._bo_btl_order_name()
         if name:
             vals['name'] = name
+        btl_cycle = self._bo_btl_cycle_value()
+        if btl_cycle:
+            vals['x_studio_ciclo'] = btl_cycle
         tmpl = self.env['oulalab.bo.cycle.sync']._resolve_order_template(subscription=False, partner=partner, is_btl=True)
         if tmpl:
             vals['sale_order_template_id'] = tmpl.id

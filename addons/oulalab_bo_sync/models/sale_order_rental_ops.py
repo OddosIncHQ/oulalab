@@ -64,7 +64,7 @@ class SaleOrderRentalOps(models.Model):
             name_up = (order.name or '').strip().upper()
             has_sub = bool(getattr(order, 'x_studio_suscripcion_id', False))
 
-            if (name_up.startswith('BTL-') or ciclo == 'BLT' or 'btl' in channel
+            if (name_up.startswith('BTL-') or ciclo in ('BTL', 'BLT') or 'btl' in channel
                     or 'book_the_look' in channel or 'book the look' in channel):
                 order.x_rental_business_line = 'btl'
             elif (
