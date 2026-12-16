@@ -3,7 +3,11 @@ import re
 from markupsafe import Markup
 from odoo import api, fields, models
 from . import bo_rental_matching as brm
-from .bo_sync_rules import bo_payment_is_latest, bo_payment_note_matches
+from .bo_sync_rules import (
+    bo_manual_reservation_skip_reason,
+    bo_payment_is_latest,
+    bo_payment_note_matches,
+)
 from .res_partner import parse_bo_iso_datetime
 
 
@@ -1707,9 +1711,17 @@ class SaleOrder(models.Model):
         rental_state = _pick(row, ['Estado del arriendo']).lower()
         return_code = _pick(row, ['Código de devolución'])
         return_state = _pick(row, ['Estado de devolución']).lower()
+        bo_note = _pick(row, ['Descripción / nota'])
+        is_manual = origin_type == 'manual'
 
-        if origin_type == 'manual' or (not rental_uuid and not order_code):
-            return 'skipped', self.browse(), f"Reserva manual sin pedido/arriendo asociado ({res_code} - {sku})."
+        if not rental_uuid and not order_code:
+            return 'skipped', self.browse(), f"Reserva sin pedido ni arriendo asociado ({res_code} - {sku})."
+        if is_manual:
+            # Cambio de prenda o prenda agregada a mano en BO: se suma al rental con ese ID
+            # de arriendo BO, solo si el arriendo sigue vigente.
+            skip_reason = bo_manual_reservation_skip_reason(rental_uuid, rental_state)
+            if skip_reason:
+                return 'skipped', self.browse(), f"{skip_reason} ({res_code} - {sku})."
 
         SeqModel = self.env['oulalab.bo.rental.sequence']
         rental_base_dom = SeqModel.build_rental_order_domain()
@@ -1779,6 +1791,10 @@ class SaleOrder(models.Model):
                     if 'is_rental' in self.env['sale.order.line']._fields:
                         line_dict['is_rental'] = True
                     self.env['sale.order.line'].create(line_dict)
+                    if is_manual:
+                        order.message_post(body=Markup(
+                            "<b>Prenda agregada desde BO</b> (reserva manual {}{}): {}"
+                        ).format(res_code, f" · {bo_note}" if bo_note else '', prod.default_code or prod.display_name))
                     if (was_sale or rental_state in ('active', 'overdue')) and rental_state != 'cancelled':
                         if order.state in ('draft', 'sent'):
                             order.action_confirm()
@@ -1787,8 +1803,9 @@ class SaleOrder(models.Model):
                 elif order.state == 'sale' and rental_state in ('active', 'overdue') and return_state not in ('received', 'inspected'):
                     order._trigger_physical_stock_reservation()
 
+        origin_txt = f"manual{f' ({bo_note})' if bo_note else ''} " if is_manual else ''
         return 'updated', order, (
-            f"Reserva {res_code} -> {order.name} | {sel_msg} | Dev={return_state or 'N/A'}"
+            f"Reserva {origin_txt}{res_code} -> {order.name} | {sel_msg} | Dev={return_state or 'N/A'}"
         )
 
     # -------------------------------------------------------------------------
