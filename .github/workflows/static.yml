@@ -1,8 +1,8 @@
 name: Deploy Vite site to Pages
 
 on:
-  push:
-    branches: ["main"]
+  # 16-dic-2026: la web de GitHub Pages no es la que se usa. Queda solo manual para que
+  # no corra (ni falle) en cada merge a main, sobre todo con el repo privado.
   workflow_dispatch:
 
 permissions:

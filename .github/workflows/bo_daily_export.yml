@@ -2,12 +2,39 @@ name: Exportar CSVs Diarios BO
 
 on:
   workflow_dispatch: # Permite ejecutarlo manualmente con 1 toque desde el iPad
+    inputs:
+      modo:
+        description: 'completa = BO + stock + Mercado Pago + SII; liviana = solo lo operativo de BO'
+        type: choice
+        options: [completa, liviana]
+        default: completa
+      importar_odoo:
+        description: 'Importar a Odoo al terminar'
+        type: boolean
+        default: true
   schedule:
-    - cron: '0 11 * * *' # 08:00 Chile en horario de verano (UTC-3); 07:00 en invierno (UTC-4)
+    # Horas en UTC: en invierno (UTC-4) cada carga corre una hora antes en Chile.
+    - cron: '0 11 * * *'  # completa: 08:00 Chile (verano)
+    # Livianas (16-dic-2026): pedidos y arriendos entran sobre todo entre 08:00 y 20:00.
+    # Minuto 17 y no en punto: GitHub atrasa más las programadas a la hora exacta.
+    - cron: '17 16 * * *' # liviana: 13:17 Chile (verano)
+    - cron: '17 21 * * *' # liviana: 18:17 Chile (verano)
+
+# Una sola carga a la vez: si una manual coincide con una programada, la segunda espera
+# a que termine la primera (dos importaciones simultáneas podrían cruzarse en Odoo).
+concurrency:
+  group: bo-sync-odoo
+  cancel-in-progress: false
 
 jobs:
   export-bo:
     runs-on: ubuntu-latest
+    env:
+      # completa: la programada de la mañana y las manuales (por defecto).
+      # liviana: las programadas de mediodía y tarde; sin stock de inventario, sin
+      # liquidaciones/cartola de Mercado Pago, sin RCV del SII y sin subir ZIPs.
+      MODO: ${{ (github.event_name == 'schedule' && github.event.schedule != '0 11 * * *') && 'liviana' || (inputs.modo || 'completa') }}
+      IMPORTAR: ${{ github.event_name == 'schedule' || inputs.importar_odoo }}
     steps:
       - name: Checkout repositorio
         uses: actions/checkout@v4
@@ -27,9 +54,11 @@ jobs:
         env:
           BO_EMAIL: ${{ secrets.BO_EMAIL }}
           BO_PASSWORD: ${{ secrets.BO_PASSWORD }}
+          BO_EXPORT_MODE: ${{ env.MODO }}
         run: python scripts/export_bo_csvs.py
 
       - name: Exportar settlement de Mercado Pago (API, sin Google Auth)
+        if: env.MODO == 'completa'
         env:
           MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
           MP_REPORT_DAYS: '45'
@@ -39,6 +68,7 @@ jobs:
         # Cartola de la cuenta MP (cobros liberados, devoluciones, comisiones y retiros).
         # continue-on-error: si falla, el resto del export sigue; la cartola se completa
         # con la corrida siguiente (el importador no duplica movimientos ya cargados).
+        if: env.MODO == 'completa'
         continue-on-error: true
         env:
           MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
@@ -54,6 +84,7 @@ jobs:
 
       - name: Exportar RCV del SII (Compras y Ventas, Playwright)
         # continue-on-error: un fallo del SII no debe tumbar BO ni MP; los debug se suben igual.
+        if: env.MODO == 'completa'
         continue-on-error: true
         env:
           SII_RUT: ${{ secrets.SII_RUT }}
@@ -65,7 +96,7 @@ jobs:
       # BUK no se exporta aquí: el plan de BUK no incluye API. La centralización es
       # mensual y se descarga a mano; se sube directo en Carga Diaria Contable.
       - name: Preparar carpeta de Contabilidad (settlement y cartola MP + RCV SII)
-        if: always()
+        if: always() && env.MODO == 'completa'
         run: |
           mkdir -p contabilidad
           cp bo_exports/settlement* contabilidad/ 2>/dev/null || true
@@ -75,9 +106,10 @@ jobs:
 
       # ZIP 1: módulo sync (oulalab_bo_sync). Solo CSVs operativos de BO; se excluyen
       # los contables (mismos tokens que SKIP_TOKENS de scripts/import_to_odoo.py).
+      # Las livianas no suben ZIPs: importan directo y no dejan más copias de los datos.
       - name: Subir ZIP para Sincronización BO (módulo sync)
         uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && env.MODO == 'completa'
         with:
           name: sync-bo-${{ github.run_id }}
           path: |
@@ -93,7 +125,7 @@ jobs:
       # ZIP 2: módulo de Contabilidad (oulalab_buk_sii_import > Carga Diaria Contable).
       - name: Subir ZIP para Contabilidad (settlement y cartola MP + RCV SII)
         uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && env.MODO == 'completa'
         with:
           name: contabilidad-${{ github.run_id }}
           path: contabilidad/
@@ -109,7 +141,7 @@ jobs:
           retention-days: 7
 
       - name: Importar a Odoo (sincronización automática)
-        if: always()
+        if: always() && env.IMPORTAR == 'true'
         continue-on-error: true
         env:
           ODOO_URL: ${{ secrets.ODOO_URL }}

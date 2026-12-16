@@ -14,6 +14,9 @@ BO_URL = "https://bo.oulalab.com"
 BO_EMAIL = os.environ["BO_EMAIL"]
 BO_PASSWORD = os.environ["BO_PASSWORD"]
 INCLUDE_CATALOG = os.environ.get("INCLUDE_CATALOG", "false").lower() == "true"
+# liviana (cargas de mediodía y tarde): sin stock de inventario, que es la comparación
+# diaria de stock BO vs Odoo; las reservas de inventario sí se exportan.
+LIGHT_MODE = os.environ.get("BO_EXPORT_MODE", "completa").strip().lower() == "liviana"
 
 OUT_DIR = Path("bo_exports")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -155,9 +158,9 @@ def _export_standard_section(page, name, path):
     _download_from_modal(page, ["Exportar CSV", "Exportar"], name)
 
 
-def _export_inventory_menu(page):
+def _export_inventory_menu(page, include_stock=True):
     """En /inventory abre el menú 'Importar' y descarga 'Exportar stock' y 'Exportar reservas'."""
-    print("Procesando /inventory (stock + reservas)...")
+    print(f"Procesando /inventory ({'stock + reservas' if include_stock else 'solo reservas'})...")
     try:
         page.goto(f"{BO_URL}/inventory", wait_until="domcontentloaded", timeout=30000)
         dropdown_btn = page.locator("button:has-text('Importar')").first
@@ -172,6 +175,8 @@ def _export_inventory_menu(page):
         ("inventory", "Exportar stock", ["Exportar stock", "Exportar CSV"]),
         ("inventory_reservations", "Exportar reservas", ["Exportar reservas", "Exportar CSV"]),
     ]:
+        if key == "inventory" and not include_stock:
+            continue
         try:
             print(f"  -> {menu_text}...")
             dropdown_btn = page.locator("button:has-text('Importar')").first
@@ -263,8 +268,9 @@ def run():
         page.wait_for_timeout(1000)
         print("  Login OK ->", page.url)
 
-        # 2. Inventario + Reservas (menú desplegable 'Importar')
-        _export_inventory_menu(page)
+        # 2. Inventario + Reservas (menú desplegable 'Importar'); la liviana, solo reservas
+        print(f"Modo de exportación: {'liviana' if LIGHT_MODE else 'completa'}")
+        _export_inventory_menu(page, include_stock=not LIGHT_MODE)
 
         # 3. Secciones diarias estándar
         sections = list(DAILY_STANDARD_SECTIONS)
