@@ -30,6 +30,8 @@ ENTITY_PRIORITY = {
     # (oulalab.bo.order.snapshot) y el importador de arriendos los usa vía "Arriendo vinculado".
     'orders': 145,
     'rentals': 150,
+    # Reservas Book The Look: después de clientes (usa o crea el contacto) y de arriendos.
+    'btl_bookings': 160,
     'inventory_reservations': 170,
     'return_orders': 180,
     # 'sii_rcv_sales' / 'mp_tax_documents' se importan en 'oulalab_buk_sii_import'.

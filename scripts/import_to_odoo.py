@@ -17,10 +17,11 @@ Variables de entorno (GitHub Secrets):
   ODOO_SYNC_APPLY Modo de aplicacion (default: safe):
                     all  -> aprobar y aplicar TODOS los lotes validos
                     safe -> aplicar las entidades de bajo riesgo; de
-                            suscripciones, pagos, pedidos y arriendos solo
-                            las actualizaciones limpias (las altas y los
-                            cambios de plan quedan en revision); inventario,
-                            clientes y leads quedan en revision manual
+                            suscripciones, pagos, pedidos, arriendos y
+                            reservas Book The Look solo las actualizaciones
+                            limpias (las altas y los cambios de plan quedan
+                            en revision); inventario, clientes y leads quedan
+                            en revision manual
                     none -> solo crear los lotes en la bandeja de revision
   ODOO_SYNC_SUPERSEDE  (default: 1) Cada lote nuevo trae la foto completa del
                   dia para su tipo, asi que los lotes ANTERIORES del mismo tipo
@@ -74,11 +75,14 @@ SAFE_ENTITIES = {
 # en suscripciones, los cambios de plan (cambian el precio del contrato).
 # Requiere oulalab_bo_sync >= 19.0.16.16.18: pagos y suscripciones ya no repiten notas
 # ni dejan en "Ultimo pago" el pago mas antiguo al aplicarse todos los dias (15-dic-2026).
+# btl_bookings (16-dic-2026): reservas Book The Look; una reserva nueva crea su orden
+# BTL-RO-* solo cuando alguien aprueba la linea en el lote.
 UPDATE_ONLY_ENTITIES = {
     "subscriptions",
     "payments",
     "orders",
     "rentals",
+    "btl_bookings",
 }
 # CSVs que NO van por este sync (contabilidad: se importan en oulalab_buk_sii_import).
 SKIP_TOKENS = ("settlement", "release", "rcv_", "mp_tax", "sii_")

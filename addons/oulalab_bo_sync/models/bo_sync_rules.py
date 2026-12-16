@@ -91,3 +91,145 @@ def bo_manual_reservation_needs_review(origin_type, action, message):
         and action == 'updated'
         and NO_FREE_UNIT_MARK in (message or '')
     )
+
+
+# --- Reservas Book The Look (BTL) ------------------------------------------------------
+# BO guarda las reservas BTL en su propio servicio (no vienen en pedidos, arriendos ni
+# reservas de inventario). El export diario las baja a btl-bookings-*.csv y el sync las
+# lleva a órdenes BTL-RO-* en Odoo.
+
+# Mensaje de las filas BTL que no requieren nada en Odoo (holds vencidos, reservas
+# canceladas que nunca llegaron a Odoo). Con este prefijo la línea se descarta sola en
+# la revisión, sin quedar como alerta pendiente cada día.
+BTL_NO_ACTION = 'Reserva BTL sin acción en Odoo'
+
+# Estados BO de la reserva agrupados por lo que significan para la orden en Odoo.
+BTL_PHASES = {
+    'unconfirmed': (
+        'hold', 'held', 'pending', 'pending_payment', 'awaiting_payment', 'hold_expired',
+        'expired', 'abandoned', 'failed', 'draft', 'pendiente', 'expirada',
+    ),
+    'cancelled': ('cancelled', 'canceled', 'refunded', 'void', 'cancelada', 'anulada'),
+    'reserved': ('confirmed', 'paid', 'scheduled', 'booked', 'confirmada', 'pagada'),
+    'with_customer': (
+        'delivered', 'in_use', 'active', 'picked_up', 'dispatched', 'shipped',
+        'entregada', 'en_uso', 'activa',
+    ),
+    'overdue': ('overdue', 'late', 'atrasada'),
+    'returned': ('returned', 'completed', 'finished', 'closed', 'devuelta', 'completada'),
+}
+
+
+def btl_booking_phase(status):
+    """Fase de una reserva BTL según su estado en BO.
+
+    'unconfirmed' (hold sin pagar o vencido), 'cancelled', 'reserved' (confirmada, aún no
+    sale), 'with_customer' (entregada), 'overdue' (atrasada: la prenda sigue con la
+    clienta), 'returned' o 'unknown' si BO trae un estado nuevo.
+    """
+    key = re.sub(r'[\s-]+', '_', (status or '').strip().lower())
+    for phase, states in BTL_PHASES.items():
+        if key in states:
+            return phase
+    return 'unknown'
+
+
+def btl_order_code(order_uuid):
+    """Código del pedido BO de la reserva: los 8 primeros caracteres de su ID en
+    mayúsculas, como lo muestra BO (se cumple en los 293 pedidos del export del 16-dic)."""
+    raw = (order_uuid or '').strip()
+    return raw.split('-')[0][:8].upper() if raw else ''
+
+
+def btl_parse_clock(value, default):
+    """(hora, minuto) del primer 'HH:MM' de un texto de configuración
+    ('10:00-14:00' -> (10, 0)); si no hay una hora válida, devuelve default."""
+    m = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?!\d)', str(value or ''))
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if hour < 24 and minute < 60:
+            return hour, minute
+    return default
+
+
+def btl_window_utc(delivery_on, return_on, start_clock=(10, 0), return_clock=(18, 0),
+                   tz_name='America/Santiago'):
+    """(inicio, devolución) de la reserva como datetimes UTC sin zona, como los guarda Odoo.
+
+    BO entrega solo fechas ('2026-12-16'); la hora sale de la configuración BTL (ventana
+    de entrega y horario límite de devolución), en hora de Chile. Una fecha inválida
+    devuelve False en esa posición.
+    """
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo(tz_name)
+
+    def _to_utc(day, clock):
+        try:
+            base = datetime.strptime(str(day or '').strip()[:10], '%Y-%m-%d')
+        except ValueError:
+            return False
+        local = base.replace(hour=clock[0], minute=clock[1], tzinfo=zone)
+        return local.astimezone(timezone.utc).replace(tzinfo=None)
+
+    return _to_utc(delivery_on, start_clock), _to_utc(return_on, return_clock)
+
+
+def btl_net_price(gross, tax_percent):
+    """Precio unitario sin IVA a partir del monto BO (CLP, IVA incluido).
+
+    Las órdenes BTL que se crearon a mano guardan así el precio (115.000 -> 96.638,655462
+    con IVA 19 %), y Odoo suma el impuesto de la línea encima.
+    """
+    try:
+        amount = float(gross or 0)
+        rate = float(tax_percent or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if rate <= 0:
+        return round(amount, 6)
+    return round(amount / (1 + rate / 100.0), 6)
+
+
+def btl_link_reason(order_ref, unit_codes, start_day, same_partner, booking_code, sku,
+                    delivery_day, max_days=3):
+    """Por qué una orden BTL creada a mano en Odoo es la misma reserva, o '' si no lo es.
+
+    - 'pedido': la referencia de la orden (o su código BO) trae el código del pedido BO
+      de la reserva (las órdenes manuales lo tienen como referencia del cliente).
+    - 'ventana': misma clienta, misma prenda (código de unidad = SKU o SKU + '-0000N') y
+      la fecha de inicio a no más de max_days de la entrega que informa BO.
+    """
+    code = (booking_code or '').strip().upper()
+    if code and code in (order_ref or '').upper():
+        return 'pedido'
+    if not (same_partner and sku and start_day and delivery_day):
+        return ''
+    sku_up = sku.strip().upper()
+    if not any(
+        (c or '').strip().upper() == sku_up or (c or '').strip().upper().startswith(sku_up + '-')
+        for c in unit_codes
+    ):
+        return ''
+    return 'ventana' if abs((start_day - delivery_day).days) <= max_days else ''
+
+
+def btl_set_piece_count(sku, unit_count, bo_stock):
+    """Cuántas unidades de Odoo forman UNA prenda reservada en BO.
+
+    Un conjunto (SKU con '-CJT-') es una sola prenda en BO, pero en Odoo cada pieza (top,
+    falda, pantalón) es una unidad con su propio código: SKU-00001, SKU-00002 (Aubrey L:
+    stock BO 1, en Odoo "Top" y "Falda"). Si BO tiene un solo conjunto, todas las unidades
+    son sus piezas; si tiene varios, se reparten parejo. 0 si no se puede saber (el número
+    de unidades no se divide por el stock BO).
+    """
+    if '-CJT-' not in (sku or '').upper() or unit_count <= 1:
+        return 1
+    try:
+        stock = int(float(bo_stock or 0))
+    except (TypeError, ValueError):
+        stock = 0
+    if stock <= 1:
+        return unit_count
+    return unit_count // stock if unit_count % stock == 0 else 0

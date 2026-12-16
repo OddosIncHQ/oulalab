@@ -5,6 +5,8 @@ from datetime import date
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
+import bo_btl_bookings as btl
+
 # Mostrar logs en vivo en GitHub Actions sin esperar al final del script
 sys.stdout.reconfigure(line_buffering=True)
 
@@ -193,6 +195,44 @@ def _export_inventory_menu(page):
             page.wait_for_timeout(400)
 
 
+def _export_btl_bookings(context, page, auth):
+    """Reservas Book The Look desde la API de BO (ver scripts/bo_btl_bookings.py).
+
+    Usa la misma sesión del navegador: el token que la app de BO manda en sus propias
+    llamadas a la API (header Authorization), capturado en ``auth``.
+    """
+    print("Procesando Book The Look (reservas BTL vía API)...")
+    if not auth.get("value"):
+        page.goto(f"{BO_URL}/book-the-look/bookings", wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(5000)
+    token = auth.get("value")
+    if not token:
+        print("  ERROR: no se obtuvo la sesión de la API de BO; reservas BTL no exportadas.")
+        return
+
+    def get(path):
+        resp = context.request.get(f"{BO_URL}{path}", headers={"authorization": token}, timeout=60000)
+        if not resp.ok:
+            raise RuntimeError(f"{path} -> HTTP {resp.status}")
+        return resp.json()
+
+    bookings = btl.list_items(get(btl.BOOKINGS_PATH))
+    variants = btl.variants_index(get(btl.INVENTORY_PATH))
+    profiles = btl.profiles_index(get(btl.PROFILES_PATH))
+    for pid in btl.missing_profile_ids(bookings, profiles):
+        try:
+            profiles[pid] = get(f"{btl.PROFILES_PATH}/{pid}")
+        except Exception as exc:  # noqa: BLE001 (la reserva sale igual, sin email)
+            print(f"  AVISO: perfil {pid[:8]} no disponible: {exc}")
+    rows = btl.build_rows(bookings, profiles, variants)
+    dest = OUT_DIR / f"btl-bookings-{date.today().isoformat()}.csv"
+    btl.write_csv(dest, rows)
+    print(
+        f"  OK -> {dest} ({len(rows)} reservas; sin SKU: {sum(1 for r in rows if not r['SKU'])}; "
+        f"sin email: {sum(1 for r in rows if not r['Email'])})"
+    )
+
+
 def run():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -201,6 +241,16 @@ def run():
             viewport={"width": 1440, "height": 900},
         )
         page = context.new_page()
+
+        # Token que la app de BO manda a su API (para leer las reservas BTL).
+        auth = {}
+
+        def _remember_auth(request):
+            header = request.headers.get("authorization")
+            if header and "/api/" in request.url:
+                auth["value"] = header
+
+        page.on("request", _remember_auth)
 
         # 1. Login en BO
         print("Iniciando sesión en BO...")
@@ -227,6 +277,13 @@ def run():
             except Exception as exc:
                 print(f"  ERROR en {name}: {exc}")
                 page.screenshot(path=str(DEBUG_DIR / f"error_{name}.png"))
+
+        # 4. Reservas Book The Look (no vienen en ninguna exportación de BO)
+        try:
+            _export_btl_bookings(context, page, auth)
+        except Exception as exc:
+            print(f"  ERROR en reservas BTL: {exc}")
+            page.screenshot(path=str(DEBUG_DIR / "error_btl_bookings.png"))
 
         print("Exportación finalizada.")
         browser.close()

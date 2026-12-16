@@ -28,6 +28,7 @@ class OulalabBoSyncLog(models.Model):
             ('orders', 'Detalle Pedidos / Líneas -> RO/STKOUT (sale.order)'),
             ('inventory_reservations', 'Reservas Inventario -> RO/STKOUT (sale.order)'),
             ('return_orders', 'Órdenes de Devolución -> RO/STKOUT (sale.order)'),
+            ('btl_bookings', 'Reservas Book The Look -> BTL-RO (sale.order)'),
             ('mp_preapproval', 'MP Preapproval (estado real de suscripción)'),
             ('sii_rcv_sales', 'Registro Ventas SII RCV -> BEL/FAC/NC (account.move)'),
             ('mp_tax_documents', 'Facturador / POS Mercado Pago -> BEL/FAC/NC (account.move)'),
