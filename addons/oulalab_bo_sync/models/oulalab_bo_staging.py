@@ -1,10 +1,12 @@
 import json
+import logging
 import re
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
 from .bo_sync_rules import bo_manual_reservation_needs_review
 
+_logger = logging.getLogger(__name__)
 
 ENTITY_SELECTION = [
     ('plans', 'Planes BO (oulalab.bo.plan.map)'),
@@ -209,6 +211,17 @@ class OulalabBoStagingBatch(models.Model):
                     'applied_res_id': rec_id,
                     'apply_result_message': msg,
                 })
+                if action in ('created', 'updated'):
+                    # Huella del registro calzado: si BO lo trae sin cambios, la próxima carga no
+                    # lo revisa. Una omisión no deja huella (se vuelve a evaluar cada día).
+                    try:
+                        with self.env.cr.savepoint():
+                            self.env['oulalab.bo.sync.fingerprint'].remember(
+                                eff_type, row, res_model=applied_model if rec_id else False,
+                                res_id=rec_id, batch=self,
+                            )
+                    except Exception as fp_exc:  # noqa: BLE001 (la huella nunca frena la aplicación)
+                        _logger.warning("OulaLab BO Sync: no se guardó la huella de %s: %s", line.external_key, fp_exc)
                 log_lines.append((0, 0, {
                     'row_number': line.row_number,
                     'external_key': line.external_key,

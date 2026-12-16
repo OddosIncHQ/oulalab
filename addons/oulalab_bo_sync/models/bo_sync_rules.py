@@ -233,3 +233,143 @@ def btl_set_piece_count(sku, unit_count, bo_stock):
     if stock <= 1:
         return unit_count
     return unit_count // stock if unit_count % stock == 0 else 0
+
+
+# --- Fecha de migración y registros sin cambios ------------------------------------------
+# El 24-ago-2026 se cargaron en BO los datos del sistema anterior y la operación pasó a BO
+# el 30-ago-2026. Lo anterior ya está conciliado en Odoo y, cada día, sumaba cientos de
+# líneas "omitidas" o "pendientes" a los lotes (pagos, pedidos, arriendos, devoluciones y
+# las suscripciones de la carga del 24-ago, canceladas y sin expiración).
+BO_MIGRATION_DATE = '2026-08-30'
+
+# Columnas de fecha de cada módulo transaccional, por preferencia. Clientes, leads,
+# inventario y preapprovals de MP no se filtran por fecha: siguen vigentes.
+BO_MIGRATION_DATE_COLUMNS = {
+    'payments': ('Fecha de pago', 'Fecha de alta'),
+    'orders': ('Fecha de creación',),
+    'rentals': ('Fecha del arriendo', 'Fecha de alta'),
+    'return_orders': ('Fecha de alta',),
+    'inventory_reservations': ('Fecha',),
+    'appointments': ('Inicio', 'Fecha de alta'),
+    'btl_bookings': ('Fecha de creación',),
+    'subscriptions': ('Inicio', 'Fecha de alta'),
+}
+SUBSCRIPTION_ENDED_STATES = ('cancelled', 'canceled', 'expired', 'churned')
+
+
+def bo_row_value(row, name):
+    """Valor de una columna sin importar mayúsculas, espacios o BOM en el encabezado."""
+    wanted = name.strip().lower()
+    for key, value in (row or {}).items():
+        if key is not None and str(key).lstrip('﻿').strip().lower() == wanted:
+            return '' if value is None else str(value).strip()
+    return ''
+
+
+def bo_parse_instant(value, tz_name='America/Santiago'):
+    """Instante UTC (sin zona) de una fecha BO: ISO ('2026-08-24T13:30:00.000Z',
+    '2026-04-01T10:52:35.000-04:00'), 'AAAA-MM-DD' o 'DD-MM-AAAA' (estas dos, a medianoche
+    de Chile). None si no se reconoce."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    raw = str(value or '').strip()
+    if not raw:
+        return None
+    if re.match(r'^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}', raw):
+        try:
+            moment = datetime.fromisoformat(raw.replace('Z', '+00:00').replace(' ', 'T', 1))
+        except ValueError:
+            moment = None
+        if moment is not None:
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            return moment.astimezone(timezone.utc).replace(tzinfo=None)
+    m = re.match(r'^(\d{4})-(\d{2})-(\d{2})$', raw) or re.match(r'^(\d{2})[-/](\d{2})[-/](\d{4})$', raw)
+    if not m:
+        return None
+    parts = m.groups()
+    year, month, day = (parts[0], parts[1], parts[2]) if len(parts[0]) == 4 else (parts[2], parts[1], parts[0])
+    try:
+        local = datetime(int(year), int(month), int(day), tzinfo=ZoneInfo(tz_name))
+    except ValueError:
+        return None
+    return local.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def bo_row_before_migration(entity, row, cutoff):
+    """True si la fila es anterior a la migración y ya no está vigente: no se sincroniza.
+
+    cutoff: instante UTC de la migración (bo_parse_instant('2026-08-30')); None la apaga.
+    Se mantienen siempre: los arriendos activos o atrasados (y los pedidos y reservas de
+    inventario de esos arriendos), y las suscripciones que no terminaron o que terminaron
+    después de la migración. Una fila sin fecha reconocible se procesa como hoy.
+    """
+    columns = BO_MIGRATION_DATE_COLUMNS.get(entity)
+    if not columns or not cutoff:
+        return False
+    when = next((t for t in (bo_parse_instant(bo_row_value(row, c)) for c in columns) if t), None)
+    if not when or when >= cutoff:
+        return False
+    if entity == 'subscriptions':
+        if bo_row_value(row, 'Estado').lower() not in SUBSCRIPTION_ENDED_STATES:
+            return False
+        ended = bo_parse_instant(bo_row_value(row, 'Expiración'))
+        return not ended or ended < cutoff
+    live_column = {
+        'rentals': 'Estado',
+        'orders': 'Estado del arriendo vinculado',
+        'inventory_reservations': 'Estado del arriendo',
+    }.get(entity)
+    if live_column and bo_row_value(row, live_column).lower() in BO_LIVE_RENTAL_STATES:
+        return False
+    return True
+
+
+# Módulos cuyos registros ya aplicados y sin cambios en BO no se vuelven a revisar. Quedan
+# fuera: suscripciones (su resultado depende también del estado en Mercado Pago), inventario
+# (su lote es la comparación diaria de stock BO vs Odoo) y reservas BTL (sus alertas
+# dependen de la fecha: entrega pasada sin salida registrada).
+BO_SKIP_UNCHANGED_ENTITIES = (
+    'customers', 'leads', 'appointments', 'mp_preapproval', 'payments', 'orders', 'rentals',
+    'inventory_reservations', 'return_orders',
+)
+
+# Columnas que identifican el registro BO en cada módulo. Cada opción es una combinación;
+# se usa la primera que venga completa.
+BO_RECORD_KEY_COLUMNS = {
+    'customers': (('Email',),),
+    'leads': (('Email',),),
+    'appointments': (('Email', 'Inicio'),),
+    'mp_preapproval': (('id',),),
+    'payments': (('ID',),),
+    'orders': (('ID interno',), ('Código del pedido',)),
+    'rentals': (('ID',),),
+    'inventory_reservations': (('Código de reserva',),),
+    'return_orders': (('ID',),),
+    'subscriptions': (('ID',),),
+    'btl_bookings': (('ID reserva BTL',),),
+    'inventory': (('SKU',),),
+}
+
+
+def bo_record_key(entity, row):
+    """Clave del registro BO de la fila ('' si no trae sus columnas de identificación)."""
+    for combo in BO_RECORD_KEY_COLUMNS.get(entity, ()):
+        parts = [bo_row_value(row, column) for column in combo]
+        if all(parts):
+            return '|'.join(parts).lower() if entity in ('customers', 'leads', 'appointments') else '|'.join(parts)
+    return ''
+
+
+def bo_row_hash(entity, row, salt=''):
+    """Huella del contenido de la fila. salt (la versión del módulo) hace que, al cambiar
+    las reglas del sync, todo se vuelva a revisar una vez."""
+    import hashlib
+    import json
+
+    canon = json.dumps(
+        {str(k).lstrip('﻿').strip(): '' if v is None else str(v).strip() for k, v in (row or {}).items() if k is not None},
+        sort_keys=True, ensure_ascii=False,
+    )
+    return hashlib.sha256(f"{salt}|{entity}|{canon}".encode('utf-8')).hexdigest()

@@ -1,5 +1,6 @@
 from . import oulalab_bo_mapping
 from . import oulalab_bo_sync_log
+from . import oulalab_bo_sync_fingerprint
 from . import res_partner
 from . import crm_lead
 from . import appointment_calendar
