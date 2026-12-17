@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data noupdate="1">
+        <!-- Malla del plan por boletas (bo_plan_grid): qué hace el cron diario y el fin de la carga
+             del sync. "off": nada. "simulate": solo deja el informe en el registro de
+             sincronización. "apply": crea las órdenes gap canceladas de los meses pagados, corrige
+             ciclo, Orden Anterior y contrato de las órdenes y recalcula el Mes del Plan.
+             Para limitar los cambios a los meses desde una fecha, crear el parámetro
+             oulalab_bo_sync.plan_grid_since con AAAA-MM-DD (sin él, toda la historia). -->
+        <record id="param_plan_grid_mode" model="ir.config_parameter">
+            <field name="key">oulalab_bo_sync.plan_grid_mode</field>
+            <field name="value">off</field>
+        </record>
+
+        <record id="ir_cron_oulalab_plan_grid" model="ir.cron">
+            <field name="name">OulaLab: Malla del Plan por Boletas (gaps y ciclos)</field>
+            <field name="model_id" ref="model_oulalab_bo_plan_grid"/>
+            <field name="state">code</field>
+            <field name="code">model.cron_plan_grid()</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">days</field>
+            <field name="active">True</field>
+        </record>
+    </data>
+
+    <!-- Simula la malla (sin cambiar nada) y abre el informe: gaps que se crearían, órdenes que
+         se corregirían y cambios de Mes del Plan, cliente por cliente. -->
+    <record id="action_server_plan_grid_simulate" model="ir.actions.server">
+        <field name="name">Malla del Plan: simular (sin cambios)</field>
+        <field name="model_id" ref="sale.model_sale_order"/>
+        <field name="binding_model_id" ref="sale.model_sale_order"/>
+        <field name="binding_view_types">list</field>
+        <field name="state">code</field>
+        <field name="code">action = env['oulalab.bo.plan.grid'].action_simulate_plan_grid()</field>
+    </record>
+</odoo>

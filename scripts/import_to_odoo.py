@@ -310,6 +310,14 @@ def main():
         for linea in failed:
             print(f"ERROR al aplicar {linea}")
 
+        # 3b. Malla del plan por boletas (gaps y ciclos de las ordenes): corre segun el parametro
+        #     oulalab_bo_sync.plan_grid_mode de Odoo ("off" no hace nada). Un error no frena la carga.
+        try:
+            malla = call("oulalab.bo.plan.grid", "cron_plan_grid")
+            print(f"Malla del plan: {malla}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Aviso: la malla del plan no corrio: {type(exc).__name__}: {str(exc)[:200]}")
+
     # 4. Los lotes abiertos de dias anteriores del mismo tipo quedan reemplazados.
     if SUPERSEDE:
         try:

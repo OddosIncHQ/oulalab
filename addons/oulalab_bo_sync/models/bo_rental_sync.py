@@ -456,14 +456,21 @@ class SaleOrderBoRentals(models.Model):
     def _bo_cycle_slot_for(self, contract, partner, start_dt, exclude_ids=()):
         """Bloque de la malla para la orden de un arriendo que parte en ``start_dt`` (UTC).
 
-        El día del ciclo es la fecha de inicio del contrato OULAPLAN (su día de cobro). Sin
-        contrato con fecha de inicio, o sin fecha del arriendo, devuelve None y la orden se crea
-        como antes (fechas de BO). Si la suscripción ya tiene una orden vigente en ese ciclo, la
-        nueva es el Swap y su Orden Anterior es la Inicial del ciclo.
+        Sale de la malla por boletas del cliente (oulalab.bo.plan.grid): el mes es el período de
+        la boleta, la primera entrega del mes es la Orden Inicial y las siguientes, Swap de esa
+        Inicial; el contrato es el del mes (``contract`` decide si dos contratos se traslapan).
+        Si la entrega cae fuera de la malla, la regla anterior: el día del ciclo es la fecha de
+        inicio del contrato OULAPLAN. Sin contrato con fecha de inicio, o sin fecha del arriendo,
+        devuelve None y la orden se crea como antes (fechas de BO).
         """
-        anchor = getattr(contract, 'start_date', False) if contract else False
         rental_day = local_day(start_dt)
-        if not anchor or not rental_day or not partner:
+        if not rental_day or not partner:
+            return None
+        slot = self.env['oulalab.bo.plan.grid']._slot_for_new_order(partner, rental_day, contract, exclude_ids)
+        if slot:
+            return slot
+        anchor = getattr(contract, 'start_date', False) if contract else False
+        if not anchor:
             return None
         k = cycle_of_delivery(anchor, rental_day)
         blocks = cycle_blocks(anchor, k)
@@ -525,6 +532,8 @@ class SaleOrderBoRentals(models.Model):
         if slot['prev']:
             vals['x_studio_orden_anterior'] = slot['prev'].id
             vals['x_bo_prev_order_id'] = slot['prev'].id
+        if slot.get('contract'):
+            vals['x_studio_suscripcion_id'] = slot['contract'].id
         return {k: v for k, v in vals.items() if k in self._fields}
 
     # ------------------------------------------------------------------
