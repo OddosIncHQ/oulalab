@@ -125,20 +125,49 @@ def cambia_plan(resumen):
     return bool(m) and m.group(1) != m.group(2)
 
 
+# Pedidos BO de suscripcion: su linea solo guarda la referencia del pedido (codigo y prendas)
+# para que el importador de arriendos arme y calce las ordenes; no crea ni cambia ordenes de
+# alquiler. Se aplican siempre, tambien los pedidos nuevos y los que traen alertas de stock o
+# del plan (las alertas quedan a la vista en el lote). Los pedidos BTL, que si crean ordenes,
+# siguen la regla general (16-dic-2026).
+MARCA_REFERENCIA_PEDIDO = "guardado como referencia"
+
+
+def es_referencia_pedido(entidad, linea):
+    """True si la linea del lote de pedidos solo guarda la referencia del pedido BO."""
+    return entidad == "orders" and MARCA_REFERENCIA_PEDIDO in (linea.get("changes_summary") or "")
+
+
+def aprobar_referencias_pedidos(call, batch_id):
+    """Aprueba las referencias de pedidos que la validacion dejo pendientes por alertas.
+    Las lineas con error no se tocan. Devuelve cuantas aprobo."""
+    pendientes = call("oulalab.bo.staging.line", "search_read",
+                      [["batch_id", "=", batch_id], ["review_decision", "=", "pending"]],
+                      fields=["id", "projected_action", "changes_summary", "validation_status"])
+    ids = [l["id"] for l in pendientes
+           if es_referencia_pedido("orders", l) and l.get("validation_status") != "error"]
+    if ids:
+        call("oulalab.bo.staging.line", "write", ids, {"review_decision": "approved"})
+    return len(ids)
+
+
 def aplicar_solo_actualizaciones(call, batch_id, entidad):
     """Aplica las actualizaciones limpias del lote; deja en revision las altas.
 
     La validacion del lote ya aprueba las lineas limpias (sin alertas). Aqui se
     devuelven a 'pendiente' las que crearian registros nuevos y, en suscripciones, las
     que cambian el plan; el resto (actualizaciones y omisiones sin alerta) se aplica.
+    En pedidos, las referencias (codigo y prendas del pedido BO) se aplican siempre.
     Devuelve (aplicadas, retenidas).
     """
+    if entidad == "orders":
+        aprobar_referencias_pedidos(call, batch_id)
     lineas = call("oulalab.bo.staging.line", "search_read",
                   [["batch_id", "=", batch_id], ["review_decision", "=", "approved"]],
                   fields=["id", "projected_action", "changes_summary"])
     retener = [
         l["id"] for l in lineas
-        if l["projected_action"] == "created"
+        if (l["projected_action"] == "created" and not es_referencia_pedido(entidad, l))
         or (entidad == "subscriptions" and cambia_plan(l.get("changes_summary")))
     ]
     if retener:
