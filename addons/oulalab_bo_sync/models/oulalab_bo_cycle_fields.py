@@ -16,12 +16,11 @@ Agregar en models/__init__.py:
     from . import oulalab_bo_cycle_fields
 """
 
-import re
 from datetime import timedelta
 
 from odoo import api, fields, models
 
-from .bo_sync_rules import CYCLE_EARLY_DAYS, cycle_of_delivery, local_day
+from .bo_sync_rules import CYCLE_EARLY_DAYS, local_day
 
 
 def _plan_month_depends(model):
@@ -76,8 +75,9 @@ class SaleOrderBoCycle(models.Model):
 
     # --- Mes del contrato OULAPLAN al que pertenece la orden (17-dic-2026) -----
     # Código "SOP<n° del contrato>-M<mes>": SOP04087-M002 es el 2.º mes del OULAPLAN-...-04087.
-    # Sale de la malla del contrato (su día de cobro), sin importar el estado de la orden: la
-    # Inicial y el Swap de un mismo mes (y una orden cancelada de ese mes) llevan el mismo código.
+    # Sale de la malla por boletas (el período de la boleta de cada mes; ver bo_plan_grid), sin
+    # importar el estado de la orden: la Inicial y el Swap de un mismo mes (y una orden cancelada
+    # de ese mes) llevan el mismo código.
     x_bo_plan_month = fields.Integer(
         string='N° Mes del Plan',
         compute='_compute_bo_plan_month', store=True, copy=False,
@@ -86,8 +86,16 @@ class SaleOrderBoCycle(models.Model):
         string='Mes del Plan',
         compute='_compute_bo_plan_month', store=True, copy=False, index=True,
         help='Mes del contrato OULAPLAN al que pertenece la orden (p. ej. SOP04087-M002 = 2.º mes '
-             'del OULAPLAN-...-04087), según el día de cobro del contrato. Una entrega hasta 5 '
-             'días antes del cobro cuenta para el mes que viene.',
+             'del OULAPLAN-...-04087), según el período de la boleta de cada mes (sin boleta, el '
+             'calendario desde el último cobro). Una entrega hasta 5 días antes del cobro cuenta '
+             'para el mes que viene.',
+    )
+    # --- Orden gap de la malla (17-dic-2026) --------------------------------------------------
+    x_bo_plan_gap = fields.Boolean(
+        string='Gap de la Malla',
+        copy=False, index=True,
+        help='Orden cancelada que creó la malla del plan para un bloque (Orden Inicial o Swap) de un '
+             'mes pagado que terminó sin orden. La malla la borra si después llega la orden real.',
     )
 
     def _bo_plan_contract(self, day):
@@ -115,16 +123,23 @@ class SaleOrderBoCycle(models.Model):
 
     @api.depends(_plan_month_depends)
     def _compute_bo_plan_month(self):
+        grid = self.env['oulalab.bo.plan.grid']
+        days = {}
         for order in self:
-            month, code = 0, False
             day = local_day(order.rental_start_date)
             if order.is_rental_order and not order.is_subscription and day \
                     and not order._bo_is_btl_order(order):
-                contract = order._bo_plan_contract(day)
-                if contract and contract.start_date:
-                    month = cycle_of_delivery(contract.start_date, day) + 1
-                    found = re.search(r'(\d+)\s*$', contract.name or '')
-                    number = found.group(1) if found else str(contract.id)
-                    code = f"SOP{number}-M{month:03d}"
+                days[order] = day
+        # La malla por boletas de cada cliente se arma una vez por cálculo.
+        timelines = grid._timelines({o.partner_id.id for o in days}) if days else {}
+        for order in self:
+            month, code = 0, False
+            day = days.get(order)
+            if day:
+                contract, month = grid._plan_month_of(order, day, timelines.get(order.partner_id.id))
+                if contract and month:
+                    code = grid._plan_code(contract, month)
+                else:
+                    month = 0
             order.x_bo_plan_month = month
             order.x_bo_plan_month_code = code

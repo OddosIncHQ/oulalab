@@ -33,6 +33,7 @@ class OulalabBoSyncLog(models.Model):
             ('sii_rcv_sales', 'Registro Ventas SII RCV -> BEL/FAC/NC (account.move)'),
             ('mp_tax_documents', 'Facturador / POS Mercado Pago -> BEL/FAC/NC (account.move)'),
             ('webhook_event', 'Webhook Tiempo Real (integration-service)'),
+            ('plan_grid', 'Malla del plan por boletas (órdenes de arriendo)'),
         ],
         string='Entidad Sincronizada',
         required=True,

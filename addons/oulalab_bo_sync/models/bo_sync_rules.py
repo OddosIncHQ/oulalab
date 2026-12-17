@@ -305,6 +305,245 @@ def local_day_start_utc(day, tz_name='America/Santiago'):
     return btl_window_utc(day.isoformat(), day.isoformat(), (0, 0), (0, 0), tz_name)[0]
 
 
+# --- Malla por boletas (17-dic-2026) ------------------------------------------------------
+# El día de cobro de cada mes sale de la glosa de su boleta ("1 mes 20-10-2026 hasta
+# 19-11-2026"), no de la fecha de inicio del contrato: los cobros se corren de día (16-05,
+# 17-06, 18-07...). Un mes sin boleta se estima con el calendario desde el último cobro conocido.
+# Cada mes pagado (boleta emitida y no anulada por nota de crédito) lleva su Orden Inicial y su
+# Swap; el bloque que terminó sin orden lo cubre una orden "gap" cancelada.
+PLAN_GLOSA_RE = re.compile(
+    r'(\d+)\s*mes(?:es)?\s+(\d{1,2})[-/](\d{1,2})[-/](\d{4})\s+hasta\s+(\d{1,2})[-/](\d{1,2})[-/](\d{4})',
+    re.IGNORECASE,
+)
+# Dos boletas que parten a menos de estos días son del mismo mes (p. ej. boleta y factura).
+PLAN_SAME_MONTH_DAYS = 10
+PLAN_GAP_ORIGIN = 'Malla: mes sin uso'
+
+
+def plan_glosa_period(text):
+    """(inicio, fin) del período de la glosa '1 mes 16-05-2026 hasta 16-06-2026', o None."""
+    from datetime import date
+
+    found = PLAN_GLOSA_RE.search(text or '')
+    if not found:
+        return None
+    try:
+        start = date(int(found.group(4)), int(found.group(3)), int(found.group(2)))
+        end = date(int(found.group(7)), int(found.group(6)), int(found.group(5)))
+    except ValueError:
+        return None
+    return (start, end) if end >= start else None
+
+
+def plan_months_between(a, b):
+    """Meses de calendario de la fecha `a` a la fecha `b` (0 si b <= a), redondeados al día de
+    cobro más cercano: 30-08 -> 02-10 es 1 mes aunque el cobro se haya corrido dos días."""
+    if not a or not b or b <= a:
+        return 0
+    k = (b.year - a.year) * 12 + (b.month - a.month)
+    best = max(k, 0)
+    for cand in (k - 1, k, k + 1):
+        if cand >= 0 and abs((cycle_add_months(a, cand) - b).days) < abs((cycle_add_months(a, best) - b).days):
+            best = cand
+    return best
+
+
+def plan_assign_billed(contracts, billed):
+    """Reparte los meses facturados de un cliente entre sus contratos.
+
+    contracts: [(clave, inicio, fin o None)]; billed: [(clave del contrato de la boleta o None,
+    inicio, fin, pagado)]. Cada mes va al contrato que lo cubre (desde CYCLE_EARLY_DAYS días
+    antes de su inicio hasta su fin); si lo cubren varios, al de la boleta o al más reciente; si
+    no lo cubre ninguno, al de la boleta. Devuelve {clave: [(inicio, fin, pagado)]}.
+    """
+    from datetime import timedelta
+
+    early = timedelta(days=CYCLE_EARLY_DAYS)
+    out = {key: [] for key, _start, _end in contracts}
+    for key, start, end, paid in billed:
+        covering = [k for k, c_start, c_end in contracts
+                    if c_start and c_start - early <= start and (not c_end or start <= c_end)]
+        target = key if key in covering else (covering[-1] if covering else key)
+        if target in out:
+            out[target].append((start, end, paid))
+    return out
+
+
+def plan_periods(contract_start, contract_end, billed, until):
+    """Meses del contrato según sus boletas.
+
+    billed: [(inicio, fin o None, pagado)] de las boletas (y borradores) del contrato.
+    Devuelve [{'month': n.º del mes (1, 2...), 'start': día de cobro, 'next': día de cobro
+    siguiente, 'paid': bool, 'billed': bool}] en orden. Los meses sin boleta se estiman con el
+    calendario desde el cobro anterior conocido, hasta el fin del contrato o hasta `until`.
+    """
+    from datetime import timedelta
+
+    merged = []
+    for start, end, paid in sorted((b for b in billed if b and b[0]), key=lambda b: (b[0], not b[2])):
+        if merged and (start - merged[-1]['start']).days < PLAN_SAME_MONTH_DAYS:
+            if paid and not merged[-1]['paid']:
+                merged[-1].update(start=start, end=end, paid=True)
+            continue
+        merged.append({'start': start, 'end': end, 'paid': bool(paid)})
+    anchor = contract_start or (merged[0]['start'] if merged else None)
+    if not anchor:
+        return []
+    prev = None
+    for item in merged:
+        if prev is None:
+            item['n'] = plan_months_between(anchor, item['start'])
+        else:
+            item['n'] = prev['n'] + max(1, plan_months_between(prev['start'], item['start']))
+        prev = item
+
+    def next_billing(item):
+        return item['end'] + timedelta(days=1) if item.get('end') else cycle_add_months(item['start'], 1)
+
+    by_n = {item['n']: item for item in merged}
+    last_n = merged[-1]['n'] if merged else -1
+    limit = contract_end if contract_end and (not until or contract_end < until) else until
+    periods, base, base_n, n = [], anchor, 0, 0
+    while n <= 600:
+        item = by_n.get(n)
+        if item:
+            start = item['start']
+            base, base_n = next_billing(item), n + 1
+        else:
+            start = cycle_add_months(base, n - base_n)
+            if n > last_n and (not limit or start >= limit):
+                break
+        # Un mes estimado que choca con una boleta (cobros corridos) no existe.
+        while item and periods and start <= periods[-1]['start'] and not periods[-1]['billed']:
+            periods.pop()
+        if periods and start <= periods[-1]['start']:
+            n += 1
+            continue
+        periods.append({'month': n + 1, 'start': start, 'paid': bool(item and item['paid']),
+                        'billed': bool(item), '_item': item})
+        n += 1
+    for i, per in enumerate(periods):
+        item = per.pop('_item')
+        if i + 1 < len(periods):
+            per['next'] = periods[i + 1]['start']
+        else:
+            per['next'] = next_billing(item) if item else cycle_add_months(per['start'], 1)
+    return periods
+
+
+def plan_owner_window(period):
+    """(desde, hasta) en fechas locales de las entregas que cuentan para el mes (hasta
+    excluido): desde CYCLE_EARLY_DAYS días antes de su cobro hasta esos días antes del siguiente."""
+    from datetime import timedelta
+
+    early = timedelta(days=CYCLE_EARLY_DAYS)
+    return period['start'] - early, period['next'] - early
+
+
+def plan_period_blocks(period):
+    """Bloques del mes (fechas locales, fin incluido): la Orden Inicial desde el día siguiente al
+    cobro por 15 días y el Swap desde ahí hasta el cobro del mes siguiente."""
+    from datetime import timedelta
+
+    init_start = period['start'] + timedelta(days=1)
+    init_end = init_start + timedelta(days=CYCLE_INITIAL_DAYS)
+    swap_start = init_end + timedelta(days=1)
+    return {'initial': (init_start, init_end), 'swap': (swap_start, max(period['next'], swap_start))}
+
+
+def plan_find_period(timeline, day, prefer_key=None):
+    """Índice del mes de `timeline` ([(clave del contrato, período)]) al que pertenece una
+    entrega del día local `day`, o None si cae fuera de los contratos. Si dos contratos se
+    traslapan, gana `prefer_key` (el contrato de la orden) y si no, el más reciente."""
+    hits = []
+    for i, (_key, per) in enumerate(timeline):
+        lo, hi = plan_owner_window(per)
+        if lo <= day < hi:
+            hits.append(i)
+    if not hits:
+        return None
+    for i in hits:
+        if timeline[i][0] == prefer_key:
+            return i
+    return hits[-1]
+
+
+def plan_month_slots(blocks, orders, paid, today):
+    """Orden Inicial, Swaps y órdenes gap de un mes del plan.
+
+    orders: [{'id', 'day', 'cancelled', 'cycle', 'gap'}] del mes, sin presupuestos. Las vigentes
+    ocupan los cupos: la primera es la Orden Inicial y las siguientes, Swap; pero si la primera
+    parte en la mitad del Swap y el mes está pagado, la Inicial quedó sin usar y la primera es un
+    Swap. En un mes pagado, el bloque que terminó (antes de `today`) sin orden lo cubre una
+    cancelada del mes (primero las gaps del motor; por su ciclo o, sin ciclo, por la mitad en que
+    parte) o una gap nueva.
+    Devuelve {'initial': id, 'new' (gap nueva) o None, 'swaps': [ids], 'new_gaps':
+    [(ciclo, inicio, fin)], 'kept_gaps': {id: ciclo}, 'obsolete_gaps': [ids de gaps del motor
+    que sobran]}.
+    """
+    real = sorted((o for o in orders if not o.get('cancelled')), key=lambda o: (o['day'], o['id']))
+    ini_block, swap_block = blocks['initial'], blocks['swap']
+
+    def slot_of(order):
+        if order.get('cycle') in (CYCLE_INITIAL, CYCLE_SWAP):
+            return order['cycle']
+        return CYCLE_INITIAL if order['day'] < swap_block[0] else CYCLE_SWAP
+
+    spare = {CYCLE_INITIAL: [], CYCLE_SWAP: []}
+    for order in sorted((o for o in orders if o.get('cancelled')),
+                        key=lambda o: (not o.get('gap'), o['day'], o['id'])):
+        spare[slot_of(order)].append(order['id'])
+    can_gap_initial = bool(paid) and ini_block[1] < today
+    can_gap_swap = bool(paid) and swap_block[1] < today
+    kept, new_gaps = {}, []
+    if real and (real[0]['day'] < swap_block[0] or not can_gap_initial):
+        initial, swaps = real[0]['id'], [o['id'] for o in real[1:]]
+    else:
+        initial, swaps = None, [o['id'] for o in real]
+        if can_gap_initial:
+            if spare[CYCLE_INITIAL]:
+                initial = spare[CYCLE_INITIAL][0]
+                kept[initial] = CYCLE_INITIAL
+            else:
+                initial = 'new'
+                new_gaps.append((CYCLE_INITIAL,) + tuple(ini_block))
+    if not swaps and initial is not None and can_gap_swap:
+        if spare[CYCLE_SWAP]:
+            kept[spare[CYCLE_SWAP][0]] = CYCLE_SWAP
+        else:
+            new_gaps.append((CYCLE_SWAP,) + tuple(swap_block))
+    obsolete = sorted(o['id'] for o in orders if o.get('cancelled') and o.get('gap') and o['id'] not in kept)
+    return {'initial': initial, 'swaps': swaps, 'new_gaps': new_gaps, 'kept_gaps': kept,
+            'obsolete_gaps': obsolete}
+
+
+def plan_month_targets(slots, days, customer_reals):
+    """Ciclo y Orden Anterior de cada orden de un mes, según plan_month_slots.
+
+    days: {id: día} de las órdenes vigentes del mes; customer_reals: [(día, id)] de todas las
+    entregas vigentes del cliente. La Orden Anterior de un Swap es la Orden Inicial del mes; si la
+    Inicial del mes quedó sin usar (gap), es la entrega real anterior (la caja que la clienta
+    cambia). Una gap Swap apunta a la Inicial del mes.
+    Devuelve ({id: (ciclo, anterior)}, anterior de la gap Swap nueva); anterior es un id, 'new'
+    (la gap Inicial nueva del mes) o None.
+    """
+    initial, kept = slots['initial'], slots['kept_gaps']
+    initial_real = initial not in (None, 'new') and initial not in kept
+    out = {}
+    if initial_real:
+        out[initial] = (CYCLE_INITIAL, None)
+    reals = sorted(customer_reals)
+    for sid in slots['swaps']:
+        if initial_real:
+            out[sid] = (CYCLE_SWAP, initial)
+            continue
+        before = [oid for day, oid in reals if (day, oid) < (days[sid], sid)]
+        out[sid] = (CYCLE_SWAP, before[-1] if before else initial)
+    for gid, cycle in kept.items():
+        out[gid] = (cycle, initial if cycle == CYCLE_SWAP else None)
+    return out, initial
+
+
 def btl_net_price(gross, tax_percent):
     """Precio unitario sin IVA a partir del monto BO (CLP, IVA incluido).
 
