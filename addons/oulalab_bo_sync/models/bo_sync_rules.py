@@ -189,6 +189,122 @@ def btl_window_utc(delivery_on, return_on, start_clock=(10, 0), return_clock=(18
     return _to_utc(delivery_on, start_clock), _to_utc(return_on, return_clock)
 
 
+# --- Malla de ciclos de suscripción (16-dic-2026) -----------------------------------------
+# Regla de OulaLab: cada ciclo parte el día de cobro del contrato OULAPLAN (su fecha de inicio
+# en Odoo) y se repite ese mismo día cada mes, aunque los pagos de BO caigan otro día.
+#   * Orden Inicial: desde el día siguiente al día del ciclo, por 15 días.
+#   * Swap: desde el día siguiente al fin de la Inicial hasta el día del ciclo del mes siguiente.
+# Ej. (contrato desde el 22-10): Inicial 23-10..07-11, Swap 08-11..22-11, Inicial 23-11..08-12,
+#     Swap 09-12..22-12. La primera orden de cada ciclo es la Orden Inicial; las siguientes, Swap.
+CYCLE_INITIAL = 'Orden Inicial'
+CYCLE_SWAP = 'Swap'
+CYCLE_INITIAL_DAYS = 15
+CYCLE_START_CLOCK = (10, 0)    # hora de Chile en que parte cada bloque
+CYCLE_END_CLOCK = (10, 30)     # hora de Chile de devolución (la que BO usa por defecto)
+# Una entrega hasta 5 días antes del día de cobro es la Orden Inicial del ciclo siguiente
+# (la clienta renueva y retira antes; p. ej. retira el 20 y su día de cobro es el 22).
+CYCLE_EARLY_DAYS = 5
+
+
+def cycle_add_months(anchor, months):
+    """El día del ciclo `months` meses después del ancla. Siempre se calcula desde el ancla
+    original (31-ene -> 28-feb -> 31-mar); en meses cortos queda el último día del mes."""
+    import calendar
+    from datetime import date
+
+    total = anchor.year * 12 + (anchor.month - 1) + months
+    year, month0 = divmod(total, 12)
+    month = month0 + 1
+    return date(year, month, min(anchor.day, calendar.monthrange(year, month)[1]))
+
+
+def cycle_index(anchor, day):
+    """Número del ciclo (0 = el que parte en el ancla) que contiene la fecha local `day`.
+    El ciclo k va desde su día (incluido) hasta el día del ciclo siguiente (excluido); una
+    fecha anterior al ancla cuenta como ciclo 0."""
+    if not anchor or not day or day <= anchor:
+        return 0
+    k = (day.year - anchor.year) * 12 + (day.month - anchor.month)
+    while k > 0 and cycle_add_months(anchor, k) > day:
+        k -= 1
+    while cycle_add_months(anchor, k + 1) <= day:
+        k += 1
+    return k
+
+
+def cycle_blocks(anchor, k):
+    """Bloques del ciclo k como fechas locales (fin incluido):
+    {'cycle', 'day', 'next_day', 'initial': (inicio, fin), 'swap': (inicio, fin)}."""
+    from datetime import timedelta
+
+    day = cycle_add_months(anchor, k)
+    next_day = cycle_add_months(anchor, k + 1)
+    init_start = day + timedelta(days=1)
+    init_end = init_start + timedelta(days=CYCLE_INITIAL_DAYS)
+    return {
+        'cycle': k,
+        'day': day,
+        'next_day': next_day,
+        'initial': (init_start, init_end),
+        'swap': (init_end + timedelta(days=1), next_day),
+    }
+
+
+def cycle_of_delivery(anchor, day):
+    """Ciclo al que pertenece una entrega (arriendo BO) de la fecha local `day`: el ciclo k
+    recibe las entregas desde CYCLE_EARLY_DAYS días antes de su día de cobro hasta esos mismos
+    días antes del cobro siguiente (una entrega cerca del cobro es la Inicial que viene)."""
+    from datetime import timedelta
+
+    if not anchor or not day:
+        return 0
+    return cycle_index(anchor, day + timedelta(days=CYCLE_EARLY_DAYS))
+
+
+def cycle_owner_window(anchor, k):
+    """(desde, hasta) en fechas locales de las órdenes que cuentan para el ciclo k (hasta
+    excluido): las que parten entre CYCLE_EARLY_DAYS días antes de su cobro y esos mismos días
+    antes del cobro siguiente. Los bloques de la malla siempre caen dentro."""
+    from datetime import timedelta
+
+    early = timedelta(days=CYCLE_EARLY_DAYS)
+    return cycle_add_months(anchor, k) - early, cycle_add_months(anchor, k + 1) - early
+
+
+def cycle_slot(anchor, rental_day, orders_in_cycle):
+    """Ciclo y bloque de una orden nueva para un arriendo de la fecha local `rental_day`.
+
+    orders_in_cycle: órdenes vigentes (no canceladas, no BTL) que la suscripción ya tiene en
+    ese ciclo. Sin ninguna, es la Orden Inicial; si ya hay, es el Swap (aunque el arriendo
+    caiga dentro del bloque de la Inicial: la clienta puede cambiar antes).
+    Devuelve (ciclo, inicio, fin, bloques)."""
+    blocks = cycle_blocks(anchor, cycle_of_delivery(anchor, rental_day))
+    if orders_in_cycle:
+        return (CYCLE_SWAP,) + blocks['swap'] + (blocks,)
+    return (CYCLE_INITIAL,) + blocks['initial'] + (blocks,)
+
+
+def local_day(instant_utc, tz_name='America/Santiago'):
+    """Fecha de Chile de un instante UTC sin zona (como los guarda Odoo)."""
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    if not instant_utc:
+        return None
+    return instant_utc.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(tz_name)).date()
+
+
+def cycle_window_utc(start_day, end_day, tz_name='America/Santiago'):
+    """(inicio, devolución) de un bloque como datetimes UTC sin zona, a las horas de la malla."""
+    return btl_window_utc(start_day.isoformat(), end_day.isoformat(),
+                          CYCLE_START_CLOCK, CYCLE_END_CLOCK, tz_name)
+
+
+def local_day_start_utc(day, tz_name='America/Santiago'):
+    """Medianoche de Chile de la fecha `day`, como datetime UTC sin zona (para dominios)."""
+    return btl_window_utc(day.isoformat(), day.isoformat(), (0, 0), (0, 0), tz_name)[0]
+
+
 def btl_net_price(gross, tax_percent):
     """Precio unitario sin IVA a partir del monto BO (CLP, IVA incluido).
 

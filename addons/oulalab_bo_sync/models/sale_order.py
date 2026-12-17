@@ -16,6 +16,7 @@ from .bo_sync_rules import (
     btl_parse_clock,
     btl_set_piece_count,
     btl_window_utc,
+    local_day,
 )
 from .res_partner import parse_bo_iso_datetime
 
@@ -1270,12 +1271,18 @@ class SaleOrder(models.Model):
             if order:
                 kind = 'orden de relleno' if not self._bo_garment_lines(order) else 'orden real: no se modifica'
                 return 'updated', order, f"Arriendo {bo_rental_id} -> {order.name} (calce por {how}; {kind})."
+            plan_txt = self._bo_cycle_slot_text(self._bo_cycle_slot_for(
+                self._bo_contract_for_period(partner, start_dt, current=active_sub) if start_dt else active_sub,
+                partner, start_dt,
+            ))
             if decision == 'create':
                 return 'created', self.browse(), (
-                    f"Se creará orden para el arriendo {bo_rental_id} con {len(line_items)} prenda(s) del pedido BO."
+                    f"Se creará orden para el arriendo {bo_rental_id} con {len(line_items)} prenda(s) del pedido BO"
+                    f"{plan_txt}."
                 )
             return 'created', self.browse(), (
-                f"Se creará orden en presupuesto para el arriendo {bo_rental_id} (BO no trae prendas vinculadas)."
+                f"Se creará orden en presupuesto para el arriendo {bo_rental_id} (BO no trae prendas vinculadas)"
+                f"{plan_txt}."
             )
 
         # --- Orden calzada ---
@@ -1300,11 +1307,19 @@ class SaleOrder(models.Model):
                 if active_sub and 'x_studio_suscripcion_id' in self._fields and not order.x_studio_suscripcion_id:
                     vals['x_studio_suscripcion_id'] = active_sub.id
                 if start_dt and order.x_bo_rental_id == bo_rental_id:
-                    vals['rental_start_date'] = start_dt
-                    if return_dt:
-                        vals['rental_return_date'] = return_dt
+                    # Fechas y ciclo según la malla del contrato (si no hay malla, las de BO).
+                    slot = self._bo_cycle_slot_for(
+                        self._bo_contract_for_period(partner, start_dt, current=active_sub),
+                        partner, start_dt, exclude_ids=[order.id],
+                    )
+                    if slot:
+                        vals.update(self._bo_cycle_vals(slot))
+                    else:
+                        vals['rental_start_date'] = start_dt
+                        if return_dt:
+                            vals['rental_return_date'] = return_dt
                     if 'x_studio_bo_rental_order_date' in self._fields:
-                        vals['x_studio_bo_rental_order_date'] = start_dt.date()
+                        vals['x_studio_bo_rental_order_date'] = local_day(start_dt)
             order.write(self._filter_existing_fields(vals))
 
             if placeholder_only:
@@ -1338,9 +1353,19 @@ class SaleOrder(models.Model):
                 'email': email,
                 'company_type': 'person',
             })
-        prev_ro = self._bo_prev_rental_order(partner, start_dt)
-        ciclo = 'Swap' if prev_ro else 'Orden Inicial'
+        # Ciclo, orden anterior y fechas según la malla del contrato (día de cobro): la primera
+        # orden del ciclo es la Orden Inicial; la siguiente, el Swap de esa Inicial. Sin contrato
+        # con fecha de inicio se usa la regla anterior (fechas de BO; Swap si hay orden previa).
+        contract = self._bo_contract_for_period(partner, start_dt, current=active_sub) if start_dt else active_sub
+        slot = self._bo_cycle_slot_for(contract, partner, start_dt)
+        if slot:
+            ciclo, prev_ro = slot['ciclo'], slot['prev']
+        else:
+            prev_ro = self._bo_prev_rental_order(partner, start_dt)
+            ciclo = 'Swap' if prev_ro else 'Orden Inicial'
         line_cmds, notes = self._bo_garment_line_commands(line_items)
+        if slot and slot['extra']:
+            notes.append(f"ya hay {ciclo} en este ciclo: revisar si es una entrega extra")
         if not line_cmds:
             service = self._bo_fallback_product(create=True)
             line_vals = {
@@ -1379,13 +1404,15 @@ class SaleOrder(models.Model):
             create_vals['bo_order_ref'] = order_codes[0]
         if start_dt:
             create_vals['rental_start_date'] = start_dt
-            create_vals['x_studio_bo_rental_order_date'] = start_dt.date()
+            create_vals['x_studio_bo_rental_order_date'] = local_day(start_dt)
         if return_dt:
             create_vals['rental_return_date'] = return_dt
-        if active_sub:
-            create_vals['x_studio_suscripcion_id'] = active_sub.id
+        if contract:
+            create_vals['x_studio_suscripcion_id'] = contract.id
         if prev_ro:
             create_vals['x_studio_orden_anterior'] = prev_ro.id
+        if slot:
+            create_vals.update(self._bo_cycle_vals(slot))
         tmpl = self.env['oulalab.bo.cycle.sync']._resolve_order_template(
             subscription=active_sub, partner=partner, is_btl=False
         )

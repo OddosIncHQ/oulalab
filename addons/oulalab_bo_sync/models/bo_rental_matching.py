@@ -246,6 +246,25 @@ def score_candidate(bo_skus, product_codes, days_diff, garment_count, rental_qty
     return None
 
 
+def is_other_delivery(linked, start_dt, window_days):
+    """True si la orden ya tiene un arriendo BO vigente de OTRA entrega.
+
+    ``linked``: [(estado, inicio)] de los arriendos BO ya vinculados a la orden (sin el actual).
+    Un arriendo cancelado no cuenta (BO lo reemplaza por otro de la misma entrega) y los que
+    parten dentro de ``window_days`` son la misma entrega (complemento). Más separados, son
+    entregas distintas: p. ej. la Orden Inicial y su swap, aunque compartan las prendas que la
+    clienta se quedó. Ese arriendo no se vincula a la Inicial: va a su propia orden (el Swap).
+    """
+    if not start_dt:
+        return False
+    for status, when in linked or []:
+        if not when or (status or '').lower() in CANCELLED_STATES:
+            continue
+        if abs((start_dt - when).total_seconds()) / 86400.0 > window_days:
+            return True
+    return False
+
+
 def pick_best(candidates):
     """``candidates``: iterable de (clave, objeto). Devuelve (objeto, clave) del mejor o (None, None)."""
     best_obj, best_key = None, None

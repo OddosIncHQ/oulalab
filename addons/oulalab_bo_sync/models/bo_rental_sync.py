@@ -22,6 +22,18 @@ from markupsafe import Markup
 from odoo import api, fields, models
 
 from . import bo_rental_matching as brm
+from .bo_sync_rules import (
+    CYCLE_INITIAL,
+    CYCLE_INITIAL_DAYS,
+    CYCLE_SWAP,
+    cycle_blocks,
+    cycle_of_delivery,
+    cycle_owner_window,
+    cycle_slot,
+    cycle_window_utc,
+    local_day,
+    local_day_start_utc,
+)
 from .res_partner import parse_bo_iso_datetime
 
 _logger = logging.getLogger(__name__)
@@ -328,12 +340,17 @@ class SaleOrderBoRentals(models.Model):
         ]
         if exclude_ids:
             domain.append(('id', 'not in', list(exclude_ids)))
+        other_window = cfg.get('complement_window_days') or brm.DEFAULT_CFG['complement_window_days']
         scored = []
         for cand in self.search(domain, order='rental_start_date asc, id asc'):
             if self._bo_is_btl_order(cand):
                 continue
             g_lines = self._bo_garment_lines(cand)
             if not g_lines:
+                continue
+            # Una orden que ya tiene el arriendo de otra entrega (p. ej. la Orden Inicial) no
+            # recibe el swap aunque compartan las prendas que la clienta se quedó.
+            if brm.is_other_delivery(self._bo_linked_rentals(cand), start_dt, other_window):
                 continue
             days = abs((cand.rental_start_date - start_dt).total_seconds()) / 86400.0
             key = brm.score_candidate(
@@ -362,6 +379,31 @@ class SaleOrderBoRentals(models.Model):
             for fname in ('x_bo_rental_id', 'x_studio_bo_rental_id', 'bo_rental_id')
             if fname in order._fields
         )
+
+    @api.model
+    def _bo_linked_rentals(self, order):
+        """[(estado, inicio)] de los arriendos BO ya vinculados a la orden.
+
+        Sale de ``x_bo_rental_links``; una orden vinculada solo por el campo de ID (p. ej. a mano)
+        usa su estado BO y, como fecha, la del arriendo en BO o el inicio de la orden.
+        """
+        out = []
+        for info in (order._bo_links() or {}).values():
+            when = (info or {}).get('start')
+            try:
+                when = fields.Datetime.to_datetime(when) if when else None
+            except (TypeError, ValueError):
+                when = None
+            out.append(((info or {}).get('status') or '', when))
+        if out:
+            return out
+        if any(getattr(order, fname, False) for fname in ('x_bo_rental_id', 'x_studio_bo_rental_id', 'bo_rental_id')
+               if fname in order._fields):
+            status = (getattr(order, 'x_bo_sync_status', False) or getattr(order, 'bo_rental_state', False) or '')
+            bo_day = getattr(order, 'x_studio_bo_rental_order_date', False)
+            when = fields.Datetime.to_datetime(bo_day) if bo_day else order.rental_start_date
+            out.append((status, when))
+        return out
 
     @api.model
     def _bo_find_odoo_only_order(self, partner, start_dt, return_dt, exclude_ids=()):
@@ -405,6 +447,85 @@ class SaleOrderBoRentals(models.Model):
             domain.append(('rental_start_date', '<', before_dt))
         cands = self.search(domain, order='rental_start_date desc, id desc', limit=20)
         return cands.filtered(lambda o: not self._bo_is_btl_order(o))[:1]
+
+    @api.model
+    def _bo_order_cycle_value(self, order):
+        return getattr(order, 'x_bo_cycle', False) or getattr(order, 'x_studio_ciclo', False) or ''
+
+    @api.model
+    def _bo_cycle_slot_for(self, contract, partner, start_dt, exclude_ids=()):
+        """Bloque de la malla para la orden de un arriendo que parte en ``start_dt`` (UTC).
+
+        El día del ciclo es la fecha de inicio del contrato OULAPLAN (su día de cobro). Sin
+        contrato con fecha de inicio, o sin fecha del arriendo, devuelve None y la orden se crea
+        como antes (fechas de BO). Si la suscripción ya tiene una orden vigente en ese ciclo, la
+        nueva es el Swap y su Orden Anterior es la Inicial del ciclo.
+        """
+        anchor = getattr(contract, 'start_date', False) if contract else False
+        rental_day = local_day(start_dt)
+        if not anchor or not rental_day or not partner:
+            return None
+        k = cycle_of_delivery(anchor, rental_day)
+        blocks = cycle_blocks(anchor, k)
+        own_from, own_to = cycle_owner_window(anchor, k)
+        domain = self._bo_rental_base_domain() + [
+            ('partner_id', '=', partner.id),
+            ('state', '!=', 'cancel'),
+            ('rental_start_date', '>=', local_day_start_utc(own_from)),
+            ('rental_start_date', '<', local_day_start_utc(own_to)),
+        ]
+        if exclude_ids:
+            domain.append(('id', 'not in', list(exclude_ids)))
+        if 'x_studio_suscripcion_id' in self._fields:
+            f_sub = self._fields['x_studio_suscripcion_id']
+            sub_val = contract.id if f_sub.type == 'many2one' else contract.name
+            domain += ['|', ('x_studio_suscripcion_id', '=', False), ('x_studio_suscripcion_id', '=', sub_val)]
+        in_cycle = self.search(domain, order='rental_start_date asc, id asc').filtered(
+            lambda o: not self._bo_is_btl_order(o)
+        )
+        ciclo, start_d, end_d, _blocks = cycle_slot(anchor, rental_day, len(in_cycle))
+        prev = self.browse()
+        if ciclo == CYCLE_SWAP:
+            prev = in_cycle.filtered(lambda o: self._bo_order_cycle_value(o) == CYCLE_INITIAL)[:1] or in_cycle[:1]
+        start_utc, end_utc = cycle_window_utc(start_d, end_d)
+        return {
+            'ciclo': ciclo,
+            'prev': prev,
+            'start': start_utc,
+            'end': end_utc,
+            'cycle': blocks['cycle'],
+            'extra': len(in_cycle) >= 2,
+        }
+
+    @api.model
+    def _bo_cycle_slot_text(self, slot):
+        """' como Swap (21-12-2026 a 04-01-2027), Orden Anterior RO-...' para la bandeja de revisión."""
+        if not slot:
+            return ''
+        start_d, end_d = local_day(slot['start']), local_day(slot['end'])
+        txt = f" como {slot['ciclo']} ({start_d:%d-%m-%Y} a {end_d:%d-%m-%Y}"
+        if slot['prev']:
+            txt += f", Orden Anterior {slot['prev'].name}"
+        txt += ')'
+        if slot['extra']:
+            txt += '; ya hay Swap en este ciclo: revisar si es una entrega extra'
+        return txt
+
+    @api.model
+    def _bo_cycle_vals(self, slot):
+        """Campos de ciclo, orden anterior y malla de una orden según su bloque."""
+        vals = {
+            'x_studio_ciclo': slot['ciclo'],
+            'x_bo_cycle': slot['ciclo'],
+            'x_bo_malla_start': slot['start'],
+            'x_bo_malla_end': slot['end'],
+            'rental_start_date': slot['start'],
+            'rental_return_date': slot['end'],
+        }
+        if slot['prev']:
+            vals['x_studio_orden_anterior'] = slot['prev'].id
+            vals['x_bo_prev_order_id'] = slot['prev'].id
+        return {k: v for k, v in vals.items() if k in self._fields}
 
     # ------------------------------------------------------------------
     # Escritura
@@ -557,8 +678,11 @@ class SaleOrderBoRentals(models.Model):
         if missing:
             notes.append(f"prendas BO que no están en la orden: {', '.join(missing)}")
         if start_dt and self.rental_start_date:
-            days = abs((self.rental_start_date - start_dt).total_seconds()) / 86400.0
-            if days > brm.DEFAULT_CFG['same_day_days']:
+            # Las órdenes van en la malla del ciclo: el arriendo BO puede partir antes del bloque
+            # (un swap anticipado o la Inicial el día de cobro). Solo se informa si cae fuera.
+            earliest = self.rental_start_date - timedelta(days=CYCLE_INITIAL_DAYS + 2)
+            latest = self.rental_return_date or self.rental_start_date
+            if start_dt < earliest or start_dt > latest:
                 notes.append(f"BO informa inicio {start_dt:%d-%m-%Y}; la orden {self.rental_start_date:%d-%m-%Y}")
         if status in brm.CANCELLED_STATES:
             notes.append('BO lo informa cancelado; la orden se mantiene (Odoo manda)')
