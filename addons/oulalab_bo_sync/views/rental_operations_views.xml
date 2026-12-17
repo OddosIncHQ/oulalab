@@ -22,6 +22,10 @@
                        optional="show"/>
                 <field name="x_rental_today_task" optional="show"/>
             </xpath>
+            <!-- Mes del contrato OULAPLAN de la orden (p. ej. SOP04087-M002), junto a la referencia -->
+            <xpath expr="//field[@name='name']" position="after">
+                <field name="x_bo_plan_month_code" optional="show"/>
+            </xpath>
         </field>
     </record>
 
@@ -81,6 +85,10 @@
             <xpath expr="//group" position="inside">
                 <filter string="Línea de Negocio" name="group_business_line" context="{'group_by': 'x_rental_business_line'}"/>
                 <filter string="Estado Operativo" name="group_op_status" context="{'group_by': 'x_rental_op_status'}"/>
+                <filter string="Mes del Plan" name="group_plan_month" context="{'group_by': 'x_bo_plan_month_code'}"/>
+            </xpath>
+            <xpath expr="//filter[1]" position="before">
+                <field name="x_bo_plan_month_code"/>
             </xpath>
         </field>
     </record>
