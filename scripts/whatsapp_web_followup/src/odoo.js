@@ -8,7 +8,6 @@ export class Odoo {
     this.login = login;
     this.apiKey = apiKey;
     this.uid = null;
-    this._commentSubtypeId = null;
   }
 
   async _rpc(service, method, args) {
@@ -35,6 +34,9 @@ export class Odoo {
     return this._rpc('object', 'execute_kw', [this.db, this.uid, this.apiKey, model, method, args, kwargs]);
   }
 
+  // Nota sobre message_post: por RPC el cuerpo llega como texto y Odoo lo escaparía;
+  // body_is_html: true hace que lo trate como HTML (Odoo deja un aviso en su log).
+
   searchRead(model, domain, fields, limit = 0, order = '') {
     const kw = {};
     if (limit) kw.limit = limit;
@@ -42,18 +44,27 @@ export class Odoo {
     return this.execute(model, 'search_read', [domain, fields], kw);
   }
 
-  // ---------- Aviso de leads al responsable ----------
+  // ---------- Aviso de leads al responsable (por Odoo, nunca por WhatsApp) ----------
 
-  async ensureTag(name) {
+  // Id de la etiqueta CRM; con crear=false no la crea si no existe (modo en seco).
+  async tagId(name, crear = true) {
     const found = await this.searchRead('crm.tag', [['name', '=', name]], ['id'], 1);
     if (found.length) return found[0].id;
+    if (!crear) return null;
     const ids = await this.execute('crm.tag', 'create', [{ name }]);
     return Array.isArray(ids) ? ids[0] : ids;
   }
 
-  leadsNuevosSinAvisar(stageName, alertTagId, limit) {
-    const domain = [['stage_id.name', '=', stageName], ['tag_ids', 'not in', [alertTagId]]];
-    return this.searchRead('crm.lead', domain, ['id', 'contact_name', 'email_from', 'phone'], limit);
+  // Leads de la etapa sin la etiqueta de "ya avisado", creados en los últimos sinceDays
+  // días (así la primera ejecución no avisa todos los leads antiguos de la etapa).
+  leadsNuevosSinAvisar(stageName, alertTagId, limit, sinceDays = 0) {
+    const domain = [['stage_id.name', '=', stageName]];
+    if (alertTagId) domain.push(['tag_ids', 'not in', [alertTagId]]);
+    if (sinceDays > 0) {
+      const desde = new Date(Date.now() - sinceDays * 86400000).toISOString().slice(0, 19).replace('T', ' ');
+      domain.push(['create_date', '>=', desde]);
+    }
+    return this.searchRead('crm.lead', domain, ['id', 'name'], limit, 'id asc');
   }
 
   async marcarAvisado(leadIds, alertTagId) {
@@ -61,7 +72,22 @@ export class Odoo {
     await this.execute('crm.lead', 'write', [leadIds, { tag_ids: [[4, alertTagId]] }]);
   }
 
-  // ---------- Helpdesk (tickets) ----------
+  // Partner del usuario de Odoo con ese login (para mencionarlo en el aviso).
+  async partnerDeUsuario(login) {
+    if (!login) return null;
+    const u = await this.searchRead('res.users', [['login', '=', login]], ['partner_id'], 1);
+    return u.length && u[0].partner_id ? u[0].partner_id[0] : null;
+  }
+
+  // Nota interna en el lead que menciona al responsable: Odoo se la notifica por correo
+  // o en su bandeja, según la preferencia de su usuario. Al lead no le llega nada.
+  avisarEnLead(leadId, partnerId, body) {
+    return this.execute('crm.lead', 'message_post', [[leadId]], {
+      body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_note', partner_ids: [partnerId],
+    });
+  }
+
+  // ---------- Soporte (tickets) ----------
 
   async teamIdByName(name) {
     const teams = await this.searchRead('helpdesk.team', [['name', '=', name]], ['id']);
@@ -69,16 +95,30 @@ export class Odoo {
     return teams.map((t) => t.id).sort((a, b) => a - b)[0]; // determinista si hay duplicados
   }
 
-  // Busca un contacto por los últimos 8 dígitos del teléfono. Odoo 19: solo 'phone'.
+  async teamExiste(id) {
+    const t = await this.searchRead('helpdesk.team', [['id', '=', id]], ['id'], 1);
+    return t.length > 0;
+  }
+
+  // Contacto por teléfono. Primero por phone_sanitized, que Odoo guarda en formato
+  // internacional (+56912345678) sin importar cómo se escribió el número (con espacios,
+  // sin código país...). Si no hay, por los últimos 8 dígitos (números mal guardados).
   async partnerByPhone(digits) {
-    const last8 = String(digits).replace(/\D/g, '').slice(-8);
-    if (last8.length < 7) return null;
-    const found = await this.searchRead('res.partner', [['phone', 'ilike', last8]], ['id', 'name', 'phone'], 5);
+    const d = String(digits || '').replace(/\D/g, '');
+    if (d.length < 8) return null;
+    const campos = ['id', 'name', 'email'];
+    let found = await this.searchRead('res.partner', [['phone_sanitized', '=', `+${d}`]], campos, 1);
+    if (!found.length) {
+      const last8 = d.slice(-8);
+      found = await this.searchRead(
+        'res.partner', ['|', ['phone_sanitized', 'ilike', last8], ['phone', 'ilike', last8]], campos, 1,
+      );
+    }
     return found.length ? found[0] : null;
   }
 
   // Ticket de WhatsApp ABIERTO (etapa no plegada) del cliente, si existe.
-  // Si el último ticket está cerrado (Solved/Cancelled => fold), no matchea y se abre uno nuevo.
+  // Si el último ticket está cerrado (Solved/Cancelled => fold), no calza y se abre uno nuevo.
   async ticketAbiertoDeCliente(partnerId) {
     const domain = [
       ['partner_id', '=', partnerId],
@@ -89,6 +129,8 @@ export class Odoo {
     return found.length ? found[0].id : null;
   }
 
+  // Al crear el ticket con partner_id, Soporte deja al cliente como seguidor: así le
+  // llegan por correo las respuestas que el equipo envíe desde el ticket.
   createTicket({ name, partnerId, teamId, description }) {
     const vals = { name, description };
     if (partnerId) vals.partner_id = partnerId;
@@ -96,37 +138,18 @@ export class Odoo {
     return this.execute('helpdesk.ticket', 'create', [vals]);
   }
 
-  postChatter(model, id, body) {
-    return this.execute(model, 'message_post', [[id]], {
-      body, message_type: 'comment', subtype_xmlid: 'mail.mt_note',
+  // Mensaje del cliente en su ticket, como si hubiera llegado por correo: queda a su
+  // nombre y Odoo avisa a los seguidores internos. Al autor Odoo no se lo reenvía.
+  postMensajeCliente(ticketId, partnerId, body) {
+    return this.execute('helpdesk.ticket', 'message_post', [[ticketId]], {
+      body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_comment', author_id: partnerId,
     });
   }
 
-  // ---------- Respuestas del ticket -> WhatsApp al cliente ----------
-
-  async commentSubtypeId() {
-    if (this._commentSubtypeId) return this._commentSubtypeId;
-    const ref = await this.execute('ir.model.data', 'check_object_reference', ['mail', 'mt_comment']);
-    this._commentSubtypeId = Array.isArray(ref) ? ref[1] : null;
-    return this._commentSubtypeId;
-  }
-
-  // Respuestas al cliente (subtipo Discusiones) en tickets, posteriores a lastId.
-  async ticketRepliesSince(lastId, subtypeId) {
-    const domain = [
-      ['model', '=', 'helpdesk.ticket'],
-      ['id', '>', lastId],
-      ['subtype_id', '=', subtypeId],
-    ];
-    return this.searchRead('mail.message', domain, ['id', 'res_id', 'body', 'author_id'], 50, 'id asc');
-  }
-
-  // Datos del ticket y su cliente para poder enviar la respuesta.
-  async ticketPartner(ticketId) {
-    const t = await this.searchRead('helpdesk.ticket', [['id', '=', ticketId]], ['partner_id'], 1);
-    if (!t.length || !t[0].partner_id) return null;
-    const partnerId = t[0].partner_id[0];
-    const p = await this.searchRead('res.partner', [['id', '=', partnerId]], ['id', 'name', 'phone'], 1);
-    return p.length ? p[0] : null;
+  // Nota interna en el ticket (solo la ve el equipo).
+  postNotaInterna(ticketId, body) {
+    return this.execute('helpdesk.ticket', 'message_post', [[ticketId]], {
+      body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_note',
+    });
   }
 }
