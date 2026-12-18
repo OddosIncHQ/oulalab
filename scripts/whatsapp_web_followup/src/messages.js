@@ -1,52 +1,56 @@
-// Plantillas de mensaje.
-// WhatsApp se usa solo para avisar al responsable; a los clientes NO se les escribe.
+// Textos que el puente escribe en Odoo. Nunca se escribe nada en WhatsApp.
 
-export function mensajeAvisoLeads(leads) {
-  const lineas = leads.map((l, i) => {
-    const quien = l.contact_name || l.email_from || 'Sin nombre';
-    return `${i + 1}. ${quien}${l.phone ? ` — ${l.phone}` : ''}`;
-  });
-  const titulo = leads.length === 1
-    ? '🔔 *OulaLab* — Nuevo posible lead (Suscripción sin Pago)'
-    : `🔔 *OulaLab* — ${leads.length} posibles leads nuevos (Suscripción sin Pago)`;
+// Nota en el lead para avisar al responsable.
+export function notaAvisoLead(stageName) {
   return (
-    `${titulo}\n\n` +
-    lineas.join('\n') +
-    `\n\nHaz el seguimiento por correo desde el CRM de Odoo.`
+    `<p>🔔 Nuevo lead en la etapa <b>${escapeHtml(stageName)}</b>.</p>` +
+    '<p>Haz el seguimiento por correo desde este registro.</p>'
   );
 }
 
-// Nombre del ticket de Helpdesk creado a partir de un mensaje entrante.
-export function tituloTicket(partnerName) {
-  return `WhatsApp: ${partnerName || 'Cliente'}`;
+// Nombre del ticket de Soporte creado a partir de un mensaje entrante.
+export function tituloTicket(nombre) {
+  return `WhatsApp: ${nombre || 'Cliente'}`;
 }
 
-// Cuerpo (chatter) del ticket con el mensaje recibido.
-export function cuerpoTicket(texto, fromNumber) {
-  const t = (texto || '').trim() || '(sin texto)';
-  return (
-    `<b>Mensaje recibido por WhatsApp</b> (${fromNumber})<br/>` +
-    `<blockquote>${escapeHtml(t)}</blockquote>`
-  );
+const TIPOS = {
+  image: 'una imagen',
+  video: 'un video',
+  audio: 'un audio',
+  ptt: 'una nota de voz',
+  document: 'un documento',
+  sticker: 'un sticker',
+  location: 'una ubicación',
+  vcard: 'un contacto',
+  multi_vcard: 'contactos',
+};
+
+// Mensaje recibido por WhatsApp, tal como queda en el ticket. Los adjuntos no se
+// copian a Odoo: se indica que hay uno para revisarlo en el teléfono.
+export function cuerpoTicket(texto, fromNumber, tipo = 'chat') {
+  const t = (texto || '').trim();
+  const adjunto = tipo && tipo !== 'chat' ? (TIPOS[tipo] || `un mensaje de tipo ${tipo}`) : '';
+  let cuerpo = t ? `<blockquote>${escapeHtml(t)}</blockquote>` : '';
+  if (adjunto) {
+    cuerpo += `<p><i>Incluye ${escapeHtml(adjunto)}: revísalo en el WhatsApp del teléfono de la empresa.</i></p>`;
+  }
+  if (!cuerpo) cuerpo = '<p><i>(sin texto)</i></p>';
+  return `<p><b>Mensaje recibido por WhatsApp</b> (+${escapeHtml(fromNumber)})</p>${cuerpo}`;
+}
+
+// Nota interna cuando no hay correo al que responder desde el ticket.
+export function notaSinCorreo(registrado) {
+  return registrado
+    ? '<p>⚠️ Este contacto no tiene correo en Odoo: una respuesta enviada desde el ticket no le llegará. ' +
+      'Agrega su correo o respóndele desde el WhatsApp del teléfono de la empresa.</p>'
+    : '<p>⚠️ El remitente no está en Contactos: no hay correo al que responder desde el ticket. ' +
+      'Créalo con su correo o respóndele desde el WhatsApp del teléfono de la empresa.</p>';
 }
 
 function escapeHtml(s) {
   return String(s)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-// Convierte el HTML de una respuesta de Odoo a texto plano para WhatsApp.
-export function htmlToText(html) {
-  return String(html || '')
-    .replace(/<\s*br\s*\/?>/gi, '\n')
-    .replace(/<\/\s*(p|div|li|h[1-6])\s*>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
