@@ -47,6 +47,26 @@ export function notaSinCorreo(registrado) {
       'Créalo con su correo o respóndele desde el WhatsApp del teléfono de la empresa.</p>';
 }
 
+// Nota interna cuando el cliente se identificó por el nombre guardado en el WhatsApp de la
+// empresa (su teléfono no estaba en Odoo).
+export function notaIdentificadoPorNombre(nombreWhatsapp, telefono, completado) {
+  return (
+    `<p>ℹ️ Cliente identificado por el nombre con que está guardado en el WhatsApp de la empresa ` +
+    `(«${escapeHtml(nombreWhatsapp)}»): el número +${escapeHtml(telefono)} no estaba en Odoo` +
+    (completado ? ' y se agregó a su contacto' : '') +
+    '. Si no es la persona correcta, cambia el cliente del ticket.</p>'
+  );
+}
+
+// Nota interna con los clientes que podrían ser el remitente (no se asignan solos).
+export function notaPosiblesClientes(nombreWhatsapp, candidatos) {
+  const lista = candidatos.map((p) => `${escapeHtml(p.name)} (#${p.id})`).join(', ');
+  return (
+    `<p>🔎 En el WhatsApp de la empresa está guardado como «${escapeHtml(nombreWhatsapp)}». ` +
+    `Posible cliente: ${lista}. Si corresponde, asígnalo al ticket y agrega el teléfono a su contacto.</p>`
+  );
+}
+
 function escapeHtml(s) {
   return String(s)
     .replace(/&/g, '&amp;')

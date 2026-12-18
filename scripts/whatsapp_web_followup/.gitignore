@@ -4,3 +4,5 @@ node_modules/
 .wwebjs_cache/
 .state.json
 *.log
+# Reportes con datos personales (teléfonos de la agenda)
+reportes/

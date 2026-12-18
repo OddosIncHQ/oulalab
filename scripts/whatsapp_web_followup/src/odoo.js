@@ -117,6 +117,28 @@ export class Odoo {
     return found.length ? found[0] : null;
   }
 
+  // Personas de Contactos (sin empresas ni direcciones de despacho/facturación), para
+  // identificar por el nombre guardado en WhatsApp. Se leen por lotes.
+  async partnersIndividuos() {
+    const LOTE = 2000;
+    const dominio = [['is_company', '=', false], ['type', '=', 'contact']];
+    const campos = ['id', 'name', 'email', 'phone', 'phone_sanitized'];
+    const todos = [];
+    for (let offset = 0; ; offset += LOTE) {
+      const lote = await this.execute('res.partner', 'search_read', [dominio, campos], { limit: LOTE, offset, order: 'id' });
+      todos.push(...lote);
+      if (lote.length < LOTE) return todos;
+    }
+  }
+
+  // Agrega el teléfono SOLO si el contacto no tiene uno (relee justo antes de escribir).
+  async setTelefonoSiVacio(partnerId, phone) {
+    const [p] = await this.execute('res.partner', 'read', [[partnerId], ['phone']]);
+    if (!p || p.phone) return false;
+    await this.execute('res.partner', 'write', [[partnerId], { phone }]);
+    return true;
+  }
+
   // Ticket de WhatsApp ABIERTO (etapa no plegada) del cliente, si existe.
   // Si el último ticket está cerrado (Solved/Cancelled => fold), no calza y se abre uno nuevo.
   async ticketAbiertoDeCliente(partnerId) {
