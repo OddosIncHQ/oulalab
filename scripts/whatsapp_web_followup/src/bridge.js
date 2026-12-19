@@ -3,6 +3,7 @@
 
 import {
   tituloTicket, cuerpoTicket, notaAvisoLead, notaSinCorreo, notaIdentificadoPorNombre, notaPosiblesClientes,
+  tituloLead, notaNuevoProspecto,
 } from './messages.js';
 import { buscarPorNombre, planTelefonos, prepararDirectorio, tieneTelefono } from './nombres.js';
 import { clasificarMensaje } from './filtro.js';
@@ -37,8 +38,8 @@ export function crearDirectorio(odoo, { ttlMin = 60, log = console.log } = {}) {
 //   - Si no: se crea un ticket nuevo, con una nota interna cuando hay algo que revisar
 //     (identificado por nombre, sin correo al que responder, posibles clientes).
 export async function manejarEntrante(
-  { cfg, odoo, teamId, directorio = null, log = console.log },
-  { fromNumber, body, type, contactName = null },
+  { cfg, odoo, teamId, directorio = null, lead = null, log = console.log },
+  { fromNumber, body, type, contactName = null, profileName = null },
 ) {
   let partner = await odoo.partnerByPhone(fromNumber);
   let porNombre = null; // { completado } cuando se identificó por el nombre guardado
@@ -67,6 +68,9 @@ export async function manejarEntrante(
   if (partner && cfg.noTicketTagId && (partner.category_id || []).includes(cfg.noTicketTagId)) {
     log(`🏷️  Mensaje de +${fromNumber} (${partner.name}): contacto con la etiqueta «${cfg.noTicketTag}», sin ticket.`);
     return { accion: 'etiqueta' };
+  }
+  if (!partner && cfg.unknownToLead && lead) {
+    return manejarProspecto({ cfg, odoo, lead, log }, { fromNumber, body, type, contactName, profileName }, sugeridos);
   }
   if (!partner && cfg.onlyKnown) {
     const pista = sugeridos.length ? ` Posible cliente: ${sugeridos.map((p) => `${p.name} (#${p.id})`).join(', ')}.` : '';
@@ -111,6 +115,52 @@ export async function manejarEntrante(
   if (nota.length) await odoo.postNotaInterna(ticketId, nota.join(''));
   log(`🎫 Ticket #${ticketId} creado (${quien}).`);
   return { accion: 'creado', ticketId };
+}
+
+// Número que no está en Contactos -> lead en el CRM (prospecto).
+//   - Si ya hay un lead abierto con ese teléfono, el mensaje se agrega como nota.
+//   - Si no, se crea una oportunidad (equipo, etapa, responsable y etiqueta de lead) con
+//     el mensaje, y una nota que avisa al responsable.
+//   - La cortesía ("hola", "gracias") no crea lead; los stickers nunca se agregan.
+// Al prospecto no le llega nada: no tiene correo y el puente no envía por WhatsApp.
+async function manejarProspecto({ cfg, odoo, lead, log }, { fromNumber, body, type, contactName, profileName }, sugeridos) {
+  const nombre = contactName || profileName || null;
+  const quien = nombre ? `${nombre} (+${fromNumber})` : `+${fromNumber}`;
+  const clase = cfg.filterCourtesy === false ? null : clasificarMensaje(body, type);
+  const abierto = await odoo.leadAbiertoPorTelefono(fromNumber, cfg.leadClosedStages || []);
+
+  if (clase === 'sticker' || (clase === 'cortesia' && !abierto)) {
+    log(`💬 Mensaje de cortesía de ${quien} (no está en Contactos): sin lead.`);
+    return { accion: 'cortesia' };
+  }
+  const html = cuerpoTicket(body, fromNumber, type);
+  const avisar = lead.alertPartnerId ? [lead.alertPartnerId] : [];
+  if (abierto) {
+    if (cfg.dryRun) {
+      log(`[DRY_RUN] Se agregaría al lead #${abierto} (${quien}).`);
+      return { accion: 'agregar_lead', leadId: abierto };
+    }
+    await odoo.notaEnLead(abierto, html, avisar);
+    log(`➕ Agregado al lead #${abierto} (${quien}).`);
+    return { accion: 'lead_agregado', leadId: abierto };
+  }
+  if (cfg.dryRun) {
+    log(`[DRY_RUN] Se crearía un lead para ${quien}.`);
+    return { accion: 'crear_lead' };
+  }
+  const leadId = await odoo.crearLead({
+    name: tituloLead(nombre || `+${fromNumber}`),
+    contactName: nombre,
+    phone: `+${fromNumber}`,
+    teamId: lead.teamId,
+    stageId: lead.stageId,
+    userId: lead.userId,
+    tagIds: lead.tagIds,
+    description: html,
+  });
+  await odoo.notaEnLead(leadId, notaNuevoProspecto(fromNumber, sugeridos), avisar);
+  log(`🧲 Lead #${leadId} creado (${quien}).`);
+  return { accion: 'lead_creado', leadId };
 }
 
 // Contactos guardados en WhatsApp -> teléfonos en Odoo.

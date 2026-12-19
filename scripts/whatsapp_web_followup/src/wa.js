@@ -68,19 +68,23 @@ export class WhatsAppWeb {
     return r && r.pn ? r.pn : null;
   }
 
-  // Nombre con que el remitente está GUARDADO en la agenda del teléfono de la empresa
-  // (null si no está guardado). Nunca el nombre de perfil que se pone cada persona.
-  async _nombreGuardado(msg, fromNumber) {
+  // Nombres del remitente. guardado: como está en la agenda del teléfono de la empresa
+  // (null si no está guardado); es el único que sirve para identificar a una clienta.
+  // perfil: el que la persona se puso en WhatsApp; solo rotula un lead nuevo.
+  async _nombres(msg, fromNumber) {
+    let guardado = null;
+    let perfil = (msg._data && msg._data.notifyName) || null;
     try {
       let c = await msg.getContact();
-      if (c && c.isMyContact && c.name) return c.name;
+      if (c && !perfil && c.pushname) perfil = c.pushname;
+      if (c && c.isMyContact && c.name) guardado = c.name;
       // Si llegó como @lid, la agenda puede tenerlo bajo su número.
-      if (fromNumber && String(msg.from || '').endsWith('@lid')) {
+      else if (fromNumber && String(msg.from || '').endsWith('@lid')) {
         c = await this.client.getContactById(`${fromNumber}@c.us`);
-        if (c && c.isMyContact && c.name) return c.name;
+        if (c && c.isMyContact && c.name) guardado = c.name;
       }
     } catch { /* sin nombre */ }
-    return null;
+    return { guardado, perfil };
   }
 
   // Contactos guardados en la agenda: [{ numero, nombre }] (numero null si WhatsApp no lo
@@ -112,7 +116,7 @@ export class WhatsAppWeb {
 
   // Registra un handler para los mensajes entrantes de personas (ignora grupos,
   // estados, canales, avisos del sistema y los mensajes propios).
-  // handler({ fromNumber, body, type, contactName }).
+  // handler({ fromNumber, body, type, contactName, profileName }).
   onMessage(handler) {
     this.client.on('message', async (msg) => {
       try {
@@ -125,8 +129,10 @@ export class WhatsAppWeb {
           console.log(`↩️  Mensaje de ${from}: no se pudo obtener el teléfono; omitido.`);
           return;
         }
-        const contactName = await this._nombreGuardado(msg, fromNumber);
-        await handler({ fromNumber, body: msg.body || '', type: msg.type || 'chat', contactName });
+        const { guardado, perfil } = await this._nombres(msg, fromNumber);
+        await handler({
+          fromNumber, body: msg.body || '', type: msg.type || 'chat', contactName: guardado, profileName: perfil,
+        });
       } catch (e) {
         console.log('⚠️  Error procesando mensaje entrante:', e.message);
       }

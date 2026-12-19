@@ -87,6 +87,61 @@ export class Odoo {
     });
   }
 
+  // ---------- Prospectos: números que no están en Contactos -> CRM ----------
+
+  async crmTeamId(nombre) {
+    const r = await this.searchRead('crm.team', [['name', '=', nombre]], ['id']);
+    return r.length ? r.map((t) => t.id).sort((a, b) => a - b)[0] : null;
+  }
+
+  async crmStageId(nombre) {
+    const r = await this.searchRead('crm.stage', [['name', '=', nombre]], ['id'], 1, 'sequence, id');
+    return r.length ? r[0].id : null;
+  }
+
+  async usuarioId(login) {
+    if (!login) return null;
+    const r = await this.searchRead('res.users', [['login', '=', login]], ['id'], 1);
+    return r.length ? r[0].id : null;
+  }
+
+  // Lead abierto con ese teléfono: activo, no ganado, en una etapa no plegada y que no sea
+  // de cierre (etapasCerradas, por nombre). El más reciente si hay varios.
+  async leadAbiertoPorTelefono(digits, etapasCerradas = []) {
+    const d = String(digits || '').replace(/\D/g, '');
+    if (d.length < 8) return null;
+    const base = [['active', '=', true], ['stage_id.is_won', '=', false], ['stage_id.fold', '=', false]];
+    if (etapasCerradas.length) base.push(['stage_id.name', 'not in', etapasCerradas]);
+    let r = await this.searchRead('crm.lead', [...base, ['phone_sanitized', '=', `+${d}`]], ['id'], 1, 'id desc');
+    if (!r.length) {
+      const last8 = d.slice(-8);
+      r = await this.searchRead(
+        'crm.lead', [...base, '|', ['phone_sanitized', 'ilike', last8], ['phone', 'ilike', last8]], ['id'], 1, 'id desc',
+      );
+    }
+    return r.length ? r[0].id : null;
+  }
+
+  // Oportunidad nueva en el embudo. Sin el aviso automático de "te asignaron": el aviso es
+  // la nota que deja el puente (con el contexto del mensaje).
+  async crearLead({ name, contactName, phone, teamId, stageId, userId, tagIds, description }) {
+    const vals = { name, type: 'opportunity', phone, description };
+    if (contactName) vals.contact_name = contactName;
+    if (teamId) vals.team_id = teamId;
+    if (stageId) vals.stage_id = stageId;
+    if (userId) vals.user_id = userId;
+    if (tagIds && tagIds.length) vals.tag_ids = [[6, 0, tagIds]];
+    const r = await this.execute('crm.lead', 'create', [vals], { context: { mail_auto_subscribe_no_notify: true } });
+    return Array.isArray(r) ? r[0] : r;
+  }
+
+  // Nota interna en el lead; menciona a partnerIds (Odoo les avisa según su preferencia).
+  notaEnLead(leadId, body, partnerIds = []) {
+    return this.execute('crm.lead', 'message_post', [[leadId]], {
+      body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_note', partner_ids: partnerIds,
+    });
+  }
+
   // ---------- Soporte (tickets) ----------
 
   async teamIdByName(name) {
