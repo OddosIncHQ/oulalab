@@ -7,6 +7,8 @@
 //   3) TELÉFONOS: si el número de quien escribe no está en Odoo pero en el WhatsApp de la
 //      empresa está guardado con el nombre exacto de un cliente, se usa ese cliente y se
 //      le agrega el número. Con --sync-phones se hace lo mismo para toda la agenda.
+//   4) PROSPECTOS: un número que no está en Contactos (ni se identifica por la agenda) se
+//      convierte en un lead del CRM, con aviso al responsable (UNKNOWN_TO_LEAD).
 //
 // No envía NADA por WhatsApp. Las respuestas a clientes se escriben en el ticket con
 // "Enviar mensaje" y Odoo se las manda por correo.
@@ -54,7 +56,18 @@ const cfg = {
   skipInternal: bool(process.env.SKIP_INTERNAL_USERS, true),
   noTicketTag: (process.env.NO_TICKET_TAG || 'Sin tickets WhatsApp').trim(),
   noTicketTagId: null,
-  alertUserLogin: (process.env.ALERT_USER_LOGIN || '').trim(),
+  unknownToLead: bool(process.env.UNKNOWN_TO_LEAD, true),
+  leadTeamId: int(process.env.LEAD_TEAM_ID, 0) || null,
+  leadTeam: (process.env.LEAD_TEAM || '').trim(),
+  leadStage: (process.env.LEAD_STAGE || 'Interesadas Y Requieren Asist.').trim(),
+  leadTag: (process.env.LEAD_TAG || 'WhatsApp').trim(),
+  leadClosedStages: (process.env.LEAD_CLOSED_STAGES || 'Cancelado,Perdido').split(',').map((s) => s.trim()).filter(Boolean),
+  // Quién atiende (responsable de leads; se le avisa de tickets y leads nuevos) y quiénes
+  // solo siguen la mensajería. ALERT_USER_LOGIN queda como seguidor, por compatibilidad.
+  responsibleLogin: (process.env.RESPONSIBLE_LOGIN || process.env.ODOO_LOGIN || '').trim(),
+  followerLogins: [...new Set(
+    `${process.env.FOLLOWER_LOGINS || ''},${process.env.ALERT_USER_LOGIN || ''}`.split(',').map((s) => s.trim()).filter(Boolean),
+  )],
   stageName: process.env.STAGE_NAME || 'Suscripción sin Pago',
   alertTag: process.env.ALERT_TAG || 'Aviso lead enviado',
   alertIntervalMin: int(process.env.ALERT_INTERVAL_MIN, 30),
@@ -70,14 +83,17 @@ async function conectarOdoo() {
   return odoo;
 }
 
-async function responsableDeLeads(odoo) {
-  if (!cfg.alertUserLogin) {
-    console.log('ℹ️  Sin ALERT_USER_LOGIN: no se avisan leads.');
-    return null;
+// Responsable y seguidores -> { responsable, responsableUid, seguidores } (partners/usuario).
+async function configurarAvisos(odoo) {
+  const responsableUid = await odoo.usuarioId(cfg.responsibleLogin);
+  const responsable = await odoo.partnerDeUsuario(cfg.responsibleLogin);
+  if (cfg.responsibleLogin && !responsable) console.log(`⚠️  RESPONSIBLE_LOGIN=${cfg.responsibleLogin} no es un usuario de Odoo.`);
+  const seguidores = (await odoo.partnersDeUsuarios(cfg.followerLogins)).filter((p) => p !== responsable);
+  if (seguidores.length < cfg.followerLogins.filter((l) => l !== cfg.responsibleLogin).length) {
+    console.log(`⚠️  Algún login de FOLLOWER_LOGINS no es un usuario de Odoo: ${cfg.followerLogins.join(', ')}.`);
   }
-  const pid = await odoo.partnerDeUsuario(cfg.alertUserLogin);
-  if (!pid) console.log(`⚠️  ALERT_USER_LOGIN=${cfg.alertUserLogin} no es un usuario de Odoo: no se avisan leads.`);
-  return pid;
+  console.log(`👤 Responsable: ${cfg.responsibleLogin || '(nadie)'} · 👀 Seguidores: ${cfg.followerLogins.filter((l) => l !== cfg.responsibleLogin).join(', ') || '(nadie)'}`);
+  return { responsable, responsableUid, seguidores };
 }
 
 async function equipoDeSoporte(odoo) {
@@ -89,6 +105,18 @@ async function equipoDeSoporte(odoo) {
   const id = await odoo.teamIdByName(cfg.helpdeskTeam);
   if (!id) console.log(`⚠️  Equipo "${cfg.helpdeskTeam}" no encontrado: tickets sin equipo.`);
   return id;
+}
+
+// Dónde quedan los leads de números que no están en Contactos (null = desactivado).
+async function configurarLeads(odoo, aviso) {
+  if (!cfg.unknownToLead) return null;
+  const teamId = cfg.leadTeamId || (cfg.leadTeam ? await odoo.crmTeamId(cfg.leadTeam) : null);
+  if (cfg.leadTeam && !teamId) console.log(`⚠️  No existe el equipo de ventas «${cfg.leadTeam}»: los leads quedan sin equipo.`);
+  const stageId = cfg.leadStage ? await odoo.crmStageId(cfg.leadStage) : null;
+  if (cfg.leadStage && !stageId) console.log(`⚠️  No existe la etapa «${cfg.leadStage}»: los leads quedan en la primera etapa.`);
+  const tagId = cfg.leadTag ? await odoo.tagId(cfg.leadTag, !cfg.dryRun) : null;
+  console.log(`🧲 Números que no están en Contactos -> leads (${cfg.leadStage}${cfg.leadTeam ? `, ${cfg.leadTeam}` : ''}).`);
+  return { teamId, stageId, tagIds: tagId ? [tagId] : [], userId: aviso.responsableUid };
 }
 
 // Agenda de WhatsApp -> teléfonos de clientes en Odoo (una vez) y reporte CSV.
@@ -110,7 +138,7 @@ async function sincronizarDesdeWhatsApp(wa) {
 async function main() {
   if (ONCE) {
     const odoo = await conectarOdoo();
-    await avisarLeads({ cfg, odoo, alertPartnerId: await responsableDeLeads(odoo) });
+    await avisarLeads({ cfg, odoo, aviso: await configurarAvisos(odoo) });
     return;
   }
 
@@ -134,12 +162,13 @@ async function main() {
     console.log(`ℹ️  No existe la etiqueta de contacto «${cfg.noTicketTag}»: créala en Odoo para excluir contactos.`);
   }
   const directorio = cfg.matchByName ? crearDirectorio(odoo) : null;
-  wa.onMessage((m) => manejarEntrante({ cfg, odoo, teamId, directorio }, m));
+  const aviso = await configurarAvisos(odoo);
+  const lead = await configurarLeads(odoo, aviso);
+  wa.onMessage((m) => manejarEntrante({ cfg, odoo, teamId, directorio, lead, aviso }, m));
   console.log('👂 Escuchando mensajes entrantes (solo lectura)...');
 
-  const alertPartnerId = await responsableDeLeads(odoo);
-  if (alertPartnerId) {
-    const ciclo = () => avisarLeads({ cfg, odoo, alertPartnerId }).catch((e) => console.log('Aviso:', e.message));
+  if (aviso.responsable || aviso.seguidores.length) {
+    const ciclo = () => avisarLeads({ cfg, odoo, aviso }).catch((e) => console.log('Aviso:', e.message));
     await ciclo();
     setInterval(ciclo, cfg.alertIntervalMin * 60 * 1000);
   }

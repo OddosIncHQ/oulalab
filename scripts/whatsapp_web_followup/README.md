@@ -6,12 +6,16 @@ Servicio Node que lee el WhatsApp de la empresa y lo lleva a Odoo:
    crea un ticket de Soporte, o se agrega al ticket de WhatsApp **abierto** de esa
    persona. Si su último ticket está cerrado, el mensaje abre uno nuevo.
 2. **Aviso de leads.** Cada lead nuevo en la etapa CRM "Suscripción sin Pago" se avisa
-   al responsable con una nota en el lead que lo menciona (le llega por correo o a su
-   bandeja de Odoo, según su preferencia).
+   al responsable y a los seguidores con una nota en el lead que los menciona (les llega
+   por correo o a su bandeja de Odoo, según su preferencia); los seguidores quedan
+   siguiendo el lead.
 3. **Teléfonos desde la agenda de WhatsApp.** Si quien escribe no tiene su número en
    Odoo, pero en el WhatsApp de la empresa está guardada con el mismo nombre que tiene en
    Contactos, se usa esa clienta y se le agrega el número. Para toda la agenda de una vez:
    `--sync-phones` (ver abajo).
+4. **Leads desde WhatsApp.** Un número que no está en Contactos (ni se identifica por la
+   agenda) se convierte en una oportunidad del CRM, con una nota que avisa al
+   responsable. Ver "Números que no están en Contactos → leads".
 
 **No envía nada por WhatsApp.** No tiene código para enviar mensajes ni para marcarlos
 como leídos.
@@ -27,10 +31,10 @@ como leídos.
 4. Si ella responde ese correo, su respuesta vuelve al ticket, siempre que Odoo esté
    leyendo el correo del alias del equipo (ver "Requisitos en Odoo").
 
-Los mensajes de números que no están en Contactos se ignoran (con
-`TICKET_ONLY_KNOWN_CONTACTS=true`): se atienden desde el teléfono. Si el contacto no tiene
-correo, o se identificó por su nombre guardado, el ticket queda con una nota interna que
-lo dice.
+Los mensajes de números que no están en Contactos van al CRM como leads (abajo); con
+`UNKNOWN_TO_LEAD=false` y `TICKET_ONLY_KNOWN_CONTACTS=true` se ignoran y se atienden desde
+el teléfono. Si el contacto no tiene correo, o se identificó por su nombre guardado, el
+ticket queda con una nota interna que lo dice.
 
 ## ⚠️ Riesgo
 
@@ -51,7 +55,11 @@ automáticos y reportes de usuarios, pero no es cero. Mantén `DRY_RUN=true` has
   la clienta por correo.
 - **Contactos con teléfono y correo.** El teléfono se compara por `phone_sanitized`
   (formato internacional), así que da lo mismo si está guardado con espacios.
-- **Usuario de los avisos de leads:** `ALERT_USER_LOGIN`.
+- **Quién atiende y quién sigue:** `RESPONSIBLE_LOGIN` (por defecto, el usuario de
+  `ODOO_LOGIN`) atiende tickets y leads; `FOLLOWER_LOGINS` siguen la mensajería. Para que
+  los tickets se asignen solo al responsable, deja solo a esa persona como miembro de los
+  equipos de Soporte; los seguidores conviene que sigan esos equipos (subtipo "Ticket
+  creado") para quedar siguiendo cada ticket nuevo.
 
 ## Servidor
 
@@ -71,7 +79,7 @@ git clone https://github.com/OddosIncHQ/oulalab.git
 cd oulalab/scripts/whatsapp_web_followup
 npm install
 cp .env.example .env
-nano .env   # ODOO_*, HELPDESK_TEAM_ID, ALERT_USER_LOGIN
+nano .env   # ODOO_*, HELPDESK_TEAM_ID, RESPONSIBLE_LOGIN, FOLLOWER_LOGINS
 ```
 
 ## Vincular WhatsApp (una vez)
@@ -120,6 +128,26 @@ Solo el aviso de leads (para cron, sin abrir WhatsApp): `npm run alert`.
 Cada mensaje filtrado queda en el log (`pm2 logs wa-odoo`) con 💬, 🚫 o 🏷️, para revisar
 qué se está dejando fuera. Se desactivan con `FILTER_COURTESY=false`,
 `SKIP_INTERNAL_USERS=false` o cambiando `NO_TICKET_TAG`.
+
+## Números que no están en Contactos → leads
+
+- **Lead nuevo:** una oportunidad "WhatsApp: <nombre>" con el teléfono, el nombre y el
+  mensaje, en la etapa `LEAD_STAGE` (Interesadas Y Requieren Asist.), con la etiqueta
+  `LEAD_TAG` (WhatsApp), a cargo de `RESPONSIBLE_LOGIN` y con `FOLLOWER_LOGINS` como
+  seguidores; equipo de ventas opcional (`LEAD_TEAM`). Una nota interna les avisa a todos
+  (a su bandeja de Odoo o por correo, según su preferencia). El nombre es el guardado en
+  la agenda del teléfono de la empresa o, si no está guardado, el de su perfil de
+  WhatsApp.
+- **Lead abierto:** si ya hay un lead activo con ese teléfono (no ganado, en una etapa
+  no plegada y que no sea `LEAD_CLOSED_STAGES`: Cancelado, Perdido), cada mensaje nuevo
+  se agrega a ese lead como nota, también con aviso.
+- **Cortesía:** un "hola" o un "gracias" suelto no crea lead (sí se agrega a un lead
+  abierto); los stickers nunca.
+- Si el nombre guardado se parece a una clienta de Contactos, la nota la sugiere para
+  que el equipo le agregue el teléfono a su ficha.
+- Al prospecto no le llega nada: no tiene correo y el puente no envía por WhatsApp. Se
+  le responde desde el teléfono de la empresa.
+- Se desactiva con `UNKNOWN_TO_LEAD=false`. En `DRY_RUN` solo se anota en el log.
 
 ## Teléfonos desde la agenda de WhatsApp
 

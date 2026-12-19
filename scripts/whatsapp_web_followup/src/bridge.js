@@ -3,7 +3,12 @@
 
 import {
   tituloTicket, cuerpoTicket, notaAvisoLead, notaSinCorreo, notaIdentificadoPorNombre, notaPosiblesClientes,
+  tituloLead, notaNuevoProspecto, notaTicketNuevo,
 } from './messages.js';
+
+// A quién avisar. aviso = { responsable: partnerId|null, seguidores: [partnerId] }.
+const avisados = (aviso) => [...new Set([aviso && aviso.responsable, ...((aviso && aviso.seguidores) || [])].filter(Boolean))];
+const seguidoresDe = (aviso) => ((aviso && aviso.seguidores) || []).filter(Boolean);
 import { buscarPorNombre, planTelefonos, prepararDirectorio, tieneTelefono } from './nombres.js';
 import { clasificarMensaje } from './filtro.js';
 
@@ -37,8 +42,8 @@ export function crearDirectorio(odoo, { ttlMin = 60, log = console.log } = {}) {
 //   - Si no: se crea un ticket nuevo, con una nota interna cuando hay algo que revisar
 //     (identificado por nombre, sin correo al que responder, posibles clientes).
 export async function manejarEntrante(
-  { cfg, odoo, teamId, directorio = null, log = console.log },
-  { fromNumber, body, type, contactName = null },
+  { cfg, odoo, teamId, directorio = null, lead = null, aviso = null, log = console.log },
+  { fromNumber, body, type, contactName = null, profileName = null },
 ) {
   let partner = await odoo.partnerByPhone(fromNumber);
   let porNombre = null; // { completado } cuando se identificó por el nombre guardado
@@ -67,6 +72,9 @@ export async function manejarEntrante(
   if (partner && cfg.noTicketTagId && (partner.category_id || []).includes(cfg.noTicketTagId)) {
     log(`🏷️  Mensaje de +${fromNumber} (${partner.name}): contacto con la etiqueta «${cfg.noTicketTag}», sin ticket.`);
     return { accion: 'etiqueta' };
+  }
+  if (!partner && cfg.unknownToLead && lead) {
+    return manejarProspecto({ cfg, odoo, lead, aviso, log }, { fromNumber, body, type, contactName, profileName }, sugeridos);
   }
   if (!partner && cfg.onlyKnown) {
     const pista = sugeridos.length ? ` Posible cliente: ${sugeridos.map((p) => `${p.name} (#${p.id})`).join(', ')}.` : '';
@@ -104,13 +112,68 @@ export async function manejarEntrante(
   });
   const ticketId = Array.isArray(res) ? res[0] : res;
 
+  // Los seguidores (p. ej. por seguir al equipo de Soporte) ya reciben el aviso de Odoo;
+  // la nota menciona al responsable, que es quien atiende y no lo recibiría si el puente
+  // entra a Odoo con su propio usuario.
+  const seguidores = seguidoresDe(aviso);
+  if (seguidores.length) await odoo.seguir('helpdesk.ticket', ticketId, seguidores);
+  const responsable = aviso && aviso.responsable ? [aviso.responsable] : [];
   const nota = [];
   if (porNombre) nota.push(notaIdentificadoPorNombre(contactName, fromNumber, porNombre.completado));
   if (!partner && sugeridos.length) nota.push(notaPosiblesClientes(contactName, sugeridos));
   if (!partner || !partner.email) nota.push(notaSinCorreo(!!partner));
-  if (nota.length) await odoo.postNotaInterna(ticketId, nota.join(''));
+  if (responsable.length) nota.unshift(notaTicketNuevo());
+  if (nota.length) await odoo.postNotaInterna(ticketId, nota.join(''), responsable);
   log(`🎫 Ticket #${ticketId} creado (${quien}).`);
   return { accion: 'creado', ticketId };
+}
+
+// Número que no está en Contactos -> lead en el CRM (prospecto).
+//   - Si ya hay un lead abierto con ese teléfono, el mensaje se agrega como nota.
+//   - Si no, se crea una oportunidad (equipo, etapa, responsable y etiqueta de lead) con
+//     el mensaje, y una nota que avisa al responsable.
+//   - La cortesía ("hola", "gracias") no crea lead; los stickers nunca se agregan.
+// Al prospecto no le llega nada: no tiene correo y el puente no envía por WhatsApp.
+async function manejarProspecto({ cfg, odoo, lead, aviso, log }, { fromNumber, body, type, contactName, profileName }, sugeridos) {
+  const nombre = contactName || profileName || null;
+  const quien = nombre ? `${nombre} (+${fromNumber})` : `+${fromNumber}`;
+  const clase = cfg.filterCourtesy === false ? null : clasificarMensaje(body, type);
+  const abierto = await odoo.leadAbiertoPorTelefono(fromNumber, cfg.leadClosedStages || []);
+
+  if (clase === 'sticker' || (clase === 'cortesia' && !abierto)) {
+    log(`💬 Mensaje de cortesía de ${quien} (no está en Contactos): sin lead.`);
+    return { accion: 'cortesia' };
+  }
+  const html = cuerpoTicket(body, fromNumber, type);
+  const avisar = avisados(aviso);
+  if (abierto) {
+    if (cfg.dryRun) {
+      log(`[DRY_RUN] Se agregaría al lead #${abierto} (${quien}).`);
+      return { accion: 'agregar_lead', leadId: abierto };
+    }
+    await odoo.notaEnLead(abierto, html, avisar);
+    log(`➕ Agregado al lead #${abierto} (${quien}).`);
+    return { accion: 'lead_agregado', leadId: abierto };
+  }
+  if (cfg.dryRun) {
+    log(`[DRY_RUN] Se crearía un lead para ${quien}.`);
+    return { accion: 'crear_lead' };
+  }
+  const leadId = await odoo.crearLead({
+    name: tituloLead(nombre || `+${fromNumber}`),
+    contactName: nombre,
+    phone: `+${fromNumber}`,
+    teamId: lead.teamId,
+    stageId: lead.stageId,
+    userId: lead.userId,
+    tagIds: lead.tagIds,
+    description: html,
+  });
+  const seguidores = seguidoresDe(aviso);
+  if (seguidores.length) await odoo.seguir('crm.lead', leadId, seguidores);
+  await odoo.notaEnLead(leadId, notaNuevoProspecto(fromNumber, sugeridos), avisar);
+  log(`🧲 Lead #${leadId} creado (${quien}).`);
+  return { accion: 'lead_creado', leadId };
 }
 
 // Contactos guardados en WhatsApp -> teléfonos en Odoo.
@@ -141,10 +204,12 @@ export async function sincronizarTelefonos({ cfg, odoo, contactos, partners, inc
   return { filas, resumen, aplicadas, pendientes: cfg.dryRun ? aplicar.length : aplicar.length - aplicadas };
 }
 
-// Leads nuevos de la etapa -> nota en cada lead que menciona al responsable.
-// Cada lead se avisa una sola vez (etiqueta cfg.alertTag).
-export async function avisarLeads({ cfg, odoo, alertPartnerId, log = console.log }) {
-  if (!alertPartnerId) return { avisados: 0 };
+// Leads nuevos de la etapa -> nota en cada lead que menciona al responsable y a los
+// seguidores, que además quedan siguiendo el lead. Cada lead se avisa una sola vez
+// (etiqueta cfg.alertTag).
+export async function avisarLeads({ cfg, odoo, aviso, log = console.log }) {
+  const avisar = avisados(aviso);
+  if (!avisar.length) return { avisados: 0 };
   const tagId = await odoo.tagId(cfg.alertTag, !cfg.dryRun);
   const leads = await odoo.leadsNuevosSinAvisar(cfg.stageName, tagId, 100, cfg.alertSinceDays);
   if (!leads.length) return { avisados: 0 };
@@ -153,7 +218,9 @@ export async function avisarLeads({ cfg, odoo, alertPartnerId, log = console.log
     return { avisados: 0, pendientes: leads.length };
   }
   for (const lead of leads) {
-    await odoo.avisarEnLead(lead.id, alertPartnerId, notaAvisoLead(cfg.stageName));
+    const seguidores = seguidoresDe(aviso);
+    if (seguidores.length) await odoo.seguir('crm.lead', lead.id, seguidores);
+    await odoo.avisarEnLead(lead.id, avisar, notaAvisoLead(cfg.stageName));
   }
   await odoo.marcarAvisado(leads.map((l) => l.id), tagId);
   log(`🔔 Avisados ${leads.length} lead/s nuevo/s en Odoo.`);

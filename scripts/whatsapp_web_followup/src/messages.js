@@ -8,6 +8,28 @@ export function notaAvisoLead(stageName) {
   );
 }
 
+// Primera línea de la nota de un ticket nuevo (avisa al responsable).
+export function notaTicketNuevo() {
+  return '<p>📥 Ticket nuevo desde WhatsApp.</p>';
+}
+
+// Nombre del lead creado a partir del mensaje de alguien que no está en Contactos.
+export function tituloLead(nombre) {
+  return `WhatsApp: ${nombre}`;
+}
+
+// Nota del lead nuevo: quién escribió y, si el nombre guardado se parece a una clienta, cuál.
+export function notaNuevoProspecto(fromNumber, sugeridos = []) {
+  let html =
+    `<p>📲 Nuevo contacto por WhatsApp (+${escapeHtml(fromNumber)}). No está en Contactos: ` +
+    'respóndele desde el teléfono de la empresa.</p>';
+  if (sugeridos.length) {
+    const lista = sugeridos.map((p) => `${escapeHtml(p.name)} (#${p.id})`).join(', ');
+    html += `<p>🔎 Por el nombre guardado podría ser: ${lista}. Si es ella, agrega este teléfono a su contacto.</p>`;
+  }
+  return html;
+}
+
 // Nombre del ticket de Soporte creado a partir de un mensaje entrante.
 export function tituloTicket(nombre) {
   return `WhatsApp: ${nombre || 'Cliente'}`;

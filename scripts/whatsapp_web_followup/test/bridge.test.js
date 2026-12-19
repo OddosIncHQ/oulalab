@@ -10,9 +10,10 @@ import { prepararDirectorio } from '../src/nombres.js';
 
 const ESCRITURAS = new Set([
   'createTicket', 'postMensajeCliente', 'postNotaInterna', 'avisarEnLead', 'marcarAvisado', 'setTelefonoSiVacio',
+  'crearLead', 'notaEnLead', 'seguir',
 ]);
 
-function odooFalso({ partner = null, abierto = null, leads = [], partners = [], telefonoVacio = true } = {}) {
+function odooFalso({ partner = null, abierto = null, leads = [], partners = [], telefonoVacio = true, leadAbierto = null } = {}) {
   const llamadas = [];
   const reg = (...a) => llamadas.push(a);
   return {
@@ -22,13 +23,17 @@ function odooFalso({ partner = null, abierto = null, leads = [], partners = [], 
     async ticketAbiertoDeCliente(id) { reg('ticketAbiertoDeCliente', id); return abierto; },
     async createTicket(v) { reg('createTicket', v); return [501]; },
     async postMensajeCliente(t, p, b) { reg('postMensajeCliente', t, p, b); },
-    async postNotaInterna(t, b) { reg('postNotaInterna', t, b); },
+    async postNotaInterna(t, b, pids = []) { reg('postNotaInterna', t, b, pids); },
     async tagId(n, crear) { reg('tagId', n, crear); return crear ? 7 : null; },
     async leadsNuevosSinAvisar(s, t, l, d) { reg('leadsNuevosSinAvisar', s, t, l, d); return leads; },
     async avisarEnLead(id, p, b) { reg('avisarEnLead', id, p, b); },
     async marcarAvisado(ids, t) { reg('marcarAvisado', ids, t); },
     async setTelefonoSiVacio(id, phone) { reg('setTelefonoSiVacio', id, phone); return telefonoVacio; },
     async partnersIndividuos() { reg('partnersIndividuos'); return partners; },
+    async leadAbiertoPorTelefono(d, cerradas) { reg('leadAbiertoPorTelefono', d, cerradas); return leadAbierto; },
+    async crearLead(vals) { reg('crearLead', vals); return 501; },
+    async notaEnLead(id, body, pids) { reg('notaEnLead', id, body, pids); },
+    async seguir(model, id, pids) { reg('seguir', model, id, pids); },
   };
 }
 
@@ -107,17 +112,19 @@ test('sin exigir contacto: ticket sin cliente y con nota de remitente no registr
 
 test('aviso de leads: sin responsable no hace nada', async () => {
   const odoo = odooFalso({ leads: [{ id: 1 }] });
-  const r = await avisarLeads({ cfg: cfg(), odoo, alertPartnerId: null, log });
+  const r = await avisarLeads({ cfg: cfg(), odoo, aviso: { responsable: null, seguidores: [] }, log });
   assert.equal(r.avisados, 0);
   assert.deepEqual(odoo.llamadas, []);
 });
 
 test('aviso de leads: una nota por lead y etiqueta de ya avisado', async () => {
   const odoo = odooFalso({ leads: [{ id: 1 }, { id: 2 }] });
-  const r = await avisarLeads({ cfg: cfg(), odoo, alertPartnerId: 9, log });
+  const r = await avisarLeads({ cfg: cfg(), odoo, aviso: { responsable: 9, seguidores: [12] }, log });
   assert.equal(r.avisados, 2);
-  assert.deepEqual(odoo.escrituras().map((c) => c.slice(0, 3)), [
-    ['avisarEnLead', 1, 9], ['avisarEnLead', 2, 9], ['marcarAvisado', [1, 2], 7],
+  assert.deepEqual(odoo.escrituras().map((c) => c.slice(0, 4)), [
+    ['seguir', 'crm.lead', 1, [12]], ['avisarEnLead', 1, [9, 12], odoo.escrituras()[1][3]],
+    ['seguir', 'crm.lead', 2, [12]], ['avisarEnLead', 2, [9, 12], odoo.escrituras()[3][3]],
+    ['marcarAvisado', [1, 2], 7],
   ]);
   const [, stage, , limite, dias] = odoo.llamadas.find(([n]) => n === 'leadsNuevosSinAvisar');
   assert.equal(stage, 'Suscripción sin Pago');
@@ -127,7 +134,7 @@ test('aviso de leads: una nota por lead y etiqueta de ya avisado', async () => {
 
 test('aviso de leads en DRY_RUN: no crea la etiqueta ni escribe', async () => {
   const odoo = odooFalso({ leads: [{ id: 1 }, { id: 2 }] });
-  const r = await avisarLeads({ cfg: cfg({ dryRun: true }), odoo, alertPartnerId: 9, log });
+  const r = await avisarLeads({ cfg: cfg({ dryRun: true }), odoo, aviso: { responsable: 9, seguidores: [] }, log });
   assert.equal(r.pendientes, 2);
   assert.deepEqual(odoo.llamadas.find(([n]) => n === 'tagId'), ['tagId', 'Aviso lead enviado', false]);
   assert.deepEqual(odoo.escrituras(), []);
@@ -308,4 +315,97 @@ test('contacto con la etiqueta de exclusión: sin ticket', async () => {
   const otra = odooFalso({ partner: { ...CLIENTA, category_id: [5] } });
   const r2 = await manejarEntrante({ cfg: cfg({ noTicketTagId: 9 }), odoo: otra, teamId: 2, log }, MSG);
   assert.equal(r2.accion, 'creado');
+});
+
+// ---------- Números que no están en Contactos -> leads ----------
+
+const LEAD = { teamId: null, stageId: 11, tagIds: [33], userId: 2 };
+const AVISO = { responsable: 3, seguidores: [12] };
+const cfgLead = (extra = {}) => cfg({ unknownToLead: true, leadClosedStages: ['Cancelado', 'Perdido'], ...extra });
+const DESCONOCIDO = (body, extra = {}) => ({ fromNumber: '56955554444', body, type: 'chat', ...extra });
+
+test('número desconocido con una consulta: crea un lead a cargo del responsable y con seguidores', async () => {
+  const odoo = odooFalso();
+  const r = await manejarEntrante(
+    { cfg: cfgLead(), odoo, teamId: 2, lead: LEAD, aviso: AVISO, log },
+    DESCONOCIDO('Hola, ¿cuánto cuesta el plan Premium?', { profileName: 'Vale' }),
+  );
+  assert.deepEqual(r, { accion: 'lead_creado', leadId: 501 });
+  const esc = odoo.escrituras();
+  assert.deepEqual(esc.map(([n]) => n), ['crearLead', 'seguir', 'notaEnLead']);
+  const vals = esc[0][1];
+  assert.equal(vals.name, 'WhatsApp: Vale');
+  assert.equal(vals.contactName, 'Vale');
+  assert.equal(vals.phone, '+56955554444');
+  assert.deepEqual([vals.teamId, vals.stageId, vals.userId, vals.tagIds], [null, 11, 2, [33]]);
+  assert.match(vals.description, /cuánto cuesta el plan Premium/);
+  assert.deepEqual(esc[1].slice(1), ['crm.lead', 501, [12]]);
+  assert.equal(esc[2][1], 501);
+  assert.match(esc[2][2], /No está en Contactos/);
+  assert.deepEqual(esc[2][3], [3, 12]);
+  assert.deepEqual(odoo.llamadas.find(([n]) => n === 'leadAbiertoPorTelefono').slice(1), ['56955554444', ['Cancelado', 'Perdido']]);
+});
+
+test('el nombre guardado en la agenda va antes que el de perfil; sin nombres, el número', async () => {
+  const odoo = odooFalso();
+  await manejarEntrante({ cfg: cfgLead(), odoo, teamId: 2, lead: LEAD, aviso: AVISO, log },
+    DESCONOCIDO('quiero info', { contactName: 'Vale Rojas (feria)', profileName: 'Vale' }));
+  assert.equal(odoo.escrituras()[0][1].name, 'WhatsApp: Vale Rojas (feria)');
+  const odoo2 = odooFalso();
+  await manejarEntrante({ cfg: cfgLead(), odoo: odoo2, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('quiero info'));
+  assert.equal(odoo2.escrituras()[0][1].name, 'WhatsApp: +56955554444');
+  assert.equal(odoo2.escrituras()[0][1].contactName, null);
+});
+
+test('número desconocido con lead abierto: el mensaje se agrega a ese lead', async () => {
+  const odoo = odooFalso({ leadAbierto: 77 });
+  const r = await manejarEntrante({ cfg: cfgLead(), odoo, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('¿Despachan a Viña?'));
+  assert.deepEqual(r, { accion: 'lead_agregado', leadId: 77 });
+  const esc = odoo.escrituras();
+  assert.deepEqual(esc.map(([n, id]) => [n, id]), [['notaEnLead', 77]]);
+  assert.match(esc[0][2], /Despachan a Viña/);
+  assert.deepEqual(esc[0][3], [3, 12]);
+});
+
+test('cortesía de un número desconocido: sin lead; con lead abierto se agrega; el sticker nunca', async () => {
+  const sin = odooFalso();
+  assert.equal((await manejarEntrante({ cfg: cfgLead(), odoo: sin, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('Hola!'))).accion, 'cortesia');
+  assert.deepEqual(sin.escrituras(), []);
+  const con = odooFalso({ leadAbierto: 77 });
+  assert.equal((await manejarEntrante({ cfg: cfgLead(), odoo: con, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('gracias'))).accion, 'lead_agregado');
+  const sticker = odooFalso({ leadAbierto: 77 });
+  const r = await manejarEntrante({ cfg: cfgLead(), odoo: sticker, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('', { type: 'sticker' }));
+  assert.equal(r.accion, 'cortesia');
+  assert.deepEqual(sticker.escrituras(), []);
+});
+
+test('posible clienta por el nombre guardado: el lead se crea y la nota la sugiere', async () => {
+  const odoo = odooFalso();
+  await manejarEntrante({ cfg: cfgLead(), odoo, teamId: 2, lead: LEAD, aviso: AVISO, directorio, log },
+    DESCONOCIDO('necesito cambiar la talla', { contactName: 'Camila Torres' }));
+  const esc = odoo.escrituras();
+  assert.deepEqual(esc.map(([n]) => n), ['crearLead', 'seguir', 'notaEnLead']);
+  assert.match(esc[2][2], /podría ser: Camila Andrea Torres Pérez \(#1\)/);
+});
+
+test('leads en DRY_RUN o con UNKNOWN_TO_LEAD apagado: no escribe nada', async () => {
+  const seco = odooFalso();
+  const r = await manejarEntrante({ cfg: cfgLead({ dryRun: true }), odoo: seco, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('quiero info'));
+  assert.equal(r.accion, 'crear_lead');
+  assert.deepEqual(seco.escrituras(), []);
+  const off = odooFalso();
+  const r2 = await manejarEntrante({ cfg: cfgLead({ unknownToLead: false }), odoo: off, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('quiero info'));
+  assert.equal(r2.accion, 'omitido');
+  assert.deepEqual(off.escrituras(), []);
+});
+
+test('ticket nuevo con responsable y seguidores: los deja siguiendo y avisa al responsable', async () => {
+  const odoo = odooFalso({ partner: { id: 40, name: 'Clienta Uno', email: 'c1@example.com', partner_share: true } });
+  await manejarEntrante({ cfg: cfg(), odoo, teamId: 2, aviso: { responsable: 3, seguidores: [12] }, log }, MSG);
+  const esc = odoo.escrituras();
+  assert.deepEqual(esc.map(([n]) => n), ['createTicket', 'seguir', 'postNotaInterna']);
+  assert.deepEqual(esc[1].slice(1, 2), ['helpdesk.ticket']);
+  assert.deepEqual(esc[1][3], [12]);
+  assert.match(esc[2][2], /Ticket nuevo desde WhatsApp/);
+  assert.deepEqual(esc[2][3], [3]);
 });
