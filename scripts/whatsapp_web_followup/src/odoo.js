@@ -79,12 +79,29 @@ export class Odoo {
     return u.length && u[0].partner_id ? u[0].partner_id[0] : null;
   }
 
-  // Nota interna en el lead que menciona al responsable: Odoo se la notifica por correo
-  // o en su bandeja, según la preferencia de su usuario. Al lead no le llega nada.
-  avisarEnLead(leadId, partnerId, body) {
+  // Partners de varios usuarios (por login), en el mismo orden; omite los que no existen.
+  async partnersDeUsuarios(logins) {
+    const out = [];
+    for (const login of logins) {
+      const pid = await this.partnerDeUsuario(login);
+      if (pid) out.push(pid);
+    }
+    return out;
+  }
+
+  // Nota interna en el lead que menciona a partnerIds: Odoo se la notifica por correo o en
+  // su bandeja, según la preferencia de cada usuario (también al usuario del puente, que
+  // por defecto no recibe avisos de lo que él mismo publica). Al lead no le llega nada.
+  avisarEnLead(leadId, partnerIds, body) {
     return this.execute('crm.lead', 'message_post', [[leadId]], {
-      body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_note', partner_ids: [partnerId],
+      body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_note',
+      partner_ids: partnerIds, notify_author_mention: true,
     });
+  }
+
+  // Deja a partnerIds como seguidores del registro (no duplica a quien ya sigue).
+  seguir(model, id, partnerIds) {
+    return this.execute(model, 'message_subscribe', [[id]], { partner_ids: partnerIds });
   }
 
   // ---------- Prospectos: números que no están en Contactos -> CRM ----------
@@ -138,7 +155,8 @@ export class Odoo {
   // Nota interna en el lead; menciona a partnerIds (Odoo les avisa según su preferencia).
   notaEnLead(leadId, body, partnerIds = []) {
     return this.execute('crm.lead', 'message_post', [[leadId]], {
-      body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_note', partner_ids: partnerIds,
+      body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_note',
+      partner_ids: partnerIds, notify_author_mention: true,
     });
   }
 
@@ -230,10 +248,11 @@ export class Odoo {
     });
   }
 
-  // Nota interna en el ticket (solo la ve el equipo).
-  postNotaInterna(ticketId, body) {
+  // Nota interna en el ticket (solo la ve el equipo); menciona a partnerIds.
+  postNotaInterna(ticketId, body, partnerIds = []) {
     return this.execute('helpdesk.ticket', 'message_post', [[ticketId]], {
       body, body_is_html: true, message_type: 'comment', subtype_xmlid: 'mail.mt_note',
+      partner_ids: partnerIds, notify_author_mention: true,
     });
   }
 }

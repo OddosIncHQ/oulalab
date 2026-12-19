@@ -8,6 +8,11 @@ export function notaAvisoLead(stageName) {
   );
 }
 
+// Primera línea de la nota de un ticket nuevo (avisa al responsable).
+export function notaTicketNuevo() {
+  return '<p>📥 Ticket nuevo desde WhatsApp.</p>';
+}
+
 // Nombre del lead creado a partir del mensaje de alguien que no está en Contactos.
 export function tituloLead(nombre) {
   return `WhatsApp: ${nombre}`;
