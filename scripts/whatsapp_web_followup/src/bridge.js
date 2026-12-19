@@ -36,7 +36,8 @@ export function crearDirectorio(odoo, { ttlMin = 60, log = console.log } = {}) {
 //     empresa está guardado con un nombre que calza EXACTO con un solo cliente, se usa ese
 //     cliente y, si no tenía teléfono, se le agrega este número.
 //   - No abren ticket: mensajes del equipo (usuarios internos de Odoo), contactos con la
-//     etiqueta cfg.noTicketTag, y mensajes de cortesía o stickers (ver filtro.js).
+//     etiqueta cfg.noTicketTag, y mensajes de cortesía (un saludo suelto incluido) o
+//     stickers (ver filtro.js).
 //   - Contacto con un ticket de WhatsApp abierto: el mensaje se agrega a ese ticket
 //     (también un "gracias"; los stickers no).
 //   - Si no: se crea un ticket nuevo, con una nota interna cuando hay algo que revisar
@@ -85,8 +86,9 @@ export async function manejarEntrante(
   const quien = partner ? partner.name : `+${fromNumber}`;
   const clase = cfg.filterCourtesy === false ? null : clasificarMensaje(body, type);
   const abierto = partner ? await odoo.ticketAbiertoDeCliente(partner.id) : null;
+  const cortesia = clase === 'cortesia' || clase === 'saludo';
 
-  if (clase === 'sticker' || (clase === 'cortesia' && !abierto)) {
+  if (clase === 'sticker' || (cortesia && !abierto)) {
     log(`💬 Mensaje de cortesía de ${quien}: sin ticket.`);
     return { accion: 'cortesia' };
   }
@@ -132,15 +134,19 @@ export async function manejarEntrante(
 //   - Si ya hay un lead abierto con ese teléfono, el mensaje se agrega como nota.
 //   - Si no, se crea una oportunidad (equipo, etapa, responsable y etiqueta de lead) con
 //     el mensaje, y una nota que avisa al responsable.
-//   - La cortesía ("hola", "gracias") no crea lead; los stickers nunca se agregan.
+//   - Un saludo suelto ("Hola", "Buenas tardes") SÍ crea lead: así suele empezar una
+//     consulta, y la persona puede quedar esperando respuesta (cfg.greetingToLead).
+//   - Un "gracias", un "ok" o una despedida sueltos no crean lead (sí se agregan a uno
+//     abierto); los stickers nunca se agregan.
 // Al prospecto no le llega nada: no tiene correo y el puente no envía por WhatsApp.
 async function manejarProspecto({ cfg, odoo, lead, aviso, log }, { fromNumber, body, type, contactName, profileName }, sugeridos) {
   const nombre = contactName || profileName || null;
   const quien = nombre ? `${nombre} (+${fromNumber})` : `+${fromNumber}`;
   const clase = cfg.filterCourtesy === false ? null : clasificarMensaje(body, type);
   const abierto = await odoo.leadAbiertoPorTelefono(fromNumber, cfg.leadClosedStages || []);
+  const cortesia = clase === 'cortesia' || (clase === 'saludo' && cfg.greetingToLead === false);
 
-  if (clase === 'sticker' || (clase === 'cortesia' && !abierto)) {
+  if (clase === 'sticker' || (cortesia && !abierto)) {
     log(`💬 Mensaje de cortesía de ${quien} (no está en Contactos): sin lead.`);
     return { accion: 'cortesia' };
   }

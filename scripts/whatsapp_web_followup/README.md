@@ -119,6 +119,8 @@ Solo el aviso de leads (para cron, sin abrir WhatsApp): `npm run alert`.
   igual a ese ticket (p. ej. el "gracias" final); si no, no se crea uno nuevo. Si un
   agradecimiento trae una pregunta o un problema ("gracias, pero no me llegó") sí abre
   ticket. Solo se evalúa texto: fotos, audios, documentos y ubicaciones siempre pasan.
+  Esto vale para clientas registradas: con un número nuevo, un saludo sí crea lead (ver
+  la sección siguiente).
 - **Stickers:** nunca abren ticket ni se agregan.
 - **Equipo:** mensajes de personas con usuario interno en Odoo.
 - **Contactos excluidos:** los que tienen la etiqueta de contacto `Sin tickets WhatsApp`
@@ -141,8 +143,11 @@ qué se está dejando fuera. Se desactivan con `FILTER_COURTESY=false`,
 - **Lead abierto:** si ya hay un lead activo con ese teléfono (no ganado, en una etapa
   no plegada y que no sea `LEAD_CLOSED_STAGES`: Cancelado, Perdido), cada mensaje nuevo
   se agrega a ese lead como nota, también con aviso.
-- **Cortesía:** un "hola" o un "gracias" suelto no crea lead (sí se agrega a un lead
-  abierto); los stickers nunca.
+- **Saludo:** un "Hola" o un "Buenas tardes" suelto **sí** crea lead, porque así suele
+  empezar una consulta y la persona puede quedar esperando respuesta. Con
+  `GREETING_TO_LEAD=false` cuenta como cortesía.
+- **Cortesía:** un "gracias", un "ok" o una despedida sueltos no crean lead (sí se
+  agregan a un lead abierto); los stickers nunca.
 - Si el nombre guardado se parece a una clienta de Contactos, la nota la sugiere para
   que el equipo le agregue el teléfono a su ficha.
 - Al prospecto no le llega nada: no tiene correo y el puente no envía por WhatsApp. Se
