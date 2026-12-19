@@ -10,12 +10,21 @@ test('normaliza tildes, signos, emojis y letras repetidas', () => {
   assert.equal(normalizarTexto('Graciassss'), 'gracias');
 });
 
-test('cortesía: saludos, gracias, asentimientos, risas y emojis', () => {
+test('saludo: solo saludar, sin agradecer, asentir ni despedirse', () => {
   for (const t of [
-    'Hola', 'hola!!', 'Holaaa buenas tardes', 'Buenos días', 'Muchas gracias!!! 😊', 'mil gracias',
-    'ok', 'Okkk', 'dale, gracias', 'Listo, perfecto', 'Sí', 'no gracias', '👍', '🙏🙏', 'jajaja', 'JSJSJS',
-    'gracias por la ayuda', 'Gracias, el pedido llegó perfecto', 'Buenas noches, que estés bien',
-    'Hola, ¿cómo estás?', 'Feliz Navidad!', 'Saludos al equipo',
+    'Hola', 'hola!!', 'Holaaa buenas tardes', 'Buenos días', 'Buen día', 'Buenas', 'Holi 😊',
+    'Hola, ¿cómo estás?', 'Estimados, buenas tardes', 'Hola equipo', 'Hola, buenas, saludos',
+  ]) {
+    assert.equal(clasificarMensaje(t, 'chat'), 'saludo', t);
+  }
+});
+
+test('cortesía: gracias, asentimientos, despedidas, risas y emojis', () => {
+  for (const t of [
+    'Muchas gracias!!! 😊', 'mil gracias', 'ok', 'Okkk', 'dale, gracias', 'Listo, perfecto', 'Sí',
+    'no gracias', '👍', '🙏🙏', 'jajaja', 'JSJSJS', 'gracias por la ayuda', 'Gracias, el pedido llegó perfecto',
+    'Buenas noches, que estés bien', 'Feliz Navidad!', 'Saludos al equipo', 'Hola, gracias', 'Buen finde',
+    'Buena', 'Chao', 'Hola, feliz año nuevo',
   ]) {
     assert.equal(clasificarMensaje(t, 'chat'), 'cortesia', t);
   }

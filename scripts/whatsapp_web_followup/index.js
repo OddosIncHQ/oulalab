@@ -58,6 +58,8 @@ const cfg = {
   noTicketTag: (process.env.NO_TICKET_TAG || 'Sin tickets WhatsApp').trim(),
   noTicketTagId: null,
   unknownToLead: bool(process.env.UNKNOWN_TO_LEAD, true),
+  // Un "Hola" suelto de un número nuevo crea lead (false: cuenta como cortesía).
+  greetingToLead: bool(process.env.GREETING_TO_LEAD, true),
   leadTeamId: int(process.env.LEAD_TEAM_ID, 0) || null,
   leadTeam: (process.env.LEAD_TEAM || '').trim(),
   leadStage: (process.env.LEAD_STAGE || 'Interesadas Y Requieren Asist.').trim(),

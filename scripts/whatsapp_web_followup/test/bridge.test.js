@@ -367,9 +367,31 @@ test('número desconocido con lead abierto: el mensaje se agrega a ese lead', as
   assert.deepEqual(esc[0][3], [3, 12]);
 });
 
+test('saludo de un número desconocido: crea el lead; con GREETING_TO_LEAD=false no', async () => {
+  const odoo = odooFalso();
+  const r = await manejarEntrante({ cfg: cfgLead(), odoo, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('Hola, buenas tardes'));
+  assert.equal(r.accion, 'lead_creado');
+  const [[, vals]] = odoo.escrituras().filter(([n]) => n === 'crearLead');
+  assert.match(vals.description, /Hola, buenas tardes/);
+
+  const apagado = odooFalso();
+  const r2 = await manejarEntrante(
+    { cfg: cfgLead({ greetingToLead: false }), odoo: apagado, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('Hola!'),
+  );
+  assert.equal(r2.accion, 'cortesia');
+  assert.deepEqual(apagado.escrituras(), []);
+});
+
+test('saludo de una clienta registrada sin ticket abierto: no abre ticket', async () => {
+  const odoo = odooFalso({ partner: CLIENTA });
+  const r = await manejarEntrante({ cfg: cfg(), odoo, teamId: 2, log }, TEXTO('Hola, buenas tardes'));
+  assert.equal(r.accion, 'cortesia');
+  assert.deepEqual(odoo.escrituras(), []);
+});
+
 test('cortesía de un número desconocido: sin lead; con lead abierto se agrega; el sticker nunca', async () => {
   const sin = odooFalso();
-  assert.equal((await manejarEntrante({ cfg: cfgLead(), odoo: sin, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('Hola!'))).accion, 'cortesia');
+  assert.equal((await manejarEntrante({ cfg: cfgLead(), odoo: sin, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('Gracias!'))).accion, 'cortesia');
   assert.deepEqual(sin.escrituras(), []);
   const con = odooFalso({ leadAbierto: 77 });
   assert.equal((await manejarEntrante({ cfg: cfgLead(), odoo: con, teamId: 2, lead: LEAD, aviso: AVISO, log }, DESCONOCIDO('gracias'))).accion, 'lead_agregado');
