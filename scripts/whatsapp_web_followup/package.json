@@ -1,6 +1,6 @@
 {
   "name": "oulalab-whatsapp-web-followup",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "private": true,
   "description": "Puente WhatsApp Web -> Odoo para OulaLab en modo solo lectura: los mensajes entrantes de clientes se convierten en tickets de Soporte las respuestas salen por correo desde Odoo y los teléfonos de la agenda de WhatsApp completan Contactos.",
   "type": "module",

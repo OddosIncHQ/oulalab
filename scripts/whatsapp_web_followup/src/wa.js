@@ -6,6 +6,7 @@
 import pkg from 'whatsapp-web.js';
 import qrcode from 'qrcode-terminal';
 import { esChatPersonal, soloDigitos, telefonoDeRemitente } from './ids.js';
+import { crearCola } from './cola.js';
 
 const { Client, LocalAuth } = pkg;
 
@@ -117,26 +118,34 @@ export class WhatsAppWeb {
   // Registra un handler para los mensajes entrantes de personas (ignora grupos,
   // estados, canales, avisos del sistema y los mensajes propios).
   // handler({ fromNumber, body, type, contactName, profileName }).
+  // Los mensajes se procesan de a uno y en el orden en que llegan (ver src/cola.js): en
+  // paralelo, dos mensajes seguidos de la misma persona creaban dos tickets o dos leads.
   onMessage(handler) {
-    this.client.on('message', async (msg) => {
-      try {
-        if (msg.fromMe) return;
-        const from = msg.from || '';
-        if (!esChatPersonal(from)) return;
-        if (TIPOS_IGNORADOS.has(msg.type)) return;
-        const fromNumber = await telefonoDeRemitente(from, (lid) => this._resolverLid(lid));
-        if (!fromNumber) {
-          console.log(`↩️  Mensaje de ${from}: no se pudo obtener el teléfono; omitido.`);
-          return;
-        }
-        const { guardado, perfil } = await this._nombres(msg, fromNumber);
-        await handler({
-          fromNumber, body: msg.body || '', type: msg.type || 'chat', contactName: guardado, profileName: perfil,
-        });
-      } catch (e) {
-        console.log('⚠️  Error procesando mensaje entrante:', e.message);
-      }
+    const encolar = crearCola();
+    this.client.on('message', (msg) => {
+      encolar(() => this._procesar(msg, handler)).catch(() => {});
     });
+  }
+
+  async _procesar(msg, handler) {
+    let fromNumber = null;
+    try {
+      if (msg.fromMe) return;
+      const from = msg.from || '';
+      if (!esChatPersonal(from)) return;
+      if (TIPOS_IGNORADOS.has(msg.type)) return;
+      fromNumber = await telefonoDeRemitente(from, (lid) => this._resolverLid(lid));
+      if (!fromNumber) {
+        console.log(`↩️  Mensaje de ${from}: no se pudo obtener el teléfono; omitido.`);
+        return;
+      }
+      const { guardado, perfil } = await this._nombres(msg, fromNumber);
+      await handler({
+        fromNumber, body: msg.body || '', type: msg.type || 'chat', contactName: guardado, profileName: perfil,
+      });
+    } catch (e) {
+      console.log(`⚠️  Error procesando el mensaje${fromNumber ? ` de +${fromNumber}` : ''}: ${e.message}`);
+    }
   }
 
   async destroy() {

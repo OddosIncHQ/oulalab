@@ -192,6 +192,14 @@ personales: queda solo en el servidor (`reportes/` no se sube al repositorio).
   contacto; si no lo obtiene, omite el mensaje y lo deja en el log.
 - **Adjuntos:** no se copian a Odoo; el ticket indica que hay uno para revisarlo en el
   teléfono.
+- **Orden:** los mensajes se procesan de a uno y en el orden en que llegan. Así, varios
+  mensajes seguidos de la misma persona van al mismo ticket o lead en vez de abrir uno
+  por mensaje.
+- **Odoo no disponible:** si Odoo no responde (por ejemplo, los minutos de 503 mientras
+  Odoo.sh reconstruye después de un merge a `main`), el mensaje se reintenta durante unos
+  6 minutos (`⏳ … reintento n/8` en el log) y los siguientes esperan su turno. Si sigue
+  sin responder, queda `⚠️ Error procesando el mensaje de +…` en el log: ese mensaje hay
+  que revisarlo en el teléfono.
 - Ignora grupos, estados, canales, avisos del sistema y los mensajes propios.
 - Pruebas de la lógica (sin WhatsApp ni Odoo): `npm test`.
 
