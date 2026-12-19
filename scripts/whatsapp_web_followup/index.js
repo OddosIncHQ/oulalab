@@ -4,6 +4,9 @@
 //      ticket de WhatsApp abierto de esa persona).
 //   2) AVISO DE LEADS: cada lead nuevo en "Suscripción sin Pago" se avisa al
 //      responsable con una nota en el lead (le llega por correo o a su bandeja de Odoo).
+//   3) TELÉFONOS: si el número de quien escribe no está en Odoo pero en el WhatsApp de la
+//      empresa está guardado con el nombre exacto de un cliente, se usa ese cliente y se
+//      le agrega el número. Con --sync-phones se hace lo mismo para toda la agenda.
 //
 // No envía NADA por WhatsApp. Las respuestas a clientes se escriben en el ticket con
 // "Enviar mensaje" y Odoo se las manda por correo.
@@ -12,17 +15,25 @@
 //   node index.js                -> servicio (tickets + aviso periódico de leads)
 //   node index.js --once         -> solo aviso de leads, una vez (cron; no abre WhatsApp)
 //   node index.js --login-only   -> solo vincula WhatsApp (QR)
+//   node index.js --sync-phones  -> agenda de WhatsApp -> teléfonos en Odoo, una vez
+//                                   (+ --include-probable para aplicar también las
+//                                   coincidencias parciales de nombre). Deja un reporte
+//                                   CSV en reportes/. Con DRY_RUN=true no escribe.
 //
 // RIESGO: aunque solo lea, vincular la cuenta a un cliente no oficial va contra los
 // Términos de WhatsApp y puede costar el bloqueo del número. Ver README.md.
 
 import 'dotenv/config';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { Odoo } from './src/odoo.js';
-import { manejarEntrante, avisarLeads } from './src/bridge.js';
+import { manejarEntrante, avisarLeads, crearDirectorio, sincronizarTelefonos } from './src/bridge.js';
+import { filasACsv } from './src/nombres.js';
 
 const args = process.argv.slice(2);
 const LOGIN_ONLY = args.includes('--login-only');
 const ONCE = args.includes('--once');
+const SYNC_PHONES = args.includes('--sync-phones');
+const INCLUDE_PROBABLE = args.includes('--include-probable');
 
 const bool = (v, def) => (v == null || v === '' ? def : String(v).toLowerCase() !== 'false');
 const int = (v, def) => {
@@ -38,6 +49,11 @@ const cfg = {
   helpdeskTeamId: int(process.env.HELPDESK_TEAM_ID, 0) || null,
   helpdeskTeam: process.env.HELPDESK_TEAM || 'Atención al cliente',
   onlyKnown: bool(process.env.TICKET_ONLY_KNOWN_CONTACTS, true),
+  matchByName: bool(process.env.MATCH_BY_CONTACT_NAME, true),
+  filterCourtesy: bool(process.env.FILTER_COURTESY, true),
+  skipInternal: bool(process.env.SKIP_INTERNAL_USERS, true),
+  noTicketTag: (process.env.NO_TICKET_TAG || 'Sin tickets WhatsApp').trim(),
+  noTicketTagId: null,
   alertUserLogin: (process.env.ALERT_USER_LOGIN || '').trim(),
   stageName: process.env.STAGE_NAME || 'Suscripción sin Pago',
   alertTag: process.env.ALERT_TAG || 'Aviso lead enviado',
@@ -75,6 +91,22 @@ async function equipoDeSoporte(odoo) {
   return id;
 }
 
+// Agenda de WhatsApp -> teléfonos de clientes en Odoo (una vez) y reporte CSV.
+async function sincronizarDesdeWhatsApp(wa) {
+  const odoo = await conectarOdoo();
+  console.log('📇 Leyendo la agenda de WhatsApp...');
+  const contactos = await wa.contactosGuardados();
+  await wa.destroy();
+  const partners = await odoo.partnersIndividuos();
+  const r = await sincronizarTelefonos({ cfg, odoo, contactos, partners, incluirProbables: INCLUDE_PROBABLE });
+  mkdirSync('reportes', { recursive: true });
+  const archivo = `reportes/telefonos-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}.csv`;
+  writeFileSync(archivo, filasACsv(r.filas));
+  console.log('Resumen:', JSON.stringify(r.resumen));
+  console.log(`📄 Reporte: ${archivo}`);
+  if (cfg.dryRun) console.log('Revisa el reporte; para aplicar, corre de nuevo con DRY_RUN=false.');
+}
+
 async function main() {
   if (ONCE) {
     const odoo = await conectarOdoo();
@@ -90,10 +122,19 @@ async function main() {
     console.log('Sesión lista. Ctrl+C para salir.');
     return;
   }
+  if (SYNC_PHONES) {
+    await sincronizarDesdeWhatsApp(wa);
+    process.exit(0);
+  }
 
   const odoo = await conectarOdoo();
   const teamId = await equipoDeSoporte(odoo);
-  wa.onMessage((m) => manejarEntrante({ cfg, odoo, teamId }, m));
+  cfg.noTicketTagId = await odoo.categoriaContactoId(cfg.noTicketTag);
+  if (cfg.noTicketTag && !cfg.noTicketTagId) {
+    console.log(`ℹ️  No existe la etiqueta de contacto «${cfg.noTicketTag}»: créala en Odoo para excluir contactos.`);
+  }
+  const directorio = cfg.matchByName ? crearDirectorio(odoo) : null;
+  wa.onMessage((m) => manejarEntrante({ cfg, odoo, teamId, directorio }, m));
   console.log('👂 Escuchando mensajes entrantes (solo lectura)...');
 
   const alertPartnerId = await responsableDeLeads(odoo);

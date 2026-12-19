@@ -106,7 +106,7 @@ export class Odoo {
   async partnerByPhone(digits) {
     const d = String(digits || '').replace(/\D/g, '');
     if (d.length < 8) return null;
-    const campos = ['id', 'name', 'email'];
+    const campos = ['id', 'name', 'email', 'partner_share', 'category_id'];
     let found = await this.searchRead('res.partner', [['phone_sanitized', '=', `+${d}`]], campos, 1);
     if (!found.length) {
       const last8 = d.slice(-8);
@@ -115,6 +115,35 @@ export class Odoo {
       );
     }
     return found.length ? found[0] : null;
+  }
+
+  // Personas de Contactos (sin empresas ni direcciones de despacho/facturación), para
+  // identificar por el nombre guardado en WhatsApp. Se leen por lotes.
+  async partnersIndividuos() {
+    const LOTE = 2000;
+    const dominio = [['is_company', '=', false], ['type', '=', 'contact']];
+    const campos = ['id', 'name', 'email', 'phone', 'phone_sanitized', 'partner_share', 'category_id'];
+    const todos = [];
+    for (let offset = 0; ; offset += LOTE) {
+      const lote = await this.execute('res.partner', 'search_read', [dominio, campos], { limit: LOTE, offset, order: 'id' });
+      todos.push(...lote);
+      if (lote.length < LOTE) return todos;
+    }
+  }
+
+  // Etiqueta de contacto (Contactos › Configuración › Etiquetas) por nombre exacto; null si no existe.
+  async categoriaContactoId(nombre) {
+    if (!nombre) return null;
+    const r = await this.searchRead('res.partner.category', [['name', '=', nombre]], ['id'], 1);
+    return r.length ? r[0].id : null;
+  }
+
+  // Agrega el teléfono SOLO si el contacto no tiene uno (relee justo antes de escribir).
+  async setTelefonoSiVacio(partnerId, phone) {
+    const [p] = await this.execute('res.partner', 'read', [[partnerId], ['phone']]);
+    if (!p || p.phone) return false;
+    await this.execute('res.partner', 'write', [[partnerId], { phone }]);
+    return true;
   }
 
   // Ticket de WhatsApp ABIERTO (etapa no plegada) del cliente, si existe.

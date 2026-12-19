@@ -1,10 +1,11 @@
 // Envoltorio de whatsapp-web.js en modo SOLO LECTURA: vincula la sesión (QR una sola
-// vez) y escucha los mensajes entrantes. No tiene funciones para enviar mensajes ni
-// para marcarlos como leídos; lo único que cambia en la cuenta es la presencia (abajo).
+// vez), escucha los mensajes entrantes y lee los nombres de la agenda. No tiene funciones
+// para enviar mensajes ni para marcarlos como leídos; lo único que cambia en la cuenta es
+// la presencia (abajo).
 
 import pkg from 'whatsapp-web.js';
 import qrcode from 'qrcode-terminal';
-import { esChatPersonal, telefonoDeRemitente } from './ids.js';
+import { esChatPersonal, soloDigitos, telefonoDeRemitente } from './ids.js';
 
 const { Client, LocalAuth } = pkg;
 
@@ -67,9 +68,51 @@ export class WhatsAppWeb {
     return r && r.pn ? r.pn : null;
   }
 
+  // Nombre con que el remitente está GUARDADO en la agenda del teléfono de la empresa
+  // (null si no está guardado). Nunca el nombre de perfil que se pone cada persona.
+  async _nombreGuardado(msg, fromNumber) {
+    try {
+      let c = await msg.getContact();
+      if (c && c.isMyContact && c.name) return c.name;
+      // Si llegó como @lid, la agenda puede tenerlo bajo su número.
+      if (fromNumber && String(msg.from || '').endsWith('@lid')) {
+        c = await this.client.getContactById(`${fromNumber}@c.us`);
+        if (c && c.isMyContact && c.name) return c.name;
+      }
+    } catch { /* sin nombre */ }
+    return null;
+  }
+
+  // Contactos guardados en la agenda: [{ numero, nombre }] (numero null si WhatsApp no lo
+  // muestra). Se lee lo que el navegador ya tiene cargado, sin consultar a WhatsApp por
+  // cada contacto. Recién vinculada la sesión, la agenda tarda en llegar: se relee cada
+  // 5 s hasta que el total deja de cambiar (máximo 90 s).
+  async contactosGuardados({ esperaMaxMs = 90000, pasoMs = 5000 } = {}) {
+    const leer = () => this.client.pupPage.evaluate(() => {
+      const ser = (w) => (w ? w._serialized || String(w) : '');
+      return window.require('WAWebCollections').Contact.getModelsArray()
+        .map((c) => window.WWebJS.getContactModel(c))
+        .filter((c) => c && c.isMyContact && !c.isGroup && !c.isMe && c.name)
+        .map((c) => ({ id: ser(c.id), nombre: c.name }));
+    });
+    let lista = [];
+    let previo = -1;
+    const fin = Date.now() + esperaMaxMs;
+    for (;;) {
+      lista = await leer();
+      if ((lista.length && lista.length === previo) || Date.now() >= fin) break;
+      previo = lista.length;
+      await new Promise((r) => setTimeout(r, pasoMs));
+    }
+    return lista.map(({ id, nombre }) => ({
+      numero: id.endsWith('@c.us') ? soloDigitos(id.slice(0, -'@c.us'.length)) : null,
+      nombre,
+    }));
+  }
+
   // Registra un handler para los mensajes entrantes de personas (ignora grupos,
   // estados, canales, avisos del sistema y los mensajes propios).
-  // handler({ fromNumber, body, type }).
+  // handler({ fromNumber, body, type, contactName }).
   onMessage(handler) {
     this.client.on('message', async (msg) => {
       try {
@@ -82,7 +125,8 @@ export class WhatsAppWeb {
           console.log(`↩️  Mensaje de ${from}: no se pudo obtener el teléfono; omitido.`);
           return;
         }
-        await handler({ fromNumber, body: msg.body || '', type: msg.type || 'chat' });
+        const contactName = await this._nombreGuardado(msg, fromNumber);
+        await handler({ fromNumber, body: msg.body || '', type: msg.type || 'chat', contactName });
       } catch (e) {
         console.log('⚠️  Error procesando mensaje entrante:', e.message);
       }

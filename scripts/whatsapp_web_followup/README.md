@@ -8,6 +8,10 @@ Servicio Node que lee el WhatsApp de la empresa y lo lleva a Odoo:
 2. **Aviso de leads.** Cada lead nuevo en la etapa CRM "Suscripción sin Pago" se avisa
    al responsable con una nota en el lead que lo menciona (le llega por correo o a su
    bandeja de Odoo, según su preferencia).
+3. **Teléfonos desde la agenda de WhatsApp.** Si quien escribe no tiene su número en
+   Odoo, pero en el WhatsApp de la empresa está guardada con el mismo nombre que tiene en
+   Contactos, se usa esa clienta y se le agrega el número. Para toda la agenda de una vez:
+   `--sync-phones` (ver abajo).
 
 **No envía nada por WhatsApp.** No tiene código para enviar mensajes ni para marcarlos
 como leídos.
@@ -15,8 +19,9 @@ como leídos.
 ## Cómo se atiende
 
 1. La clienta escribe al WhatsApp de la empresa.
-2. Si su teléfono está en Contactos, se crea el ticket. Soporte la deja como seguidora y,
-   si la etapa inicial tiene plantilla, Odoo le manda el acuse de recibo por correo.
+2. Si su teléfono está en Contactos (o el nombre con que está guardada en el WhatsApp de
+   la empresa calza exacto con una clienta), se crea el ticket. Soporte la deja como
+   seguidora y Odoo le manda el acuse de recibo por correo (plantilla de la etapa inicial).
 3. El equipo le responde desde el ticket con **Enviar mensaje**: Odoo se lo manda por
    correo. Las **notas internas** no le llegan.
 4. Si ella responde ese correo, su respuesta vuelve al ticket, siempre que Odoo esté
@@ -24,7 +29,8 @@ como leídos.
 
 Los mensajes de números que no están en Contactos se ignoran (con
 `TICKET_ONLY_KNOWN_CONTACTS=true`): se atienden desde el teléfono. Si el contacto no tiene
-correo, el ticket queda con una nota interna que lo advierte.
+correo, o se identificó por su nombre guardado, el ticket queda con una nota interna que
+lo dice.
 
 ## ⚠️ Riesgo
 
@@ -37,10 +43,12 @@ automáticos y reportes de usuarios, pero no es cero. Mantén `DRY_RUN=true` has
 
 - **Equipo de Soporte:** define `HELPDESK_TEAM_ID`. Hay varios equipos con el mismo
   nombre, cada uno con su correo (alias).
-- **Correo entrante del alias de ese equipo activo** (Ajustes › Servidores de correo
-  entrante). Sin eso, las respuestas de las clientas por correo no vuelven al ticket.
-- **Plantilla de la etapa inicial** ("Helpdesk: Ticket Received"): revisa el texto,
-  porque es el acuse que recibe la clienta por correo.
+- **Correo entrante del buzón que recibe el alias del equipo** (Ajustes › Servidores de
+  correo entrante). Si la dirección del equipo es un alias de Google que llega al
+  buzón de otra cuenta, lo que se activa es el servidor de ese buzón, no uno para el alias. Sin eso,
+  las respuestas de las clientas por correo no vuelven al ticket.
+- **Plantilla de la etapa inicial** ("Helpdesk: Ticket Received"): es el acuse que recibe
+  la clienta por correo.
 - **Contactos con teléfono y correo.** El teléfono se compara por `phone_sanitized`
   (formato internacional), así que da lo mismo si está guardado con espacios.
 - **Usuario de los avisos de leads:** `ALERT_USER_LOGIN`.
@@ -95,6 +103,56 @@ pm2 logs wa-odoo          # ver qué está haciendo
 ```
 
 Solo el aviso de leads (para cron, sin abrir WhatsApp): `npm run alert`.
+
+## Qué mensajes no abren ticket
+
+- **Cortesía:** saludos, gracias, "ok", "dale", risas o solo emojis ("Hola", "Muchas
+  gracias 😊", "jajaja", "👍"). Si la persona tiene un ticket abierto, el texto se agrega
+  igual a ese ticket (p. ej. el "gracias" final); si no, no se crea uno nuevo. Si un
+  agradecimiento trae una pregunta o un problema ("gracias, pero no me llegó") sí abre
+  ticket. Solo se evalúa texto: fotos, audios, documentos y ubicaciones siempre pasan.
+- **Stickers:** nunca abren ticket ni se agregan.
+- **Equipo:** mensajes de personas con usuario interno en Odoo.
+- **Contactos excluidos:** los que tienen la etiqueta de contacto `Sin tickets WhatsApp`
+  (proveedores, conocidos, etc.). Se crea en Contactos › Configuración › Etiquetas y se
+  agrega al contacto; el puente la lee al arrancar (`pm2 restart wa-odoo`).
+
+Cada mensaje filtrado queda en el log (`pm2 logs wa-odoo`) con 💬, 🚫 o 🏷️, para revisar
+qué se está dejando fuera. Se desactivan con `FILTER_COURTESY=false`,
+`SKIP_INTERNAL_USERS=false` o cambiando `NO_TICKET_TAG`.
+
+## Teléfonos desde la agenda de WhatsApp
+
+Muchos teléfonos de clientas están guardados en el WhatsApp de la empresa y no en Odoo.
+
+- **Al llegar un mensaje** de un número que no está en Odoo, el puente mira con qué
+  nombre está guardado ese número en la agenda. Si calza **exacto** con una sola persona
+  de Contactos (mismas palabras, sin importar tildes, mayúsculas ni orden), crea el ticket
+  a su nombre y, si ella no tenía teléfono, le agrega este. Si calza solo en parte
+  ("Camila Torres" con "Camila Andrea Torres Pérez") o con varias personas, no la asigna:
+  lo deja en el log o en una nota del ticket como posible clienta.
+- **Toda la agenda de una vez** (detén el servicio antes: usan la misma sesión):
+
+  ```bash
+  pm2 stop wa-odoo
+  DRY_RUN=true  npm run sync-phones     # solo el reporte, no escribe
+  # revisa reportes/telefonos-AAAAMMDDHHMM.csv
+  DRY_RUN=false npm run sync-phones     # agrega los teléfonos de coincidencia exacta
+  pm2 start wa-odoo
+  ```
+
+  Con `npm run sync-phones -- --include-probable` también se aplican las coincidencias
+  parciales únicas (revísalas antes en el reporte). La columna `accion` del reporte dice qué pasa con cada
+  contacto: `completar` (se agrega), `distinto` (la clienta ya tiene otro teléfono: no se
+  toca), `ya_registrado`, `ambiguo` (más de una persona con ese nombre), `conflicto` (dos
+  números para la misma persona), `sin_cliente` y `sin_telefono`.
+
+Reglas: solo se usa el nombre **guardado en la agenda** (lo escribió el equipo), nunca el
+nombre de perfil que cada persona se pone en WhatsApp; se exigen al menos dos palabras;
+nunca se reemplaza un teléfono que ya existe. La agenda se lee de lo que el navegador ya
+tiene cargado, sin consultar a WhatsApp por cada contacto. Para desactivar la
+identificación por nombre: `MATCH_BY_CONTACT_NAME=false`. El reporte tiene datos
+personales: queda solo en el servidor (`reportes/` no se sube al repositorio).
 
 ## Detalles
 

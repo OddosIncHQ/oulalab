@@ -1,14 +1,15 @@
 {
   "name": "oulalab-whatsapp-web-followup",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
-  "description": "Puente WhatsApp Web -> Odoo para OulaLab en modo solo lectura: los mensajes entrantes de clientes se convierten en tickets de Soporte y las respuestas salen por correo desde Odoo.",
+  "description": "Puente WhatsApp Web -> Odoo para OulaLab en modo solo lectura: los mensajes entrantes de clientes se convierten en tickets de Soporte las respuestas salen por correo desde Odoo y los teléfonos de la agenda de WhatsApp completan Contactos.",
   "type": "module",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "login": "node index.js --login-only",
     "alert": "node index.js --once",
+    "sync-phones": "node index.js --sync-phones",
     "test": "node --test test/*.test.js"
   },
   "engines": { "node": ">=18" },
