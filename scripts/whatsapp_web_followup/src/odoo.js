@@ -1,22 +1,55 @@
 // Cliente mínimo de Odoo por JSON-RPC (sin dependencias; usa fetch de Node >=18).
 // Autentica con API Key usada como "password" en execute_kw.
 
+// Respuestas HTTP que significan "Odoo no está disponible ahora" (p. ej. Odoo.sh
+// reconstruyendo tras un merge): el mensaje se puede reintentar más tarde.
+const HTTP_TRANSITORIOS = new Set([429, 502, 503, 504]);
+
+function transitorio(mensaje) {
+  const e = new Error(mensaje);
+  e.transitorio = true;
+  return e;
+}
+
 export class Odoo {
-  constructor({ url, db, login, apiKey }) {
+  constructor({ url, db, login, apiKey, timeoutMs = 60000 }) {
     this.url = url.replace(/\/+$/, '');
     this.db = db;
     this.login = login;
     this.apiKey = apiKey;
+    this.timeoutMs = timeoutMs;
     this.uid = null;
   }
 
+  // Los errores de red, de tiempo y los HTTP de HTTP_TRANSITORIOS salen con
+  // e.transitorio = true; los errores que devuelve Odoo (permisos, validaciones) no.
   async _rpc(service, method, args) {
-    const res = await fetch(`${this.url}/jsonrpc`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', method: 'call', params: { service, method, args }, id: Date.now() }),
-    });
-    const data = await res.json();
+    let res;
+    try {
+      res = await fetch(`${this.url}/jsonrpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'call', params: { service, method, args }, id: Date.now() }),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (e) {
+      const motivo = e && e.name === 'TimeoutError'
+        ? `sin respuesta en ${Math.round(this.timeoutMs / 1000)} s`
+        : (e && e.cause && e.cause.code) || (e && e.message) || 'error de red';
+      throw transitorio(`sin conexión con Odoo (${motivo})`);
+    }
+    if (!res.ok) {
+      await res.text().catch(() => {});
+      const e = new Error(`Odoo respondió HTTP ${res.status}`);
+      if (HTTP_TRANSITORIOS.has(res.status)) e.transitorio = true;
+      throw e;
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      throw transitorio('Odoo respondió algo que no es JSON (¿en mantención?)');
+    }
     if (data.error) {
       const d = data.error.data || {};
       throw new Error(`Odoo RPC: ${d.message || data.error.message || 'error'}`);

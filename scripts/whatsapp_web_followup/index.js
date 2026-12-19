@@ -29,6 +29,7 @@ import 'dotenv/config';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { Odoo } from './src/odoo.js';
 import { manejarEntrante, avisarLeads, crearDirectorio, sincronizarTelefonos } from './src/bridge.js';
+import { conReintentos } from './src/cola.js';
 import { filasACsv } from './src/nombres.js';
 
 const args = process.argv.slice(2);
@@ -164,7 +165,12 @@ async function main() {
   const directorio = cfg.matchByName ? crearDirectorio(odoo) : null;
   const aviso = await configurarAvisos(odoo);
   const lead = await configurarLeads(odoo, aviso);
-  wa.onMessage((m) => manejarEntrante({ cfg, odoo, teamId, directorio, lead, aviso }, m));
+  // Si Odoo no responde (p. ej. Odoo.sh reconstruyendo tras un merge), el mensaje se
+  // reintenta unos minutos en vez de perderse; ver src/cola.js.
+  wa.onMessage((m) => conReintentos(
+    () => manejarEntrante({ cfg, odoo, teamId, directorio, lead, aviso }, m),
+    { que: `Mensaje de +${m.fromNumber}` },
+  ));
   console.log('👂 Escuchando mensajes entrantes (solo lectura)...');
 
   if (aviso.responsable || aviso.seguidores.length) {
