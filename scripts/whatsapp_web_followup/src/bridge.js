@@ -5,6 +5,7 @@ import {
   tituloTicket, cuerpoTicket, notaAvisoLead, notaSinCorreo, notaIdentificadoPorNombre, notaPosiblesClientes,
 } from './messages.js';
 import { buscarPorNombre, planTelefonos, prepararDirectorio, tieneTelefono } from './nombres.js';
+import { clasificarMensaje } from './filtro.js';
 
 // Contactos de Odoo para identificar por nombre, leídos una vez por hora (no en cada
 // mensaje). Devuelve una función async que entrega el directorio preparado.
@@ -29,7 +30,10 @@ export function crearDirectorio(odoo, { ttlMin = 60, log = console.log } = {}) {
 //   - El remitente se busca por teléfono en Contactos. Si no está, y en el WhatsApp de la
 //     empresa está guardado con un nombre que calza EXACTO con un solo cliente, se usa ese
 //     cliente y, si no tenía teléfono, se le agrega este número.
-//   - Contacto con un ticket de WhatsApp abierto: el mensaje se agrega a ese ticket.
+//   - No abren ticket: mensajes del equipo (usuarios internos de Odoo), contactos con la
+//     etiqueta cfg.noTicketTag, y mensajes de cortesía o stickers (ver filtro.js).
+//   - Contacto con un ticket de WhatsApp abierto: el mensaje se agrega a ese ticket
+//     (también un "gracias"; los stickers no).
 //   - Si no: se crea un ticket nuevo, con una nota interna cuando hay algo que revisar
 //     (identificado por nombre, sin correo al que responder, posibles clientes).
 export async function manejarEntrante(
@@ -56,6 +60,14 @@ export async function manejarEntrante(
     }
   }
 
+  if (partner && partner.partner_share === false && cfg.skipInternal !== false) {
+    log(`🚫 Mensaje de +${fromNumber} (${partner.name}): es del equipo, sin ticket.`);
+    return { accion: 'interno' };
+  }
+  if (partner && cfg.noTicketTagId && (partner.category_id || []).includes(cfg.noTicketTagId)) {
+    log(`🏷️  Mensaje de +${fromNumber} (${partner.name}): contacto con la etiqueta «${cfg.noTicketTag}», sin ticket.`);
+    return { accion: 'etiqueta' };
+  }
   if (!partner && cfg.onlyKnown) {
     const pista = sugeridos.length ? ` Posible cliente: ${sugeridos.map((p) => `${p.name} (#${p.id})`).join(', ')}.` : '';
     log(`↩️  Mensaje de +${fromNumber} (no está en Contactos): omitido.${pista}`);
@@ -63,18 +75,21 @@ export async function manejarEntrante(
   }
   const html = cuerpoTicket(body, fromNumber, type);
   const quien = partner ? partner.name : `+${fromNumber}`;
+  const clase = cfg.filterCourtesy === false ? null : clasificarMensaje(body, type);
+  const abierto = partner ? await odoo.ticketAbiertoDeCliente(partner.id) : null;
 
-  if (partner) {
-    const abierto = await odoo.ticketAbiertoDeCliente(partner.id);
-    if (abierto) {
-      if (cfg.dryRun) {
-        log(`[DRY_RUN] Se agregaría al ticket #${abierto} (${quien}).`);
-        return { accion: 'agregar', ticketId: abierto };
-      }
-      await odoo.postMensajeCliente(abierto, partner.id, html);
-      log(`➕ Agregado al ticket #${abierto} (${quien}).`);
-      return { accion: 'agregado', ticketId: abierto };
+  if (clase === 'sticker' || (clase === 'cortesia' && !abierto)) {
+    log(`💬 Mensaje de cortesía de ${quien}: sin ticket.`);
+    return { accion: 'cortesia' };
+  }
+  if (abierto) {
+    if (cfg.dryRun) {
+      log(`[DRY_RUN] Se agregaría al ticket #${abierto} (${quien}).`);
+      return { accion: 'agregar', ticketId: abierto };
     }
+    await odoo.postMensajeCliente(abierto, partner.id, html);
+    log(`➕ Agregado al ticket #${abierto} (${quien}).`);
+    return { accion: 'agregado', ticketId: abierto };
   }
 
   if (cfg.dryRun) {

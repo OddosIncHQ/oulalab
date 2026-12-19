@@ -104,6 +104,23 @@ pm2 logs wa-odoo          # ver qué está haciendo
 
 Solo el aviso de leads (para cron, sin abrir WhatsApp): `npm run alert`.
 
+## Qué mensajes no abren ticket
+
+- **Cortesía:** saludos, gracias, "ok", "dale", risas o solo emojis ("Hola", "Muchas
+  gracias 😊", "jajaja", "👍"). Si la persona tiene un ticket abierto, el texto se agrega
+  igual a ese ticket (p. ej. el "gracias" final); si no, no se crea uno nuevo. Si un
+  agradecimiento trae una pregunta o un problema ("gracias, pero no me llegó") sí abre
+  ticket. Solo se evalúa texto: fotos, audios, documentos y ubicaciones siempre pasan.
+- **Stickers:** nunca abren ticket ni se agregan.
+- **Equipo:** mensajes de personas con usuario interno en Odoo.
+- **Contactos excluidos:** los que tienen la etiqueta de contacto `Sin tickets WhatsApp`
+  (proveedores, conocidos, etc.). Se crea en Contactos › Configuración › Etiquetas y se
+  agrega al contacto; el puente la lee al arrancar (`pm2 restart wa-odoo`).
+
+Cada mensaje filtrado queda en el log (`pm2 logs wa-odoo`) con 💬, 🚫 o 🏷️, para revisar
+qué se está dejando fuera. Se desactivan con `FILTER_COURTESY=false`,
+`SKIP_INTERNAL_USERS=false` o cambiando `NO_TICKET_TAG`.
+
 ## Teléfonos desde la agenda de WhatsApp
 
 Muchos teléfonos de clientas están guardados en el WhatsApp de la empresa y no en Odoo.

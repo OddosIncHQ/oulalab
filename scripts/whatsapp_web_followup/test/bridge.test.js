@@ -256,3 +256,56 @@ test('directorio: se lee una vez por hora y sobrevive a un error de lectura', as
   const roto = crearDirectorio({ async partnersIndividuos() { throw new Error('caído'); } }, { log });
   assert.equal((await roto()).items.length, 0);
 });
+
+// ---------- Mensajes que no abren ticket ----------
+
+const CLIENTA = { id: 40, name: 'Clienta Uno', email: 'c1@example.com', partner_share: true };
+const TEXTO = (body, type = 'chat') => ({ fromNumber: '56912345678', body, type });
+
+test('cortesía sin ticket abierto: no crea nada', async () => {
+  const odoo = odooFalso({ partner: CLIENTA });
+  const r = await manejarEntrante({ cfg: cfg(), odoo, teamId: 2, log }, TEXTO('Muchas gracias!! 😊'));
+  assert.equal(r.accion, 'cortesia');
+  assert.deepEqual(odoo.escrituras(), []);
+});
+
+test('cortesía con ticket abierto: se agrega al ticket; un sticker no', async () => {
+  const odoo = odooFalso({ partner: CLIENTA, abierto: 7 });
+  const r = await manejarEntrante({ cfg: cfg(), odoo, teamId: 2, log }, TEXTO('gracias!'));
+  assert.equal(r.accion, 'agregado');
+  assert.deepEqual(odoo.escrituras().map(([n, t]) => [n, t]), [['postMensajeCliente', 7]]);
+  const odoo2 = odooFalso({ partner: CLIENTA, abierto: 7 });
+  const r2 = await manejarEntrante({ cfg: cfg(), odoo: odoo2, teamId: 2, log }, TEXTO('', 'sticker'));
+  assert.equal(r2.accion, 'cortesia');
+  assert.deepEqual(odoo2.escrituras(), []);
+});
+
+test('cortesía de un número desconocido sin exigir contacto: tampoco abre ticket', async () => {
+  const odoo = odooFalso();
+  const r = await manejarEntrante({ cfg: cfg({ onlyKnown: false }), odoo, teamId: 2, log }, TEXTO('Hola, buenas tardes'));
+  assert.equal(r.accion, 'cortesia');
+  assert.deepEqual(odoo.escrituras(), []);
+});
+
+test('FILTER_COURTESY=false: la cortesía abre ticket como antes', async () => {
+  const odoo = odooFalso({ partner: CLIENTA });
+  const r = await manejarEntrante({ cfg: cfg({ filterCourtesy: false }), odoo, teamId: 2, log }, TEXTO('gracias'));
+  assert.equal(r.accion, 'creado');
+});
+
+test('mensaje del equipo (usuario interno de Odoo): sin ticket', async () => {
+  const odoo = odooFalso({ partner: { id: 3, name: 'Alguien del equipo', email: 'x@example.com', partner_share: false } });
+  const r = await manejarEntrante({ cfg: cfg(), odoo, teamId: 2, log }, MSG);
+  assert.equal(r.accion, 'interno');
+  assert.deepEqual(odoo.escrituras(), []);
+});
+
+test('contacto con la etiqueta de exclusión: sin ticket', async () => {
+  const odoo = odooFalso({ partner: { ...CLIENTA, category_id: [5, 9] } });
+  const r = await manejarEntrante({ cfg: cfg({ noTicketTagId: 9, noTicketTag: 'Sin tickets WhatsApp' }), odoo, teamId: 2, log }, MSG);
+  assert.equal(r.accion, 'etiqueta');
+  assert.deepEqual(odoo.escrituras(), []);
+  const otra = odooFalso({ partner: { ...CLIENTA, category_id: [5] } });
+  const r2 = await manejarEntrante({ cfg: cfg({ noTicketTagId: 9 }), odoo: otra, teamId: 2, log }, MSG);
+  assert.equal(r2.accion, 'creado');
+});

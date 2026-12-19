@@ -50,6 +50,10 @@ const cfg = {
   helpdeskTeam: process.env.HELPDESK_TEAM || 'Atención al cliente',
   onlyKnown: bool(process.env.TICKET_ONLY_KNOWN_CONTACTS, true),
   matchByName: bool(process.env.MATCH_BY_CONTACT_NAME, true),
+  filterCourtesy: bool(process.env.FILTER_COURTESY, true),
+  skipInternal: bool(process.env.SKIP_INTERNAL_USERS, true),
+  noTicketTag: (process.env.NO_TICKET_TAG || 'Sin tickets WhatsApp').trim(),
+  noTicketTagId: null,
   alertUserLogin: (process.env.ALERT_USER_LOGIN || '').trim(),
   stageName: process.env.STAGE_NAME || 'Suscripción sin Pago',
   alertTag: process.env.ALERT_TAG || 'Aviso lead enviado',
@@ -125,6 +129,10 @@ async function main() {
 
   const odoo = await conectarOdoo();
   const teamId = await equipoDeSoporte(odoo);
+  cfg.noTicketTagId = await odoo.categoriaContactoId(cfg.noTicketTag);
+  if (cfg.noTicketTag && !cfg.noTicketTagId) {
+    console.log(`ℹ️  No existe la etiqueta de contacto «${cfg.noTicketTag}»: créala en Odoo para excluir contactos.`);
+  }
   const directorio = cfg.matchByName ? crearDirectorio(odoo) : null;
   wa.onMessage((m) => manejarEntrante({ cfg, odoo, teamId, directorio }, m));
   console.log('👂 Escuchando mensajes entrantes (solo lectura)...');
