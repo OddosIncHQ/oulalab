@@ -77,9 +77,11 @@ const cfg = {
   sessionDir: process.env.WA_SESSION_DIR || '.wwebjs_auth',
 };
 
+// Si Odoo no responde al arrancar (p. ej. el servidor se reinició mientras Odoo.sh
+// reconstruía), espera unos minutos en vez de salir; una clave mala sí sale de inmediato.
 async function conectarOdoo() {
   const odoo = new Odoo(cfg);
-  await odoo.authenticate();
+  await conReintentos(() => odoo.authenticate(), { que: 'Conexión con Odoo' });
   console.log(`🔗 Conectado a Odoo (uid ${odoo.uid}).` + (cfg.dryRun ? '  [DRY_RUN]' : ''));
   return odoo;
 }
