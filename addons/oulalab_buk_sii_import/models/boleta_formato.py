@@ -1,0 +1,166 @@
+# -*- coding: utf-8 -*-
+"""Formato de los datos que pide el portal de boletas de Mercado Pago.
+
+Funciones puras (sin Odoo) que arman cada campo tal como se escribe en el portal, siguiendo
+las boletas de ejemplo de OulaLab:
+
+* Plan: código = código de barras del producto del plan ("202605PREMIUM"); detalle
+  "1 mes 04112026 hasta 03122026"; referencia CONTRATO / OULAPLAN202611 / 04087.
+* Book The Look: detalle "1000342 Conjunto Tavira" y debajo "Arriendo conjunto Tavira";
+  referencia CONTRATO / BTLRO2026 / 1000342.
+* Venta directa o subasta: igual que Book The Look, con "Venta" en vez de "Arriendo".
+"""
+import html
+import re
+from datetime import datetime, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+
+# "1 mes 04-11-2026 hasta 03-12-2026" (glosa que la suscripción de Odoo pone en cada período).
+GLOSA_RE = re.compile(
+    r'(\d+)\s*mes(?:es)?\s+(\d{1,2})[-/](\d{1,2})[-/](\d{4})\s+hasta\s+(\d{1,2})[-/](\d{1,2})[-/](\d{4})',
+    re.IGNORECASE,
+)
+REF_MENSUAL_RE = re.compile(r'^(OULAPLAN|LIQVTA|LIQSUB)-(\d{6})-(\d+)$')
+REF_BTL_RE = re.compile(r'^BTL-RO-(\d{4})(\d+)$')
+# Solo las referencias de cobros recurrentes terminan en el ID del pago de Mercado Pago; las de
+# checkout terminan en una marca de tiempo.
+MP_RECURRENTE_RE = re.compile(r'^mp-recurring:[^:]+:(\d+)$')
+# Nota que deja el sync por cada pago BO en el contrato (sale_order.upsert_from_bo_payment):
+# "Estado BO: <b>paid</b> ... Ref: <code>...</code> | Fecha: ...". Las notas antiguas dicen
+# "Cobro Mensual BO ... Estado: <b>paid</b> ... | Fecha pago: ..." y algunas quedaron escapadas.
+NOTA_PAGO_BO_RE = re.compile(
+    r'Estado(?: BO)?:\s*<b>([^<]*)</b>.*?Ref:\s*<code>([^<]*)</code>'
+    r'(?:\s*\|\s*Fecha(?: pago)?:\s*([^<\s|]+))?',
+    re.DOTALL,
+)
+CODIGO_RE = re.compile(r'^\[[^\]]*\]\s*')
+TALLA_RE = re.compile(r'\s+Talla\s+.*$', re.IGNORECASE)
+
+TIPOS = {'OULAPLAN': 'plan', 'LIQVTA': 'venta', 'LIQSUB': 'venta'}
+VERBOS = {'btl': 'Arriendo', 'venta': 'Venta'}
+
+
+def tipo_de(origen):
+    """'plan', 'btl', 'venta' u 'otro' según el nombre de la orden o contrato."""
+    origen = (origen or '').strip()
+    mensual = REF_MENSUAL_RE.match(origen)
+    if mensual:
+        return TIPOS[mensual.group(1)]
+    if REF_BTL_RE.match(origen):
+        return 'btl'
+    return 'otro'
+
+
+def referencia(origen):
+    """(doc_ref, folio, cod_ref) de la sección "Referencias a otros documentos"."""
+    origen = (origen or '').strip()
+    mensual = REF_MENSUAL_RE.match(origen)
+    if mensual:
+        return 'CONTRATO', f'{mensual.group(1)}{mensual.group(2)}', mensual.group(3)
+    btl = REF_BTL_RE.match(origen)
+    if btl:
+        return 'CONTRATO', f'BTLRO{btl.group(1)}', btl.group(2)
+    return '', '', ''
+
+
+def formato_rut(vat):
+    """'11.111.111-1' / 'CL111111111' -> '11111111-1'. Vacío si no parece RUT."""
+    limpio = re.sub(r'[^0-9kK]', '', re.sub(r'^CL', '', (vat or '').strip(), flags=re.IGNORECASE))
+    if len(limpio) < 2 or not limpio[:-1].isdigit():
+        return ''
+    return f'{int(limpio[:-1])}-{limpio[-1].upper()}'
+
+
+def periodo_glosa(texto):
+    """(meses, inicio, fin) de la glosa "1 mes 04-11-2026 hasta 03-12-2026", o None."""
+    hallado = GLOSA_RE.search(texto or '')
+    if not hallado:
+        return None
+    g = [int(x) for x in hallado.groups()]
+    try:
+        inicio = datetime(g[3], g[2], g[1]).date()
+        fin = datetime(g[6], g[5], g[4]).date()
+    except ValueError:
+        return None
+    return (g[0], inicio, fin) if fin >= inicio else None
+
+
+def detalle_plan(texto):
+    """Detalle del plan como en la boleta: "1 mes 04112026 hasta 03122026"."""
+    periodo = periodo_glosa(texto)
+    if not periodo:
+        return ''
+    meses, inicio, fin = periodo
+    unidad = 'mes' if meses == 1 else 'meses'
+    return f"{meses} {unidad} {inicio.strftime('%d%m%Y')} hasta {fin.strftime('%d%m%Y')}"
+
+
+def nombre_prenda(nombre, marca=''):
+    """'The Iq Collection Conjunto Tavira Talla L' + marca 'The IQ Collection' -> 'Conjunto Tavira'."""
+    texto = CODIGO_RE.sub('', (nombre or '').split('\n')[0]).strip()
+    marca = (marca or '').strip()
+    if marca and texto.casefold().startswith(marca.casefold()):
+        texto = texto[len(marca):].strip(' -—')
+    texto = ' '.join(TALLA_RE.sub('', texto).split())
+    if texto.isupper():
+        texto = texto.title()
+    return texto
+
+
+def detalle_prenda(tipo, cod_ref, nombre):
+    """('1000342 Conjunto Tavira', 'Arriendo conjunto Tavira') para Book The Look y ventas."""
+    nombre = (nombre or '').strip()
+    detalle = ' '.join(x for x in (cod_ref, nombre) if x)
+    verbo = VERBOS.get(tipo)
+    adicional = f'{verbo} {nombre[:1].lower()}{nombre[1:]}' if verbo and nombre else ''
+    return detalle, adicional
+
+
+def montos_linea(precio_total, cantidad, descuento_pct=0.0):
+    """(cantidad, valor unitario, descuento, subtotal) en pesos, IVA incluido como en la boleta."""
+    cantidad = cantidad or 1
+    subtotal = round(precio_total or 0)
+    pct = descuento_pct or 0.0
+    if 0 < pct < 100:
+        unitario = round((precio_total or 0) / cantidad / (1 - pct / 100.0))
+        descuento = unitario * cantidad - subtotal
+    else:
+        unitario = round((precio_total or 0) / cantidad)
+        descuento = 0
+    cant = int(cantidad) if float(cantidad).is_integer() else cantidad
+    return cant, unitario, descuento, subtotal
+
+
+def mp_payment_id(ref):
+    """ID del pago de Mercado Pago de una referencia 'mp-recurring:<preaprobación>:<id>'."""
+    hallado = MP_RECURRENTE_RE.match((ref or '').strip())
+    return hallado.group(1) if hallado else ''
+
+
+def estado_nota_pago(body, ref):
+    """(estado, fecha ISO) de la nota de pago BO con esa referencia, o None."""
+    ref = (ref or '').strip()
+    for hallado in NOTA_PAGO_BO_RE.finditer(html.unescape(body or '')):
+        if hallado.group(2).strip() == ref:
+            return hallado.group(1).strip().lower(), (hallado.group(3) or '').strip()
+    return None
+
+
+def dia_chile(fecha_iso):
+    """'2026-12-16T23:02:39.183Z' -> date en hora de Chile (el 16 queda 16 aunque sea de noche)."""
+    texto = (fecha_iso or '').strip()
+    if not texto:
+        return None
+    try:
+        momento = datetime.fromisoformat(texto.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if momento.tzinfo is None:
+        momento = momento.replace(tzinfo=timezone.utc)
+    if ZoneInfo is not None:
+        momento = momento.astimezone(ZoneInfo('America/Santiago'))
+    return momento.date()

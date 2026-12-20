@@ -22,3 +22,28 @@ Módulo de Odoo 18/19 (Localización Chile) para:
 
 ### 3. Mapeo Analítico por Trabajador
 Registrar el RUT de cada trabajador con su cuenta analítica correspondiente (ej. Andrés Klawer -> 373, Macarena Loy -> 374, Juan José Lasen -> 376).
+
+## Boletas por emitir (portal de boletas de Mercado Pago)
+
+El portal de boletas de Mercado Pago no tiene API ni carga por archivo, así que cada boleta se
+emite a mano. **Contabilidad › Clientes › Boletas por emitir (portal MP)** junta lo que falta
+emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
+
+- **Qué aparece:** los borradores de factura con documento 39 (los del plan los crea la
+  suscripción en cada período) y las órdenes confirmadas sin factura (Book The Look, venta
+  directa, subasta y contratos del plan que todavía no tienen el borrador del período).
+- **Receptor:** RUT, nombre, dirección y comuna del cliente.
+- **Detalle:** código = código de barras del producto. Plan: "1 mes 04112026 hasta 03122026",
+  sacado de la glosa del período. Book The Look: "1000342 Conjunto Tavira" y debajo
+  "Arriendo conjunto Tavira" (venta directa y subasta: "Venta …"). Montos con IVA.
+- **Referencia:** CONTRATO / OULAPLAN202611 / 04087 (o BTLRO2026 / 1000342).
+- **Estado:**
+  - *Lista para emitir:* pago confirmado por la nota del pago BO en "paid" con la misma
+    referencia de Mercado Pago, por la liberación en la cartola o por un pago en línea de Odoo.
+  - *Folio ingresado: falta publicar:* el borrador ya tiene folio; publícalo en Odoo.
+  - *Revisar el pago:* Book The Look o venta sin referencia de pago en Odoo.
+  - *Ya tiene boleta:* hay una boleta publicada para el mismo período u orden; no la emitas.
+  - *Sin pago confirmado:* el período no tiene pago, o BO lo informa como no pagado.
+
+La fila sale de la lista cuando la factura se publica con su folio o la orden queda facturada.
+La lista se actualiza al abrir el menú, con el botón **Actualizar** y cada 2 horas.
