@@ -57,24 +57,28 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
 La fila sale de la lista cuando la factura se publica con su folio o la orden queda facturada.
 La lista se actualiza al abrir el menú, con el botón **Actualizar** y cada 2 horas.
 
-### Robot de boletas
+### Emisión en el portal (asistente del iPad)
 
-Las filas "Lista para emitir" que tienen borrador se pueden **Aprobar para el robot**
-(`scripts/boletas_mp_robot`, corre en la VM de Google Cloud con una sesión que inicia una
-persona). Al aprobar se guarda una foto de los datos; el robot la emite en el portal y Odoo
-escribe el folio en el borrador y lo publica con la fecha de emisión. La columna **Robot**
-muestra el estado y el detalle queda en **Contabilidad › Clientes › Emisiones del robot**:
+Las filas "Lista para emitir" que tienen borrador se pueden **Aprobar para emitir**. Al aprobar
+se guarda una foto de los datos. En modo **Asistido** (el de uso diario), el asistente del iPad
+(`scripts/boletas_mp_robot/ipad`, un userscript de Safari) muestra las aprobadas en el portal de
+boletas y llena el formulario. La persona presiona Previsualizar y Emitir con su propia sesión de
+Mercado Pago, y el folio vuelve a Odoo, que lo escribe en el borrador y lo publica con la fecha
+de emisión. La columna **Robot** muestra el estado y el detalle queda en
+**Contabilidad › Clientes › Emisiones del robot**:
 
-- *Aprobada* → *Ensayo OK* (en modo ensayo: formulario lleno y vista previa, sin emitir) →
-  *Emitiendo* → *Emitida* (con folio).
+- *Aprobada* → *Emitiendo* (el iPad la está llenando) → *Emitida* (con folio).
 - *Error*: no se emitió; corrige y **Volver a aprobar**.
-- *Revisar en el portal*: el robot presionó Emitir y algo no calzó, o no informó el resultado
-  en 30 minutos. Nunca se reintenta sola.
+- *Revisar en el portal*: quedó *Emitiendo* más de 30 minutos sin folio (o el robot de una VM
+  presionó Emitir y algo no calzó). Nunca se reintenta sola.
 - *Cancelada*: se quitó la aprobación, dejó de estar lista, cambiaron sus datos o se publicó
   a mano.
 
-Antes de emitir, el robot busca en Reportes del portal una boleta del mismo RUT y monto en el
-período y compara el total del formulario con Odoo. En **Contabilidad › Clientes › Robot de
-boletas MP** se elige el modo (Pausado / Ensayo / Emitir), los datos del emisor y a quién
-avisar; ahí llegan los avisos (sesión de Mercado Pago vencida, robot sin contacto por más de 2
-horas con boletas aprobadas, boletas para revisar). Ver `scripts/boletas_mp_robot/README.md`.
+Antes de llenar, Odoo revisa que la boleta siga lista y con los mismos datos; el panel compara
+el total del formulario con Odoo, y Odoo rechaza un folio que ya esté en otra boleta. En
+**Contabilidad › Clientes › Robot de boletas MP** se elige el modo (Asistido / Pausado y, para el
+robot de una VM, Ensayo / Emitir), los datos del emisor y a quién avisar.
+
+El robot de una VM (`scripts/boletas_mp_robot`) hace todo solo, pero Mercado Pago no acepta
+iniciar sesión desde servidores en la nube: queda para pruebas. Ver
+`scripts/boletas_mp_robot/README.md`.

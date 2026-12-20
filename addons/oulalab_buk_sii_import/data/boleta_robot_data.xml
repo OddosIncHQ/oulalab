@@ -5,7 +5,7 @@
         <!-- Un solo robot; sus ajustes (modo, emisor, avisos) se editan en Odoo. -->
         <record id="robot_boletas_mp" model="oulalab.boleta.robot">
             <field name="name">Robot de boletas MP</field>
-            <field name="modo">ensayo</field>
+            <field name="modo">asistido</field>
         </record>
 
         <record id="ir_cron_boleta_robot_vigilar" model="ir.cron">

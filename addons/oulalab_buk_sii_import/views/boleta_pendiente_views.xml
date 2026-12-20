@@ -11,7 +11,7 @@
                             class="btn-secondary" display="always"/>
                     <button name="action_abrir_portal" type="object" string="Abrir portal de boletas"
                             class="btn-secondary" display="always"/>
-                    <button name="action_aprobar" type="object" string="Aprobar para el robot"
+                    <button name="action_aprobar" type="object" string="Aprobar para emitir"
                             class="btn-primary"/>
                     <button name="action_quitar_aprobacion" type="object"
                             string="Quitar aprobación" class="btn-secondary"/>
@@ -48,7 +48,7 @@
                 <header>
                     <button name="action_abrir_portal" type="object" string="Abrir portal de boletas"
                             class="btn-primary"/>
-                    <button name="action_aprobar" type="object" string="Aprobar para el robot"
+                    <button name="action_aprobar" type="object" string="Aprobar para emitir"
                             class="btn-secondary"
                             invisible="estado != 'lista' or emision_estado in ('aprobada', 'ensayada', 'en_proceso')"/>
                     <button name="action_quitar_aprobacion" type="object" string="Quitar aprobación"

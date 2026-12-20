@@ -215,6 +215,8 @@
     $('exito').hidden = false;
   }
   $('aceptar').onclick = () => { $('exito').hidden = true; };
+  // La dirección del formulario en el portal real: /documento/39 (la usa el asistente del iPad).
+  if (/\/documento\/39\/?$/.test(location.pathname)) mostrar('s_form');
 </script>
 </body>
 </html>

@@ -1,20 +1,26 @@
 # -*- coding: utf-8 -*-
-"""Robot del portal de boletas de Mercado Pago: aprobación en Odoo y API para el robot.
+"""Emisión de boletas en el portal de Mercado Pago: aprobación en Odoo y API para emitir.
 
-El robot corre fuera de Odoo (scripts/boletas_mp_robot, en la VM de Google Cloud) con una
-sesión del portal que abre una persona. Odoo le entrega lo aprobado y recibe el resultado por
-JSON-RPC (métodos robot_* de oulalab.boleta.robot, con la API Key de un usuario de
-Contabilidad):
+Hay dos formas de emitir lo aprobado, según el modo del robot:
+
+* Asistido (la que se usa): el asistente del iPad (scripts/boletas_mp_robot/ipad, un userscript
+  de Safari) llena el formulario del portal con la sesión de la persona, que presiona Emitir; el
+  folio vuelve a Odoo. Usa los métodos asistente_* por la API JSON-2 con la API Key de un usuario
+  de Contabilidad. Mercado Pago no acepta iniciar sesión desde servidores en la nube, así que
+  el robot de una VM quedó para pruebas.
+* Ensayo / Emitir: el robot de una VM (scripts/boletas_mp_robot) hace todo solo, con los métodos
+  robot_*.
+
+En ambos casos:
 
 1. En "Boletas por emitir" se aprueba una boleta "Lista para emitir" que tiene borrador: queda
    una emisión con la foto de los datos aprobados (oulalab.boleta.emision).
-2. robot_ciclo entrega el modo (pausado / ensayo / emitir) y las emisiones pendientes, después
-   de revisar cada una contra la lista: si dejó de estar lista o sus datos cambiaron, no sale.
-3. robot_tomar, en modo emitir, marca la emisión "Emitiendo" antes de presionar Emitir. Una
-   emisión que queda a medias nunca se reintenta sola: pasa a "Revisar en el portal".
-4. robot_resultado: ensayo (captura de la vista previa), emitida (el folio se escribe en el
-   borrador y este se publica con la fecha de emisión, como se hace a mano), error o revisar.
-5. robot_estado es el latido del robot; si la sesión de Mercado Pago expira, Odoo avisa.
+2. Antes de trabajarla se revisa contra la lista: si dejó de estar lista o sus datos cambiaron,
+   no sale.
+3. Se marca "Emitiendo" antes de llenar (asistente) o de presionar Emitir (robot). Una emisión
+   que queda a medias nunca se reintenta sola: pasa a "Revisar en el portal".
+4. Con el folio, este se escribe en el borrador y se publica con la fecha de emisión, como se
+   hace a mano.
 """
 import base64
 import binascii
@@ -33,10 +39,12 @@ from . import boleta_formato as fmt
 _logger = logging.getLogger(__name__)
 
 MODOS = [
+    ('asistido', 'Asistido: el iPad llena el formulario y tú emites'),
     ('pausado', 'Pausado'),
-    ('ensayo', 'Ensayo: llena y previsualiza, no emite'),
-    ('emitir', 'Emitir las aprobadas'),
+    ('ensayo', 'Robot en una VM, ensayo: llena y previsualiza, no emite'),
+    ('emitir', 'Robot en una VM: emite las aprobadas'),
 ]
+MODOS_ROBOT = ('ensayo', 'emitir')
 ESTADOS_ROBOT = [
     ('nuevo', 'Sin conectar'),
     ('ok', 'Sesión activa'),
@@ -73,10 +81,10 @@ class OulalabBoletaRobot(models.Model):
 
     name = fields.Char(required=True, default='Robot de boletas MP')
     modo = fields.Selection(
-        MODOS, required=True, default='ensayo', tracking=True,
-        help='Pausado: no hace nada. Ensayo: llena el formulario de cada boleta aprobada y se '
-             'detiene en la vista previa (deja la captura en la emisión). Emitir: emite las '
-             'boletas aprobadas y registra el folio en Odoo.')
+        MODOS, required=True, default='asistido', tracking=True,
+        help='Asistido: las aprobadas aparecen en el panel de OulaLab del portal de boletas, en '
+             'Safari del iPad; el panel llena el formulario, tú presionas Emitir y el folio vuelve '
+             'a Odoo. Pausado: no se emite nada. Ensayo y Emitir son para el robot de una VM.')
     estado = fields.Selection(ESTADOS_ROBOT, default='nuevo', readonly=True, tracking=True)
     mensaje = fields.Char(readonly=True)
     ultimo_contacto = fields.Datetime(string='Último contacto', readonly=True)
@@ -189,8 +197,9 @@ class OulalabBoletaRobot(models.Model):
         Emision._vigilar()
         tareas = []
         # Esperando que una persona inicie sesión (npm run login avisa 'ok'): no abre el navegador.
-        esperando_login = robot.estado == 'login'
-        if robot.modo != 'pausado' and not esperando_login:
+        # En modo asistido (o pausado) el robot de la VM no trabaja: emite el iPad.
+        activo = robot.modo in MODOS_ROBOT and robot.estado != 'login'
+        if activo:
             estados = ['aprobada'] if robot.modo == 'ensayo' else ['aprobada', 'ensayada']
             for emision in Emision.search([('estado', 'in', estados)], order='aprobado_el, id'):
                 if len(tareas) >= max(robot.max_por_ciclo, 1):
@@ -202,15 +211,18 @@ class OulalabBoletaRobot(models.Model):
             robot.ultima_sesion_ok + timedelta(hours=max(robot.horas_chequeo, 1))
         return {
             'modo': robot.modo,
-            'reconocer': bool(robot.pedir_reconocimiento) and not esperando_login,
-            'chequear_sesion': robot.modo != 'pausado' and not esperando_login
-            and (not vence or vence <= ahora),
-            'emisor': {
-                'email': (robot.emisor_email or '').strip(),
-                'telefono': (robot.emisor_telefono or '').strip(),
-                'giro': (robot.emisor_giro or '').strip(),
-            },
+            'reconocer': bool(robot.pedir_reconocimiento) and activo,
+            'chequear_sesion': activo and (not vence or vence <= ahora),
+            'emisor': robot._emisor(),
             'tareas': tareas,
+        }
+
+    def _emisor(self):
+        self.ensure_one()
+        return {
+            'email': (self.emisor_email or '').strip(),
+            'telefono': (self.emisor_telefono or '').strip(),
+            'giro': (self.emisor_giro or '').strip(),
         }
 
     @api.model
@@ -246,9 +258,10 @@ class OulalabBoletaRobot(models.Model):
         emision = Emision.browse(int(emision_id)).exists()
         if not emision:
             return False
+        modo_robot = self._robot().modo
         if modo == 'ensayo':
-            return emision.estado == 'aprobada'
-        if modo != 'emitir' or self._robot().modo != 'emitir':
+            return modo_robot == 'ensayo' and emision.estado == 'aprobada'
+        if modo != 'emitir' or modo_robot != 'emitir':
             return False
         self.env.cr.execute('SELECT id FROM oulalab_boleta_emision WHERE id = %s FOR UPDATE',
                             [emision.id])
@@ -281,6 +294,118 @@ class OulalabBoletaRobot(models.Model):
             message_type='comment', subtype_xmlid='mail.mt_note', attachment_ids=adjuntos.ids)
         return adjuntos.ids
 
+    # ------------------------------------------------------------------
+    # API del asistente del iPad (JSON-2: /json/2/oulalab.boleta.robot/<método>)
+    # ------------------------------------------------------------------
+    @api.model
+    def _asistente_robot(self):
+        """El robot en modo asistido (si no, un error claro: así el iPad y un robot de VM nunca
+        trabajan las mismas boletas)."""
+        self._comprobar_acceso()
+        robot = self._robot()
+        if robot.modo != 'asistido':
+            raise UserError(_(
+                'El robot de boletas está en modo "%s". Para usar el asistente del iPad, cámbialo a '
+                '"Asistido" en Contabilidad → Clientes → Robot de boletas MP.', dict(MODOS)[robot.modo]))
+        robot.write({'ultimo_contacto': _ahora(), 'aviso_sin_contacto': False,
+                     'usuario_robot_id': self.env.user.id})
+        return robot
+
+    @api.model
+    def _emision_bloqueada(self, emision_id):
+        emision = self.env['oulalab.boleta.emision'].sudo().browse(int(emision_id)).exists()
+        if emision:
+            self.env.cr.execute('SELECT id FROM oulalab_boleta_emision WHERE id = %s FOR UPDATE',
+                                [emision.id])
+            emision.invalidate_recordset()
+        return emision
+
+    @api.model
+    def asistente_pendientes(self):
+        """Lo que el panel del iPad muestra: las aprobadas (revisadas contra "Boletas por
+        emitir") y las que quedaron a medias, con los datos para el portal y los del emisor."""
+        robot = self._asistente_robot()
+        Emision = self.env['oulalab.boleta.emision'].sudo()
+        Emision._vigilar()
+        boletas = []
+        for emision in Emision.search([('estado', 'in', ACTIVAS)], order='aprobado_el, id'):
+            if emision.estado == 'en_proceso' or emision._revalidar():
+                boletas.append(emision._para_asistente())
+        return {'usuario': self.env.user.name, 'emisor': robot._emisor(), 'boletas': boletas}
+
+    @api.model
+    def asistente_tomar(self, emision_id):
+        """Antes de llenar el formulario: marca la emisión "Emitiendo" (si ya lo estaba, la
+        retoma). Devuelve {'ok', 'motivo', 'boleta', 'emisor'}."""
+        robot = self._asistente_robot()
+        emision = self._emision_bloqueada(emision_id)
+        no = {'ok': False, 'boleta': None, 'emisor': None}
+        if not emision:
+            return dict(no, motivo=_('La emisión ya no existe en Odoo.'))
+        if emision.estado not in ACTIVAS:
+            return dict(no, motivo=_('Está "%(e)s": no se puede emitir. %(m)s',
+                                     e=dict(ESTADOS_EMISION)[emision.estado], m=emision.mensaje or ''))
+        if emision.estado != 'en_proceso' and not emision._revalidar():
+            return dict(no, motivo=emision.mensaje)
+        emision.write({'estado': 'en_proceso', 'tomado_el': _ahora(),
+                       'mensaje': _('Llenando el formulario en el iPad…')})
+        return {'ok': True, 'motivo': '', 'boleta': emision._para_asistente(),
+                'emisor': robot._emisor()}
+
+    @api.model
+    def asistente_soltar(self, emision_id, motivo=''):
+        """La persona no la emitió (o el formulario no se pudo llenar): vuelve a la cola."""
+        self._asistente_robot()
+        emision = self._emision_bloqueada(emision_id)
+        if not emision or emision.estado != 'en_proceso':
+            return False
+        texto = _('Devuelta a la cola desde el iPad: no se emitió.')
+        if motivo:
+            texto = f'{texto} {str(motivo)[:300]}'
+        emision.write({'estado': 'aprobada', 'tomado_el': False, 'mensaje': texto})
+        emision.message_post(body=texto, message_type='comment', subtype_xmlid='mail.mt_note')
+        return True
+
+    @api.model
+    def asistente_folio(self, emision_id, folio):
+        """La persona emitió en el portal: el folio se escribe en el borrador y este se publica
+        con la fecha de hoy en Chile. Devuelve {'ok', 'folio', 'publicada', 'boleta', 'mensaje'}."""
+        self._asistente_robot()
+        emision = self._emision_bloqueada(emision_id)
+        if not emision:
+            raise UserError(_('La emisión %s ya no existe en Odoo.', emision_id))
+        digitos = re.sub(r'\D', '', str(folio or ''))
+        if not digitos or int(digitos) <= 0:
+            raise UserError(_('El folio "%s" no es válido.', folio))
+        nuevo = f'{int(digitos):06d}'
+        if emision.estado == 'emitida':
+            if emision.folio == nuevo:
+                return emision._resultado_asistente()  # doble toque: ya quedó registrada
+            raise UserError(_('%(o)s ya quedó emitida con el folio %(f)s.', o=emision.origen,
+                              f=emision.folio))
+        if emision.estado not in ('en_proceso', 'revisar'):
+            raise UserError(_('%(o)s está "%(e)s": no se le registra un folio.', o=emision.origen,
+                              e=dict(ESTADOS_EMISION)[emision.estado]))
+        move = emision.move_id
+        prefijo = move.l10n_latam_document_type_id.doc_code_prefix if move else ''
+        if prefijo:
+            # El número del documento no se guarda aparte: va en el nombre ("BEL 017046").
+            otra = self.env['account.move'].sudo().search([
+                ('id', '!=', move.id), ('state', '=', 'posted'),
+                ('company_id', '=', move.company_id.id),
+                ('l10n_latam_document_type_id', '=', move.l10n_latam_document_type_id.id),
+                ('name', 'in', [f'{prefijo} {nuevo}', f'{prefijo} {int(digitos)}']),
+            ], limit=1)
+            if otra:
+                raise UserError(_('El folio %(f)s ya está en %(b)s: revisa el número.', f=nuevo,
+                                  b=otra.name))
+        hoy = fields.Date.context_today(self.with_context(tz='America/Santiago'))
+        emision._aplicar_resultado({
+            'estado': 'emitida', 'folio': nuevo, 'fecha': fields.Date.to_string(hoy),
+            'mensaje': _('Emitida desde el iPad con folio %s.', nuevo),
+        })
+        return emision._resultado_asistente()
+
     @api.model
     def _cron_vigilar(self):
         """Saca de "Emitiendo" lo que quedó a medias y avisa si el robot dejó de conectarse
@@ -288,7 +413,9 @@ class OulalabBoletaRobot(models.Model):
         Emision = self.env['oulalab.boleta.emision'].sudo()
         Emision._vigilar()
         robot = self._robot()
-        if robot.modo == 'pausado' or robot.aviso_sin_contacto:
+        # En modo asistido nadie "se conecta" solo: las aprobadas esperan a que la persona
+        # abra el portal en el iPad.
+        if robot.modo not in MODOS_ROBOT or robot.aviso_sin_contacto:
             return
         pendientes = Emision.search_count([('estado', 'in', ('aprobada', 'ensayada'))])
         limite = _ahora() - timedelta(hours=HORAS_SIN_CONTACTO)
@@ -342,6 +469,10 @@ class OulalabBoletaEmision(models.Model):
         """Crea una emisión por cada fila lista. Devuelve (emisiones, [(origen, motivo)])."""
         Fila = self.env['oulalab.boleta.pendiente'].sudo()
         nombres_estado = dict(Fila._fields['estado'].selection)
+        if self.env['oulalab.boleta.robot']._robot().modo == 'asistido':
+            aviso = _('Aprobada: emítela desde el portal de boletas en el iPad (panel de OulaLab).')
+        else:
+            aviso = _('Aprobada: el robot la toma en su próximo ciclo.')
         creadas, omitidas = self.browse(), []
         for fila in filas:
             origen = fila.origen or str(fila.id)
@@ -372,7 +503,7 @@ class OulalabBoletaEmision(models.Model):
                 'datos': self._json(datos),
                 'aprobado_por': self.env.user.id,
                 'aprobado_el': _ahora(),
-                'mensaje': _('Aprobada: el robot la toma en su próximo ciclo.'),
+                'mensaje': aviso,
             })
             creadas |= emision
         return creadas, omitidas
@@ -438,6 +569,29 @@ class OulalabBoletaEmision(models.Model):
     def _cerrar(self, estado, mensaje):
         self.write({'estado': estado, 'mensaje': mensaje})
         self.message_post(body=mensaje, message_type='comment', subtype_xmlid='mail.mt_note')
+
+    def _para_asistente(self):
+        self.ensure_one()
+        return {
+            'id': self.id,
+            'origen': self.origen or '',
+            'cliente': self.partner_id.display_name or '',
+            'total': self.total,
+            'estado': self.estado,
+            'mensaje': self.mensaje or '',
+            'datos': json.loads(self.datos or '{}'),
+        }
+
+    def _resultado_asistente(self):
+        self.ensure_one()
+        move = self.move_id
+        return {
+            'ok': True,
+            'folio': self.folio or '',
+            'publicada': bool(move) and move.state == 'posted',
+            'boleta': move.name if move else '',
+            'mensaje': self.mensaje or '',
+        }
 
     # ------------------------------------------------------------------
     # Botones
@@ -589,7 +743,14 @@ class OulalabBoletaEmision(models.Model):
         limite = _ahora() - timedelta(minutes=MINUTOS_SIN_RESULTADO)
         colgadas = self.search([('estado', '=', 'en_proceso'), ('tomado_el', '<', limite)])
         robot = self.env['oulalab.boleta.robot']._robot()
+        if robot.modo == 'asistido':
+            texto = _('Se empezó a llenar en el iPad hace más de %s minutos y no se registró el '
+                      'folio. Revisa en el portal (Reportes) si se emitió: si se emitió, registra '
+                      'el folio desde el panel del iPad; si no, vuelve a aprobarla.',
+                      MINUTOS_SIN_RESULTADO)
+        else:
+            texto = _('El robot no informó el resultado: revisa en el portal si se emitió antes '
+                      'de volver a aprobarla.')
         for emision in colgadas:
-            emision._cerrar('revisar', _('El robot no informó el resultado: revisa en el portal '
-                                         'si se emitió antes de volver a aprobarla.'))
+            emision._cerrar('revisar', texto)
             robot._avisar(_('Boleta %s: revisar en el portal', emision.origen), emision.mensaje)
