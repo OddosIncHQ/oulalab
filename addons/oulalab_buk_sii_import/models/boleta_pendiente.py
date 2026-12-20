@@ -109,7 +109,7 @@ class OulalabBoletaPendiente(models.Model):
         creadas, omitidas = self.env['oulalab.boleta.emision']._aprobar_filas(self)
         partes = []
         if creadas:
-            partes.append(_('%s aprobada(s) para el robot.', len(creadas)))
+            partes.append(_('%s aprobada(s) para emitir.', len(creadas)))
         if omitidas:
             partes.append(_('No se aprobaron: %s', '; '.join(f'{o}: {m}' for o, m in omitidas)))
         return {

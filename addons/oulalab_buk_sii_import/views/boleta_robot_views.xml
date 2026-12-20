@@ -104,8 +104,8 @@
         <field name="search_view_id" ref="view_boleta_emision_search"/>
         <field name="help" type="html">
             <p class="o_view_nocontent_smiling_face">Todavía no hay boletas aprobadas</p>
-            <p>En "Boletas por emitir", selecciona las que están listas y usa "Aprobar para el
-                robot".</p>
+            <p>En "Boletas por emitir", selecciona las que están listas y usa "Aprobar para
+                emitir".</p>
         </field>
     </record>
 
@@ -118,8 +118,9 @@
                 <header>
                     <button name="action_pedir_reconocimiento" type="object"
                             string="Reconocer el portal" class="btn-secondary"
-                            invisible="pedir_reconocimiento"/>
-                    <field name="estado" widget="statusbar" statusbar_visible="nuevo,ok,login"/>
+                            invisible="pedir_reconocimiento or modo in ('asistido', 'pausado')"/>
+                    <field name="estado" widget="statusbar" statusbar_visible="nuevo,ok,login"
+                           invisible="modo in ('asistido', 'pausado')"/>
                 </header>
                 <sheet>
                     <div class="oe_button_box" name="button_box">
@@ -131,7 +132,14 @@
                     <div class="oe_title">
                         <h1><field name="name"/></h1>
                     </div>
-                    <div class="alert alert-warning" role="alert" invisible="estado != 'login'">
+                    <div class="alert alert-info" role="alert" invisible="modo != 'asistido'">
+                        <b>Modo asistido.</b> Abre el portal de boletas en Safari del iPad, con el
+                        asistente de OulaLab instalado (app Userscripts). El panel muestra las
+                        boletas aprobadas y llena el formulario. Tú presionas Previsualizar y
+                        Emitir, y el folio vuelve a Odoo, que publica la boleta.
+                    </div>
+                    <div class="alert alert-warning" role="alert"
+                         invisible="estado != 'login' or modo not in ('ensayo', 'emitir')">
                         La sesión de Mercado Pago expiró o pide verificarla: inicia sesión desde
                         Cloud Shell (README del robot). Mientras tanto no se emite nada.
                     </div>
@@ -142,9 +150,9 @@
                     <group>
                         <group string="Funcionamiento">
                             <field name="modo" widget="radio"/>
-                            <field name="mensaje"/>
+                            <field name="mensaje" invisible="modo in ('asistido', 'pausado')"/>
                             <field name="ultimo_contacto"/>
-                            <field name="ultima_sesion_ok"/>
+                            <field name="ultima_sesion_ok" invisible="modo in ('asistido', 'pausado')"/>
                             <field name="usuario_robot_id"/>
                         </group>
                         <group string="Datos del emisor en el portal">
@@ -154,8 +162,8 @@
                         </group>
                         <group string="Avisos y límites">
                             <field name="responsable_ids" widget="many2many_tags"/>
-                            <field name="max_por_ciclo"/>
-                            <field name="horas_chequeo"/>
+                            <field name="max_por_ciclo" invisible="modo in ('asistido', 'pausado')"/>
+                            <field name="horas_chequeo" invisible="modo in ('asistido', 'pausado')"/>
                             <field name="pedir_reconocimiento" invisible="1"/>
                         </group>
                     </group>

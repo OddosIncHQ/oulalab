@@ -1,11 +1,17 @@
 # Robot de boletas del portal de Mercado Pago
 
+> **Uso diario: el asistente del iPad** ([`ipad/`](ipad/README.md)). Mercado Pago no acepta
+> que el robot inicie sesión desde servidores en la nube: lo rechazó desde Estados Unidos y desde
+> Santiago ("Alcanzaste el límite de intentos"). El asistente llena el formulario en Safari del
+> iPad, con tu sesión de siempre, y tú presionas Emitir. Lo que sigue (el robot en una VM) queda
+> para pruebas; no lo uses mientras el robot de Odoo esté en modo **Asistido**.
+
 El portal de boletas de Mercado Pago (gestion-boletas-mercadopago.qpos.cl) no tiene API ni
 carga por archivo. Este robot hace lo mismo que una persona en ese portal, con la sesión que
 tú inicias, y solo con las boletas que apruebas en Odoo:
 
 1. En Odoo, **Contabilidad › Clientes › Boletas por emitir (portal MP)**, seleccionas las
-   boletas "Lista para emitir" y presionas **Aprobar para el robot**. Odoo guarda una foto de
+   boletas "Lista para emitir" y presionas **Aprobar para emitir**. Odoo guarda una foto de
    los datos aprobados.
 2. Cada 10 minutos el robot pregunta a Odoo si hay boletas aprobadas. Antes de emitir, Odoo
    revisa que sigan listas y con los mismos datos; si algo cambió, la saca de la cola.
@@ -17,8 +23,9 @@ tú inicias, y solo con las boletas que apruebas en Odoo:
    Reportes y lo devuelve a Odoo, que lo escribe en el borrador y lo publica con la fecha de
    emisión (lo mismo que haces a mano).
 
-El modo (Pausado / Ensayo / Emitir), el correo, el teléfono y el giro del emisor se cambian en
-Odoo: **Contabilidad › Clientes › Robot de boletas MP**. No hace falta entrar a la VM.
+El modo (Asistido / Pausado / Ensayo / Emitir), el correo, el teléfono y el giro del emisor se
+cambian en Odoo: **Contabilidad › Clientes › Robot de boletas MP**. En modo Asistido el robot
+de una VM no trabaja.
 
 ## Seguridad
 

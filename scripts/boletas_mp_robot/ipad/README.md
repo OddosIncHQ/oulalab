@@ -1,0 +1,104 @@
+# Asistente de boletas del iPad
+
+Un userscript de Safari (`oulalab-boletas.user.js`) que agrega un panel de OulaLab al portal de
+boletas de Mercado Pago (gestion-boletas-mercadopago.qpos.cl). El panel muestra las boletas
+aprobadas en Odoo y llena el formulario "Boleta Afecta (39)" con sus datos. **Tú presionas
+Previsualizar y Emitir**: el asistente nunca emite. Después lee el folio, te pide confirmarlo y
+lo registra en Odoo, que publica la boleta con ese número.
+
+Funciona con tu sesión de Mercado Pago de siempre, en tu iPad. El robot de una VM no sirvió
+porque Mercado Pago no acepta iniciar sesión desde servidores en la nube.
+
+## Cómo se usa
+
+1. En Odoo, **Contabilidad › Clientes › Boletas por emitir (portal MP)**: selecciona las
+   "Lista para emitir" y presiona **Aprobar para emitir**.
+2. En el iPad, abre el portal de boletas en **Safari**. Abajo a la derecha aparece el panel
+   **OulaLab · Boletas** con las aprobadas.
+3. Toca **Llenar**. Odoo la marca "Emitiendo" y el panel abre el formulario y lo completa:
+   - medio de pago y datos del emisor;
+   - receptor;
+   - líneas, con descripción y % de descuento;
+   - referencia del contrato.
+
+   Al final compara el total del portal con el de Odoo. Si algo no calza, se detiene y lo dice.
+4. Revisa y presiona **Previsualizar Documento** y **Emitir** en el portal.
+5. El panel muestra el folio que leyó del portal. Toca **Registrar en Odoo** y verás, por
+   ejemplo, "✅ BEL 017046 quedó publicada en Odoo".
+6. **Siguiente boleta** abre un formulario nuevo.
+
+Otros botones del panel:
+
+- **No la voy a emitir / Devolver a la cola**: la boleta vuelve a la lista de aprobadas en Odoo.
+- **Registrar el folio a mano**: si el panel no ve el folio, por ejemplo si el portal lo
+  muestra en una ventana del sistema. Lo encuentras en Reportes.
+- **Diagnóstico**: manda a Odoo (Robot de boletas MP) la estructura del formulario vacío, con
+  sus etiquetas y campos y sin datos de clientes. Sirve para ajustar el asistente si un campo
+  no se encuentra.
+- **⇅** mueve el panel arriba o abajo; **–** lo minimiza; **⚙︎** es la conexión con Odoo.
+
+Si la página se recarga con una boleta a medias, el panel retoma donde iba. Una boleta que
+queda "Emitiendo" más de 30 minutos sin folio pasa a "Revisar en el portal" y Odoo avisa. Aún
+se le puede registrar el folio desde el panel.
+
+## Instalación (una vez)
+
+1. **App:** instala **Userscripts**, de Justin Wasack, desde el App Store. Es gratuita y de
+   código abierto.
+2. **Extensión:** en **Ajustes › Apps › Safari › Extensiones › Userscripts** (en versiones
+   anteriores de iPadOS, **Ajustes › Safari › Extensiones**), actívala. Dale permiso para
+   **todos los sitios web**, o al menos para el portal de boletas y para tu Odoo, porque el
+   panel habla con Odoo desde la extensión.
+3. **Script:** en Safari, abre esta dirección:
+
+   ```
+   https://raw.githubusercontent.com/OddosIncHQ/oulalab/main/scripts/boletas_mp_robot/ipad/oulalab-boletas.user.js
+   ```
+
+   Toca el ícono de extensiones de la barra de direcciones (la pieza de rompecabezas o **Aa**)
+   y luego **Userscripts › Install**.
+4. **API Key:** en Odoo, en tu avatar › **Mis preferencias** › **Seguridad de la cuenta** ›
+   **Nueva clave API**:
+   - nombre: "iPad boletas";
+   - la duración más larga que permita Odoo.
+
+   Copia la clave: Odoo la muestra una sola vez. El usuario debe tener acceso a Contabilidad.
+5. **Conexión:** abre el portal de boletas en Safari. En el panel, en **⚙︎**:
+   - **Dirección de Odoo**: la de tu Odoo, por ejemplo `https://tu-empresa.odoo.com`;
+   - **API Key**: pega la clave.
+
+   Toca **Guardar y probar**. Debe decir "Conectado a Odoo como …".
+6. **Modo:** en Odoo, en **Contabilidad › Clientes › Robot de boletas MP**, el modo debe ser
+   **Asistido**. La actualización del módulo (1.7.0) lo deja así si estaba en Ensayo.
+
+La API Key queda guardada solo en la extensión de este iPad. Para quitarla: **⚙︎ › Borrar la
+API Key de este iPad**. También puedes revocarla en Odoo.
+
+## Problemas comunes
+
+| El panel dice | Qué hacer |
+| --- | --- |
+| Odoo no aceptó la API Key | Venció o quedó mal copiada. Crea otra en Odoo y guárdala en ⚙︎. Odoo limita su duración, así que hay que renovarla cada cierto tiempo. |
+| Sin conexión con Odoo | Revisa internet y que Userscripts tenga permiso en el sitio de Odoo (paso 2). |
+| El robot de boletas está en modo "…" | Cambia el modo a **Asistido** en Odoo. |
+| No encontré "…" en el portal / … quedó como … | El portal cambió o tiene algo distinto. Toca **Enviar diagnóstico a Odoo** y avisa. No emitas ese formulario. |
+| El total del portal no calza con Odoo | No emitas. Revisa la boleta en Odoo (precio, descuento, cliente) o **Devolver a la cola**. |
+
+## Actualizaciones
+
+El script declara `@updateURL` (`oulalab-boletas.meta.js`). Si sube `@version`, Userscripts
+puede actualizarlo; si no lo hace solo, vuelve a abrir la dirección del paso 3 e instálalo de
+nuevo.
+
+## Pruebas
+
+`npm test` (en `scripts/boletas_mp_robot`) incluye `test/asistente.test.js`. Carga el script en
+Chrome sin ventana sobre el portal simulado, con la API de Userscripts simulada y un Odoo falso.
+Prueba:
+
+- la conexión;
+- el llenado de un plan y de un Book The Look con descuento;
+- que el total que no calza no se deja emitir;
+- la lectura del folio, sin confundir la vista previa ni la referencia;
+- el folio a mano y la API Key rechazada;
+- el diagnóstico sin datos de clientes.
