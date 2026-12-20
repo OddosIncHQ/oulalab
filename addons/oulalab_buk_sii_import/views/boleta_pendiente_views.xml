@@ -11,6 +11,10 @@
                             class="btn-secondary" display="always"/>
                     <button name="action_abrir_portal" type="object" string="Abrir portal de boletas"
                             class="btn-secondary" display="always"/>
+                    <button name="action_aprobar" type="object" string="Aprobar para el robot"
+                            class="btn-primary"/>
+                    <button name="action_quitar_aprobacion" type="object"
+                            string="Quitar aprobación" class="btn-secondary"/>
                 </header>
                 <field name="estado_orden" column_invisible="True"/>
                 <field name="estado" widget="badge"
@@ -23,8 +27,14 @@
                 <field name="nombre"/>
                 <field name="rut"/>
                 <field name="total" sum="Total"/>
+                <field name="emision_estado" widget="badge" optional="show"
+                       decoration-success="emision_estado == 'emitida'"
+                       decoration-info="emision_estado in ('aprobada', 'ensayada', 'en_proceso')"
+                       decoration-warning="emision_estado == 'revisar'"
+                       decoration-danger="emision_estado == 'error'"/>
                 <field name="pago"/>
                 <field name="aviso" optional="show"/>
+                <field name="email" optional="hide"/>
                 <field name="tipo" optional="hide"/>
             </list>
         </field>
@@ -38,6 +48,12 @@
                 <header>
                     <button name="action_abrir_portal" type="object" string="Abrir portal de boletas"
                             class="btn-primary"/>
+                    <button name="action_aprobar" type="object" string="Aprobar para el robot"
+                            class="btn-secondary"
+                            invisible="estado != 'lista' or emision_estado in ('aprobada', 'ensayada', 'en_proceso')"/>
+                    <button name="action_quitar_aprobacion" type="object" string="Quitar aprobación"
+                            class="btn-secondary"
+                            invisible="emision_estado not in ('aprobada', 'ensayada')"/>
                     <button name="action_abrir_origen" type="object" string="Abrir en Odoo"
                             class="btn-secondary"/>
                 </header>
@@ -59,6 +75,7 @@
                             <field name="nombre" widget="CopyClipboardChar"/>
                             <field name="direccion" widget="CopyClipboardChar"/>
                             <field name="comuna" widget="CopyClipboardChar"/>
+                            <field name="email" widget="CopyClipboardChar"/>
                         </group>
                         <group string="Referencias a otros documentos">
                             <field name="doc_ref" widget="CopyClipboardChar"/>
@@ -73,7 +90,8 @@
                             <field name="detalle" widget="CopyClipboardChar"/>
                             <field name="detalle_adicional" widget="CopyClipboardChar"/>
                             <field name="valor_unitario" widget="CopyClipboardChar"/>
-                            <field name="descuento" widget="CopyClipboardChar"/>
+                            <field name="descuento_pct" widget="CopyClipboardChar"/>
+                            <field name="descuento"/>
                             <field name="subtotal"/>
                         </list>
                         <form string="Línea">
@@ -83,7 +101,8 @@
                                 <field name="detalle" widget="CopyClipboardChar"/>
                                 <field name="detalle_adicional" widget="CopyClipboardChar"/>
                                 <field name="valor_unitario" widget="CopyClipboardChar"/>
-                                <field name="descuento" widget="CopyClipboardChar"/>
+                                <field name="descuento_pct" widget="CopyClipboardChar"/>
+                                <field name="descuento"/>
                                 <field name="subtotal"/>
                             </group>
                         </form>
@@ -98,6 +117,8 @@
                             <field name="partner_id"/>
                             <field name="move_id"/>
                             <field name="order_id"/>
+                            <field name="emision_estado"/>
+                            <field name="emision_id"/>
                         </group>
                     </group>
                 </sheet>

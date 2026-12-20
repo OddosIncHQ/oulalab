@@ -8,3 +8,5 @@ access_mp_settlement_import_wizard_user,mp.settlement.import.wizard user,model_m
 access_account_daily_import_wizard_user,account.daily.import.wizard user,model_account_daily_import_wizard,account.group_account_invoice,1,1,1,1
 access_oulalab_boleta_pendiente_user,oulalab.boleta.pendiente user,model_oulalab_boleta_pendiente,account.group_account_invoice,1,0,0,0
 access_oulalab_boleta_pendiente_linea_user,oulalab.boleta.pendiente.linea user,model_oulalab_boleta_pendiente_linea,account.group_account_invoice,1,0,0,0
+access_oulalab_boleta_robot_user,oulalab.boleta.robot user,model_oulalab_boleta_robot,account.group_account_invoice,1,1,0,0
+access_oulalab_boleta_emision_user,oulalab.boleta.emision user,model_oulalab_boleta_emision,account.group_account_invoice,1,1,1,0

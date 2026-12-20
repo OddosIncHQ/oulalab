@@ -32,11 +32,14 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
 - **Qué aparece:** los borradores de factura con documento 39 (los del plan los crea la
   suscripción en cada período) y las órdenes confirmadas sin factura (Book The Look, venta
   directa, subasta y contratos del plan que todavía no tienen el borrador del período).
-- **Receptor:** RUT, nombre, dirección y comuna del cliente.
+- **Receptor:** RUT, nombre, dirección, comuna y correo del cliente. Si la boleta lleva RUT y
+  el cliente no tiene dirección, la fila lo avisa (el portal la exige).
 - **Detalle:** código = código del producto (referencia interna): el plan ("202605PREMIUM") o
   la prenda ("PV26SHN-…"). Plan: "1 mes 04112026 hasta 03122026", sacado de la glosa del
   período. Book The Look: "1000342 Conjunto Tavira" y debajo "Arriendo conjunto Tavira" (venta
-  directa y subasta: "Venta …"). Montos con IVA.
+  directa y subasta: "Venta …"). Montos con IVA. El descuento va también como porcentaje
+  ("% Dcto.", que es lo que pide el portal); si el porcentaje no da el mismo monto, la fila lo
+  avisa.
 - **Precio de Book The Look:** valor unitario = precio público de la prenda (su precio de
   arriendo en Odoo) y la diferencia con lo cobrado como descuento. Si la prenda no tiene precio
   de arriendo y la clienta era suscriptora activa, el precio público se calcula como lo cobrado
@@ -53,3 +56,25 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
 
 La fila sale de la lista cuando la factura se publica con su folio o la orden queda facturada.
 La lista se actualiza al abrir el menú, con el botón **Actualizar** y cada 2 horas.
+
+### Robot de boletas
+
+Las filas "Lista para emitir" que tienen borrador se pueden **Aprobar para el robot**
+(`scripts/boletas_mp_robot`, corre en la VM de Google Cloud con una sesión que inicia una
+persona). Al aprobar se guarda una foto de los datos; el robot la emite en el portal y Odoo
+escribe el folio en el borrador y lo publica con la fecha de emisión. La columna **Robot**
+muestra el estado y el detalle queda en **Contabilidad › Clientes › Emisiones del robot**:
+
+- *Aprobada* → *Ensayo OK* (en modo ensayo: formulario lleno y vista previa, sin emitir) →
+  *Emitiendo* → *Emitida* (con folio).
+- *Error*: no se emitió; corrige y **Volver a aprobar**.
+- *Revisar en el portal*: el robot presionó Emitir y algo no calzó, o no informó el resultado
+  en 30 minutos. Nunca se reintenta sola.
+- *Cancelada*: se quitó la aprobación, dejó de estar lista, cambiaron sus datos o se publicó
+  a mano.
+
+Antes de emitir, el robot busca en Reportes del portal una boleta del mismo RUT y monto en el
+período y compara el total del formulario con Odoo. En **Contabilidad › Clientes › Robot de
+boletas MP** se elige el modo (Pausado / Ensayo / Emitir), los datos del emisor y a quién
+avisar; ahí llegan los avisos (sesión de Mercado Pago vencida, robot sin contacto por más de 2
+horas con boletas aprobadas, boletas para revisar). Ver `scripts/boletas_mp_robot/README.md`.

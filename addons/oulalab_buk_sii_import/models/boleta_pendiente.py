@@ -20,13 +20,17 @@ Cada fila dice si el pago está confirmado, para no emitir una boleta que no se 
 También marca los borradores que ya tienen folio (falta publicarlos) y los que ya tienen una
 boleta publicada para el mismo período u orden (para no duplicar). Una fila sale de la lista
 cuando la factura se publica con su folio o la orden queda facturada.
+
+Las filas "Lista para emitir" con borrador se pueden aprobar para que el robot del portal las
+emita (ver boleta_robot.py).
 """
 import logging
 from datetime import timedelta
 
-from odoo import api, fields, models
+from odoo import _, api, fields, models
 
 from . import boleta_formato as fmt
+from .boleta_robot import ESTADOS_EMISION
 
 _logger = logging.getLogger(__name__)
 
@@ -71,6 +75,7 @@ class OulalabBoletaPendiente(models.Model):
     nombre = fields.Char(string='Nombre', readonly=True)
     direccion = fields.Char(string='Dirección', readonly=True)
     comuna = fields.Char(string='Comuna', readonly=True)
+    email = fields.Char(string='Correo', readonly=True)
     doc_ref = fields.Char(string='Doc. Ref.', readonly=True)
     folio_ref = fields.Char(string='Folio (ref.)', readonly=True)
     cod_ref = fields.Char(string='Cod Ref', readonly=True)
@@ -79,10 +84,51 @@ class OulalabBoletaPendiente(models.Model):
     aviso = fields.Char(string='Revisar', readonly=True)
     linea_ids = fields.One2many('oulalab.boleta.pendiente.linea', 'boleta_id', string='Detalle',
                                 readonly=True)
+    emision_id = fields.Many2one('oulalab.boleta.emision', string='Emisión del robot',
+                                 compute='_compute_emision')
+    emision_estado = fields.Selection(ESTADOS_EMISION, string='Robot', compute='_compute_emision')
+
+    def _compute_emision(self):
+        """Última emisión del robot para el borrador de cada fila."""
+        ultima = {}
+        moves = self.move_id
+        if moves:
+            for emision in self.env['oulalab.boleta.emision'].sudo().search(
+                    [('move_id', 'in', moves.ids)], order='id desc'):
+                ultima.setdefault(emision.move_id.id, emision)
+        for fila in self:
+            emision = ultima.get(fila.move_id.id) if fila.move_id else False
+            fila.emision_id = emision or False
+            fila.emision_estado = emision.estado if emision else False
 
     # ------------------------------------------------------------------
     # Acciones
     # ------------------------------------------------------------------
+    def action_aprobar(self):
+        """Aprueba las filas seleccionadas para que el robot las emita en el portal."""
+        creadas, omitidas = self.env['oulalab.boleta.emision']._aprobar_filas(self)
+        partes = []
+        if creadas:
+            partes.append(_('%s aprobada(s) para el robot.', len(creadas)))
+        if omitidas:
+            partes.append(_('No se aprobaron: %s', '; '.join(f'{o}: {m}' for o, m in omitidas)))
+        return {
+            'type': 'ir.actions.client',
+            'tag': 'display_notification',
+            'params': {
+                'title': _('Robot de boletas'),
+                'message': ' '.join(partes) or _('Nada que aprobar.'),
+                'type': 'warning' if omitidas else 'success',
+                'sticky': bool(omitidas),
+                'next': {'type': 'ir.actions.client', 'tag': 'reload'},
+            },
+        }
+
+    def action_quitar_aprobacion(self):
+        activas = self.emision_id.filtered(lambda e: e.estado in ('aprobada', 'ensayada'))
+        activas.action_cancelar()
+        return {'type': 'ir.actions.client', 'tag': 'reload'}
+
     @api.model
     def action_abrir(self):
         """Menú: actualiza la lista y la abre."""
@@ -156,6 +202,7 @@ class OulalabBoletaPendiente(models.Model):
             else:
                 por_clave[clave] = rec
         for clave, vals in filas.items():
+            vals.pop('portal_lineas', None)
             lineas = vals.pop('lineas')
             vals['linea_ids'] = [(5, 0, 0)] + [(0, 0, linea) for linea in lineas]
             if clave in por_clave:
@@ -218,14 +265,56 @@ class OulalabBoletaPendiente(models.Model):
         vals.update({'estado': estado, 'estado_orden': ORDEN_ESTADO[estado], 'pago': pago})
         return vals
 
+    @api.model
+    def _datos_para_portal(self, vals, move=None):
+        """Lo que el robot escribe en el formulario del portal, a partir de una fila armada por
+        _datos_borrador: es la foto que queda guardada al aprobar. Nombre y comuna van en
+        mayúsculas, como en las boletas emitidas a mano."""
+        receptor = None
+        if vals.get('rut'):
+            receptor = {
+                'rut': vals['rut'],
+                'nombre': (vals.get('nombre') or '').strip().upper(),
+                'direccion': (vals.get('direccion') or '').strip(),
+                'comuna': (vals.get('comuna') or '').strip().upper(),
+                'email': (vals.get('email') or '').strip(),
+            }
+        referencia = None
+        if vals.get('doc_ref'):
+            referencia = {
+                'tipo': fmt.DOC_REF_PORTAL.get(vals['doc_ref'], ''),
+                'nombre': vals['doc_ref'],
+                'folio': vals.get('folio_ref') or '',
+                'codigo': vals.get('cod_ref') or '',
+            }
+        inicio = None
+        if move:
+            inicio = next((p[1] for p in (fmt.periodo_glosa(linea.name)
+                                          for linea in move.invoice_line_ids) if p), None)
+        fecha = vals.get('fecha')
+        return {
+            'version': 1,
+            'origen': vals.get('origen') or '',
+            'tipo': vals.get('tipo') or '',
+            'fecha': fields.Date.to_string(fecha) if fecha else '',
+            'periodo_inicio': fields.Date.to_string(inicio) if inicio else '',
+            'receptor': receptor,
+            'lineas': vals.get('portal_lineas') or [],
+            'referencia': referencia,
+            'total': vals.get('total') or 0,
+        }
+
     def _base(self, partner, origen, tipo, items, fecha):
         doc_ref, folio_ref, cod_ref = fmt.referencia(origen)
         suscriptora = tipo == 'btl' and self._es_suscriptora(partner, fecha)
         lineas = self._lineas(items, tipo, cod_ref, suscriptora)
         rut = fmt.formato_rut(partner.vat)
+        direccion = ', '.join(filter(None, [partner.street, partner.street2]))
         avisos = []
         if not rut:
             avisos.append('Cliente sin RUT: la boleta sale sin receptor.')
+        elif not direccion:
+            avisos.append('Cliente sin dirección: el portal la exige si la boleta lleva RUT.')
         if not lineas:
             avisos.append('Sin líneas con monto.')
         if tipo == 'plan' and any(not linea['detalle'] for linea in lineas):
@@ -234,6 +323,8 @@ class OulalabBoletaPendiente(models.Model):
             avisos.append('Hay un producto sin código.')
         if any(linea['_origen_precio'] == 'suscriptora' for linea in lineas):
             avisos.append('Precio público calculado: lo cobrado a una suscriptora activa + 20 %.')
+        if any(not linea['_pct_exacto'] for linea in lineas):
+            avisos.append('El descuento no es un % exacto: el portal calcularía otro monto.')
         return {
             'origen': origen,
             'tipo': tipo,
@@ -241,14 +332,25 @@ class OulalabBoletaPendiente(models.Model):
             'fecha': fecha or False,
             'rut': rut,
             'nombre': partner.name or '',
-            'direccion': ', '.join(filter(None, [partner.street, partner.street2])),
+            'direccion': direccion,
             'comuna': partner.city or '',
+            'email': (partner.email or '').strip(),
             'doc_ref': doc_ref,
             'folio_ref': folio_ref,
             'cod_ref': cod_ref,
             'total': sum(linea['_subtotal'] for linea in lineas),
             'aviso': '; '.join(avisos),
             'lineas': [{k: v for k, v in linea.items() if not k.startswith('_')} for linea in lineas],
+            'portal_lineas': [{
+                'codigo': linea['codigo'],
+                'detalle': linea['detalle'],
+                'descripcion': linea['detalle_adicional'] or '',
+                'cantidad': linea['_cantidad'],
+                'precio': linea['_unitario'],
+                'descuento': linea['_descuento'],
+                'descuento_pct': linea['_pct'],
+                'subtotal': linea['_subtotal'],
+            } for linea in lineas],
         }
 
     def _lineas(self, items, tipo, cod_ref, suscriptora=False):
@@ -282,6 +384,8 @@ class OulalabBoletaPendiente(models.Model):
                 'detalle': detalle,
                 'detalle_adicional': adicional,
                 'valor_unitario': str(unitario),
+                '_cantidad': cant,
+                '_unitario': unitario,
                 '_descuento': descuento,
                 '_subtotal': subtotal,
                 '_origen_precio': origen_precio,
@@ -291,7 +395,11 @@ class OulalabBoletaPendiente(models.Model):
             mayor['_descuento'] += rebaja
             mayor['_subtotal'] -= rebaja
         for linea in lineas:
+            pct, exacto = fmt.porcentaje_descuento(linea['_unitario'], linea['_cantidad'],
+                                                   linea['_descuento'])
+            linea['_pct'], linea['_pct_exacto'] = pct, exacto
             linea['descuento'] = str(linea['_descuento']) if linea['_descuento'] else ''
+            linea['descuento_pct'] = fmt.texto_porcentaje(pct) if linea['_descuento'] else ''
             linea['subtotal'] = str(linea['_subtotal'])
         return lineas
 
@@ -419,5 +527,6 @@ class OulalabBoletaPendienteLinea(models.Model):
     detalle = fields.Char(string='Detalle')
     detalle_adicional = fields.Char(string='Descripción')
     valor_unitario = fields.Char(string='Valor unitario')
+    descuento_pct = fields.Char(string='% Dcto.')
     descuento = fields.Char(string='Descuento')
     subtotal = fields.Char(string='Subtotal')

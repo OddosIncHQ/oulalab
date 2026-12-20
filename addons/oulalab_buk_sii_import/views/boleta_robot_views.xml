@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Emisiones del robot -->
+    <record id="view_boleta_emision_list" model="ir.ui.view">
+        <field name="name">oulalab.boleta.emision.list</field>
+        <field name="model">oulalab.boleta.emision</field>
+        <field name="arch" type="xml">
+            <list string="Emisiones del robot" create="false" edit="false" delete="false"
+                  decoration-muted="estado == 'cancelada'">
+                <header>
+                    <button name="action_cancelar" type="object" string="Cancelar"
+                            class="btn-secondary"/>
+                </header>
+                <field name="aprobado_el"/>
+                <field name="origen"/>
+                <field name="partner_id"/>
+                <field name="total" sum="Total"/>
+                <field name="estado" widget="badge"
+                       decoration-success="estado == 'emitida'"
+                       decoration-info="estado in ('aprobada', 'ensayada', 'en_proceso')"
+                       decoration-warning="estado == 'revisar'"
+                       decoration-danger="estado == 'error'"
+                       decoration-muted="estado == 'cancelada'"/>
+                <field name="folio"/>
+                <field name="mensaje"/>
+                <field name="aprobado_por" optional="hide"/>
+                <field name="emitido_el" optional="hide"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_boleta_emision_form" model="ir.ui.view">
+        <field name="name">oulalab.boleta.emision.form</field>
+        <field name="model">oulalab.boleta.emision</field>
+        <field name="arch" type="xml">
+            <form string="Emisión del robot" create="false" edit="false" delete="false">
+                <header>
+                    <button name="action_cancelar" type="object" string="Cancelar"
+                            invisible="estado not in ('aprobada', 'ensayada', 'error', 'revisar')"/>
+                    <button name="action_volver_a_aprobar" type="object" string="Volver a aprobar"
+                            class="btn-primary" invisible="estado not in ('error', 'cancelada')"/>
+                    <button name="action_volver_a_aprobar" type="object"
+                            string="No se emitió: volver a aprobar" class="btn-primary"
+                            invisible="estado != 'revisar'"
+                            confirm="¿Revisaste en el portal (Reportes) que esta boleta NO se emitió? Si se emitió, ingresa el folio en el borrador y publícalo en vez de aprobarla de nuevo."/>
+                    <field name="estado" widget="statusbar"
+                           statusbar_visible="aprobada,ensayada,en_proceso,emitida"/>
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <h1><field name="origen"/></h1>
+                    </div>
+                    <div class="alert alert-info" role="alert" invisible="not mensaje">
+                        <field name="mensaje"/>
+                    </div>
+                    <group>
+                        <group>
+                            <field name="partner_id"/>
+                            <field name="move_id"/>
+                            <field name="total"/>
+                            <field name="folio"/>
+                        </group>
+                        <group>
+                            <field name="aprobado_por"/>
+                            <field name="aprobado_el"/>
+                            <field name="ensayado_el"/>
+                            <field name="tomado_el"/>
+                            <field name="emitido_el"/>
+                        </group>
+                    </group>
+                    <group string="Lo que el robot escribe en el portal">
+                        <field name="datos_legibles" nolabel="1" colspan="2"
+                               class="font-monospace"/>
+                    </group>
+                </sheet>
+                <chatter/>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_boleta_emision_search" model="ir.ui.view">
+        <field name="name">oulalab.boleta.emision.search</field>
+        <field name="model">oulalab.boleta.emision</field>
+        <field name="arch" type="xml">
+            <search string="Emisiones del robot">
+                <field name="origen"/>
+                <field name="partner_id"/>
+                <field name="folio"/>
+                <filter name="pendientes" string="Pendientes"
+                        domain="[('estado', 'in', ('aprobada', 'ensayada', 'en_proceso'))]"/>
+                <filter name="problemas" string="Con problemas"
+                        domain="[('estado', 'in', ('error', 'revisar'))]"/>
+                <filter name="emitidas" string="Emitidas" domain="[('estado', '=', 'emitida')]"/>
+                <separator/>
+                <filter name="group_estado" string="Estado" context="{'group_by': 'estado'}"/>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_boleta_emision" model="ir.actions.act_window">
+        <field name="name">Emisiones del robot</field>
+        <field name="res_model">oulalab.boleta.emision</field>
+        <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_boleta_emision_search"/>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">Todavía no hay boletas aprobadas</p>
+            <p>En "Boletas por emitir", selecciona las que están listas y usa "Aprobar para el
+                robot".</p>
+        </field>
+    </record>
+
+    <!-- Robot -->
+    <record id="view_boleta_robot_form" model="ir.ui.view">
+        <field name="name">oulalab.boleta.robot.form</field>
+        <field name="model">oulalab.boleta.robot</field>
+        <field name="arch" type="xml">
+            <form string="Robot de boletas MP" create="false" delete="false">
+                <header>
+                    <button name="action_pedir_reconocimiento" type="object"
+                            string="Reconocer el portal" class="btn-secondary"
+                            invisible="pedir_reconocimiento"/>
+                    <field name="estado" widget="statusbar" statusbar_visible="nuevo,ok,login"/>
+                </header>
+                <sheet>
+                    <div class="oe_button_box" name="button_box">
+                        <button name="action_ver_emisiones" type="object" class="oe_stat_button"
+                                icon="fa-file-text-o">
+                            <field name="pendientes" widget="statinfo" string="Aprobadas"/>
+                        </button>
+                    </div>
+                    <div class="oe_title">
+                        <h1><field name="name"/></h1>
+                    </div>
+                    <div class="alert alert-warning" role="alert" invisible="estado != 'login'">
+                        La sesión de Mercado Pago expiró o pide verificarla: inicia sesión desde
+                        Cloud Shell (README del robot). Mientras tanto no se emite nada.
+                    </div>
+                    <div class="alert alert-info" role="alert" invisible="not pedir_reconocimiento">
+                        En su próximo ciclo el robot recorrerá los formularios del portal y dejará
+                        aquí su estructura.
+                    </div>
+                    <group>
+                        <group string="Funcionamiento">
+                            <field name="modo" widget="radio"/>
+                            <field name="mensaje"/>
+                            <field name="ultimo_contacto"/>
+                            <field name="ultima_sesion_ok"/>
+                            <field name="usuario_robot_id"/>
+                        </group>
+                        <group string="Datos del emisor en el portal">
+                            <field name="emisor_email"/>
+                            <field name="emisor_telefono"/>
+                            <field name="emisor_giro"/>
+                        </group>
+                        <group string="Avisos y límites">
+                            <field name="responsable_ids" widget="many2many_tags"/>
+                            <field name="max_por_ciclo"/>
+                            <field name="horas_chequeo"/>
+                            <field name="pedir_reconocimiento" invisible="1"/>
+                        </group>
+                    </group>
+                </sheet>
+                <chatter/>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_boleta_robot_abrir" model="ir.actions.server">
+        <field name="name">Robot de boletas MP</field>
+        <field name="model_id" ref="model_oulalab_boleta_robot"/>
+        <field name="state">code</field>
+        <field name="code">action = model.action_abrir_robot()</field>
+    </record>
+
+    <menuitem id="menu_boleta_robot"
+              name="Robot de boletas MP"
+              parent="account.menu_finance_receivables"
+              action="action_boleta_robot_abrir"
+              sequence="4"/>
+
+    <menuitem id="menu_boleta_emision"
+              name="Emisiones del robot"
+              parent="account.menu_finance_receivables"
+              action="action_boleta_emision"
+              sequence="5"/>
+</odoo>

@@ -164,6 +164,29 @@ def montos_btl(precio_total, cantidad, publico=None, suscriptora=False):
     return cant, unitario, descuento, subtotal, ''
 
 
+def porcentaje_descuento(unitario, cantidad, descuento):
+    """(porcentaje, exacto): el portal pide el descuento como porcentaje ("% Dcto.", hasta 2
+    decimales) y calcula el monto. ``exacto`` dice si ese porcentaje vuelve a dar el mismo monto
+    en pesos (p. ej. $23.000 sobre $115.000 = 20 %; $10.000 sobre $149.000 no da exacto)."""
+    base = (unitario or 0) * (cantidad or 1)
+    if not descuento or base <= 0:
+        return 0.0, True
+    pct = round(descuento * 100.0 / base, 2)
+    return pct, int(round(base * pct / 100.0)) == int(round(descuento))
+
+
+def texto_porcentaje(pct):
+    """20.0 -> '20'; 12.5 -> '12,5' (coma decimal, como el portal)."""
+    if not pct:
+        return ''
+    texto = f'{pct:.2f}'.rstrip('0').rstrip('.')
+    return texto.replace('.', ',')
+
+
+# Tipo de documento de la referencia en el portal (lista "Tipo Documento").
+DOC_REF_PORTAL = {'CONTRATO': '803'}
+
+
 def mp_payment_id(ref):
     """ID del pago de Mercado Pago de una referencia 'mp-recurring:<preaprobación>:<id>'."""
     hallado = MP_RECURRENTE_RE.match((ref or '').strip())
