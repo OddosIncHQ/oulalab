@@ -170,7 +170,8 @@ class OulalabBoletaPendiente(models.Model):
         origen = orden.name or move.invoice_origin or move.ref or move.display_name or ''
         tipo = fmt.tipo_de(origen)
         items = [
-            (linea.product_id, linea.quantity, linea.price_total, linea.discount, linea.name)
+            (linea.product_id, linea.quantity, linea.price_total, linea.discount, linea.name,
+             linea.price_subtotal)
             for linea in move.invoice_line_ids if linea.display_type == 'product'
         ]
         vals = self._base(move.partner_id, origen, tipo, items, move.invoice_date or move.date)
@@ -192,7 +193,8 @@ class OulalabBoletaPendiente(models.Model):
     def _datos_orden(self, orden):
         tipo = fmt.tipo_de(orden.name)
         items = [
-            (linea.product_id, linea.product_uom_qty, linea.price_total, linea.discount, linea.name)
+            (linea.product_id, linea.product_uom_qty, linea.price_total, linea.discount, linea.name,
+             linea.price_subtotal)
             for linea in orden.order_line if not linea.display_type
         ]
         fecha = orden.date_order.date() if orden.date_order else False
@@ -218,7 +220,8 @@ class OulalabBoletaPendiente(models.Model):
 
     def _base(self, partner, origen, tipo, items, fecha):
         doc_ref, folio_ref, cod_ref = fmt.referencia(origen)
-        lineas = self._lineas(items, tipo, cod_ref)
+        suscriptora = tipo == 'btl' and self._es_suscriptora(partner, fecha)
+        lineas = self._lineas(items, tipo, cod_ref, suscriptora)
         rut = fmt.formato_rut(partner.vat)
         avisos = []
         if not rut:
@@ -228,7 +231,9 @@ class OulalabBoletaPendiente(models.Model):
         if tipo == 'plan' and any(not linea['detalle'] for linea in lineas):
             avisos.append('Falta el período "1 mes … hasta …" en la línea del plan.')
         if any(not linea['codigo'] for linea in lineas):
-            avisos.append('Hay un producto sin código de barras.')
+            avisos.append('Hay un producto sin código.')
+        if any(linea['_origen_precio'] == 'suscriptora' for linea in lineas):
+            avisos.append('Precio público calculado: lo cobrado a una suscriptora activa + 20 %.')
         return {
             'origen': origen,
             'tipo': tipo,
@@ -246,18 +251,24 @@ class OulalabBoletaPendiente(models.Model):
             'lineas': [{k: v for k, v in linea.items() if not k.startswith('_')} for linea in lineas],
         }
 
-    def _lineas(self, items, tipo, cod_ref):
+    def _lineas(self, items, tipo, cod_ref, suscriptora=False):
         """Líneas con monto. Una línea negativa (p. ej. "Descuento") va como descuento de la
-        línea más cara, porque el portal no recibe líneas negativas."""
+        línea más cara, porque el portal no recibe líneas negativas. En Book The Look el valor
+        unitario es el precio público de la prenda y la rebaja de suscriptora va como descuento."""
         lineas, rebaja = [], 0
-        for producto, cantidad, total, descuento_pct, texto in items:
+        for producto, cantidad, total, descuento_pct, texto, sin_iva in items:
             total = total or 0.0
             if total < -0.5:
                 rebaja += round(-total)
                 continue
             if total <= 0.5:
                 continue
-            cant, unitario, descuento, subtotal = fmt.montos_linea(total, cantidad, descuento_pct)
+            origen_precio = ''
+            if tipo == 'btl' and not descuento_pct:
+                cant, unitario, descuento, subtotal, origen_precio = fmt.montos_btl(
+                    total, cantidad, self._precio_publico(producto, total, sin_iva), suscriptora)
+            else:
+                cant, unitario, descuento, subtotal = fmt.montos_linea(total, cantidad, descuento_pct)
             if tipo == 'plan':
                 detalle, adicional = fmt.detalle_plan(texto), ''
             else:
@@ -266,13 +277,14 @@ class OulalabBoletaPendiente(models.Model):
                 detalle, adicional = fmt.detalle_prenda(tipo, cod_ref, nombre)
             lineas.append({
                 'secuencia': len(lineas) + 1,
-                'codigo': producto.barcode or producto.default_code or '',
+                'codigo': producto.default_code or producto.barcode or '',
                 'cantidad': str(cant),
                 'detalle': detalle,
                 'detalle_adicional': adicional,
                 'valor_unitario': str(unitario),
                 '_descuento': descuento,
                 '_subtotal': subtotal,
+                '_origen_precio': origen_precio,
             })
         if rebaja and lineas:
             mayor = max(lineas, key=lambda linea: linea['_subtotal'])
@@ -282,6 +294,33 @@ class OulalabBoletaPendiente(models.Model):
             linea['descuento'] = str(linea['_descuento']) if linea['_descuento'] else ''
             linea['subtotal'] = str(linea['_subtotal'])
         return lineas
+
+    def _precio_publico(self, producto, total, sin_iva):
+        """Precio público con IVA de una prenda Book The Look: el precio de arriendo de la prenda
+        (período BTL si hay varios), con la misma tasa de impuesto de la línea. None si no hay."""
+        plantilla = producto.product_tmpl_id
+        if 'product_pricing_ids' not in plantilla._fields or not sin_iva:
+            return None
+        precios = plantilla.product_pricing_ids.filtered(lambda p: p.price > 0)
+        if not precios:
+            return None
+        btl = precios.filtered(
+            lambda p: (p.recurrence_id.display_name or '').strip().upper() in ('BTL', 'BLT'))
+        precio = (btl or precios)[:1]
+        return precio.price * (total / sin_iva)
+
+    def _es_suscriptora(self, partner, fecha):
+        """¿La clienta tenía un contrato del plan vigente en esa fecha?"""
+        orden = self.env['sale.order']
+        if not partner or not fecha or not {'is_subscription', 'start_date', 'end_date'} <= set(orden._fields):
+            return False
+        return bool(orden.sudo().search_count([
+            ('partner_id', '=', partner.commercial_partner_id.id),
+            ('is_subscription', '=', True),
+            ('state', '=', 'sale'),
+            ('start_date', '<=', fecha),
+            '|', ('end_date', '=', False), ('end_date', '>=', fecha),
+        ], limit=1))
 
     # ------------------------------------------------------------------
     # Pago y duplicados

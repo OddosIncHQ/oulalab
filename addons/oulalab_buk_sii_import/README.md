@@ -33,10 +33,16 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
   suscripción en cada período) y las órdenes confirmadas sin factura (Book The Look, venta
   directa, subasta y contratos del plan que todavía no tienen el borrador del período).
 - **Receptor:** RUT, nombre, dirección y comuna del cliente.
-- **Detalle:** código = código de barras del producto. Plan: "1 mes 04112026 hasta 03122026",
-  sacado de la glosa del período. Book The Look: "1000342 Conjunto Tavira" y debajo
-  "Arriendo conjunto Tavira" (venta directa y subasta: "Venta …"). Montos con IVA.
-- **Referencia:** CONTRATO / OULAPLAN202611 / 04087 (o BTLRO2026 / 1000342).
+- **Detalle:** código = código del producto (referencia interna): el plan ("202605PREMIUM") o
+  la prenda ("PV26SHN-…"). Plan: "1 mes 04112026 hasta 03122026", sacado de la glosa del
+  período. Book The Look: "1000342 Conjunto Tavira" y debajo "Arriendo conjunto Tavira" (venta
+  directa y subasta: "Venta …"). Montos con IVA.
+- **Precio de Book The Look:** valor unitario = precio público de la prenda (su precio de
+  arriendo en Odoo) y la diferencia con lo cobrado como descuento. Si la prenda no tiene precio
+  de arriendo y la clienta era suscriptora activa, el precio público se calcula como lo cobrado
+  más el 20 % de rebaja de suscriptora (solo si da un precio redondo), y la fila lo avisa.
+- **Referencia:** CONTRATO / OULAPLAN202611 / 04087, o CONTRATO / BTLRO2026 / 1000342 (prefijo y
+  número del pedido del arriendo).
 - **Estado:**
   - *Lista para emitir:* pago confirmado por la nota del pago BO en "paid" con la misma
     referencia de Mercado Pago, por la liberación en la cartola o por un pago en línea de Odoo.

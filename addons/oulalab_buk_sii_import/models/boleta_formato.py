@@ -4,10 +4,12 @@
 Funciones puras (sin Odoo) que arman cada campo tal como se escribe en el portal, siguiendo
 las boletas de ejemplo de OulaLab:
 
-* Plan: código = código de barras del producto del plan ("202605PREMIUM"); detalle
-  "1 mes 04112026 hasta 03122026"; referencia CONTRATO / OULAPLAN202611 / 04087.
+* Código: el código del producto (referencia interna): el plan ("202605PREMIUM") o la prenda
+  ("PV26SHN-…"). El contrato o pedido va en la referencia.
+* Plan: detalle "1 mes 04112026 hasta 03122026"; referencia CONTRATO / OULAPLAN202611 / 04087.
 * Book The Look: detalle "1000342 Conjunto Tavira" y debajo "Arriendo conjunto Tavira";
-  referencia CONTRATO / BTLRO2026 / 1000342.
+  referencia CONTRATO / BTLRO2026 / 1000342 (prefijo y número del pedido del arriendo). Valor
+  unitario = precio público y, si la clienta era suscriptora activa, descuento del 20 %.
 * Venta directa o subasta: igual que Book The Look, con "Venta" en vez de "Arriendo".
 """
 import html
@@ -123,16 +125,43 @@ def detalle_prenda(tipo, cod_ref, nombre):
 def montos_linea(precio_total, cantidad, descuento_pct=0.0):
     """(cantidad, valor unitario, descuento, subtotal) en pesos, IVA incluido como en la boleta."""
     cantidad = cantidad or 1
-    subtotal = round(precio_total or 0)
+    cant = int(cantidad) if float(cantidad).is_integer() else cantidad
+    subtotal = int(round(precio_total or 0))
     pct = descuento_pct or 0.0
     if 0 < pct < 100:
-        unitario = round((precio_total or 0) / cantidad / (1 - pct / 100.0))
-        descuento = unitario * cantidad - subtotal
+        unitario = int(round((precio_total or 0) / cantidad / (1 - pct / 100.0)))
+        descuento = int(round(unitario * cantidad - subtotal))
     else:
-        unitario = round((precio_total or 0) / cantidad)
+        unitario = int(round((precio_total or 0) / cantidad))
         descuento = 0
-    cant = int(cantidad) if float(cantidad).is_integer() else cantidad
     return cant, unitario, descuento, subtotal
+
+
+# Book The Look: una suscriptora activa paga el precio público menos este porcentaje.
+DESCUENTO_SUSCRIPTORA = 20.0
+
+
+def montos_btl(precio_total, cantidad, publico=None, suscriptora=False):
+    """(cantidad, valor unitario, descuento, subtotal, origen) de una prenda Book The Look con el
+    precio público como valor unitario y la rebaja como descuento, como en la boleta.
+
+    * ``publico``: precio público con IVA de la prenda, si Odoo lo tiene; si es mayor que lo
+      cobrado, la diferencia va como descuento (origen 'precio').
+    * Sin precio público, si la clienta era suscriptora activa se reconstruye el público como
+      cobrado / 0,8, pero solo si da un precio redondo (múltiplo de $1.000) (origen 'suscriptora').
+    * Si no, el valor unitario es lo cobrado, sin descuento (origen '').
+    """
+    cant, unitario, descuento, subtotal = montos_linea(precio_total, cantidad)
+    n = cantidad or 1
+    if publico and round(publico) * n > subtotal + 1:
+        unitario = int(round(publico))
+        return cant, unitario, int(round(unitario * n - subtotal)), subtotal, 'precio'
+    if suscriptora and subtotal > 0:
+        reconstruido = int(round(subtotal / n / (1 - DESCUENTO_SUSCRIPTORA / 100.0)))
+        if reconstruido % 1000 == 0 and \
+                abs(round(reconstruido * (1 - DESCUENTO_SUSCRIPTORA / 100.0)) * n - subtotal) <= 1:
+            return cant, reconstruido, int(round(reconstruido * n - subtotal)), subtotal, 'suscriptora'
+    return cant, unitario, descuento, subtotal, ''
 
 
 def mp_payment_id(ref):
