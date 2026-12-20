@@ -22,11 +22,17 @@ if [ -z "$PROYECTO" ]; then
   exit 1
 fi
 
-echo "Se va a crear la VM \"$VM\" ($TIPO, Debian 12, disco de 20 GB) en $ZONA,"
-echo "en el proyecto $PROYECTO. Google la cobra mientras exista; se borra con:"
-echo "  gcloud compute instances delete $VM --zone $ZONA"
-read -r -p "¿Crear la VM? (s/N) " RESPUESTA
-case "$RESPUESTA" in s|S|si|SI|Si|sí|Sí) ;; *) echo "Cancelado."; exit 0 ;; esac
+EXISTE=""
+if gcloud compute instances describe "$VM" --zone "$ZONA" >/dev/null 2>&1; then
+  EXISTE=si
+  echo "La VM \"$VM\" ya existe en $ZONA: se termina de instalar el robot en ella."
+else
+  echo "Se va a crear la VM \"$VM\" ($TIPO, Debian 12, disco de 20 GB) en $ZONA,"
+  echo "en el proyecto $PROYECTO. Google la cobra mientras exista; se borra con:"
+  echo "  gcloud compute instances delete $VM --zone $ZONA"
+  read -r -p "¿Crear la VM? (s/N) " RESPUESTA
+  case "$RESPUESTA" in s|S|si|SI|Si|sí|Sí) ;; *) echo "Cancelado."; exit 0 ;; esac
+fi
 
 # La llave SSH de Cloud Shell tiene clave: se pide una sola vez para todo el script.
 TMP=""
@@ -53,7 +59,7 @@ if [ -f "$HOME/.ssh/google_compute_engine" ]; then
 fi
 
 echo "== 1/4 Creando la VM"
-if gcloud compute instances describe "$VM" --zone "$ZONA" >/dev/null 2>&1; then
+if [ -n "$EXISTE" ]; then
   echo "   Ya existe: se usa la que hay."
 else
   gcloud compute instances create "$VM" --zone "$ZONA" --machine-type "$TIPO" \
@@ -87,10 +93,15 @@ gcloud compute scp "$TMP" "$VM":odoo.env --zone "$ZONA" --quiet >/dev/null
 rm -f "$TMP"
 
 echo "== 4/4 Instalando el robot en $VM"
-gcloud compute ssh "$VM" --zone "$ZONA" --quiet -- -t \
+if ! gcloud compute ssh "$VM" --zone "$ZONA" --quiet -- -t \
   'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git >/dev/null \
    && (test -d ~/oulalab || git clone -q https://github.com/OddosIncHQ/oulalab.git ~/oulalab) \
-   && cd ~/oulalab && git pull -q && cd scripts/boletas_mp_robot && ODOO_ENV="$HOME/odoo.env" ./instalar.sh'
+   && cd ~/oulalab && git pull -q && cd scripts/boletas_mp_robot && ODOO_ENV="$HOME/odoo.env" ./instalar.sh'; then
+  echo >&2
+  echo "La instalación no terminó (el error está arriba). Este script se puede correr de nuevo:" >&2
+  echo "usa la VM que ya existe y retoma la instalación." >&2
+  exit 1
+fi
 
 echo
 echo "Listo. Para iniciar sesión en Mercado Pago (mejor mañana, una sola vez), en Cloud Shell:"

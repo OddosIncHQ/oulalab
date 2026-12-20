@@ -8,17 +8,36 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-echo "== 1/6 Paquetes del sistema (pantalla virtual y vista remota para iniciar sesión)"
+echo "== 1/6 Node 22 y pm2"
 sudo apt-get update -qq
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl xvfb x11vnc novnc websockify fonts-liberation >/dev/null
-
-echo "== 2/6 Node y pm2"
-if ! command -v node >/dev/null || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates >/dev/null
+# Playwright necesita Node 20 o más, con npm. Va antes que novnc porque, en Debian 12, novnc
+# trae como dependencia el nodejs de Debian, que es el 18 y viene sin npm. Si ese quedó
+# instalado, se quita (con novnc, que vuelve en el paso 2) y se pone Node 22 de NodeSource.
+if ! command -v npm >/dev/null || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' 2>/dev/null; then
+  # shellcheck disable=SC2016  # ${Package} y ${Status} son campos de dpkg-query, no de bash
+  VIEJOS="$( { dpkg-query -W -f='${Package} ${Status}\n' nodejs nodejs-doc 'libnode*' 2>/dev/null || true; } \
+    | awk '$NF == "installed" {print $1}' | tr '\n' ' ')"
+  VIEJOS="${VIEJOS% }"
+  if [ -n "$VIEJOS" ]; then
+    echo "   Quitando el Node.js de Debian (viene sin npm): $VIEJOS"
+    # shellcheck disable=SC2086  # una palabra por paquete
+    sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq $VIEJOS >/dev/null
+  fi
   echo "   Instalando Node.js 22."
   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - >/dev/null
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs >/dev/null
+  hash -r
+fi
+if ! command -v npm >/dev/null; then
+  echo "No quedó npm instalado: revisa los mensajes de arriba y vuelve a correr este script." >&2
+  exit 1
 fi
 command -v pm2 >/dev/null || sudo npm install -g pm2 >/dev/null
+echo "   Node $(node -v) y pm2 listos."
+
+echo "== 2/6 Paquetes del sistema (pantalla virtual y vista remota para iniciar sesión)"
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb x11vnc novnc websockify fonts-liberation >/dev/null
 
 echo "== 3/6 Navegador y dependencias"
 CHROME="$(command -v google-chrome-stable || command -v google-chrome || true)"
