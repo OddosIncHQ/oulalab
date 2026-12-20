@@ -55,14 +55,18 @@ El script pregunta antes de crear la VM `boletas-mp` (e2-small, Debian 12, Santi
 una vez la clave de tu llave SSH, copia la conexión a Odoo desde wa-odoo sin mostrarla e
 instala todo con `instalar.sh`:
 
+- Node 22 de NodeSource y pm2 (Playwright pide Node 20 o más; el Node 18 de Debian, que llega
+  como dependencia de noVNC y sin npm, se reemplaza);
 - pantalla virtual (Xvfb) y vista remota (x11vnc y noVNC);
-- Node y Google Chrome;
+- Google Chrome;
 - swap si falta memoria;
 - `.env`;
 - arranque automático con pm2.
 
 Al final dice si se conectó a Odoo (`npm run probar`) e imprime el comando para iniciar
-sesión. Para borrar la VM: `gcloud compute instances delete boletas-mp --zone southamerica-west1-a`.
+sesión. Si algo falla, se corrige y se vuelve a correr el mismo comando: si la VM ya existe,
+no pregunta y retoma la instalación en ella. Para borrar la VM:
+`gcloud compute instances delete boletas-mp --zone southamerica-west1-a`.
 
 En una VM que ya tenga el repositorio (por ejemplo wa-odoo), basta con
 `cd ~/oulalab && git pull && cd scripts/boletas_mp_robot && ./instalar.sh`.
