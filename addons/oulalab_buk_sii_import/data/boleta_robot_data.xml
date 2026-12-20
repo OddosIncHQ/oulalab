@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- noupdate: actualizar el módulo no debe pisar el modo ni los ajustes del robot. -->
+    <data noupdate="1">
+        <!-- Un solo robot; sus ajustes (modo, emisor, avisos) se editan en Odoo. -->
+        <record id="robot_boletas_mp" model="oulalab.boleta.robot">
+            <field name="name">Robot de boletas MP</field>
+            <field name="modo">ensayo</field>
+        </record>
+
+        <record id="ir_cron_boleta_robot_vigilar" model="ir.cron">
+            <field name="name">Robot de boletas: vigilar emisiones y contacto</field>
+            <field name="model_id" ref="model_oulalab_boleta_robot"/>
+            <field name="state">code</field>
+            <field name="code">model._cron_vigilar()</field>
+            <field name="interval_number">30</field>
+            <field name="interval_type">minutes</field>
+            <field name="active" eval="True"/>
+        </record>
+    </data>
+</odoo>

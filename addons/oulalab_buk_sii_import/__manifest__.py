@@ -1,6 +1,6 @@
 {
     'name': 'Oulalab - Importador BUK, SII (RCV/BHE/DTE XML) y Mercado Pago',
-    'version': '1.5.0',
+    'version': '1.6.0',
     'category': 'Accounting/Localizations',
     'summary': 'Importa remuneraciones BUK (.xlsx), SII RCV (.csv) / BHE (.xls) / DTE recibidos (.xml/.zip) y Mercado Pago (settlement_v2.csv y cartola: Reporte de Liberaciones)',
     'description': '''
@@ -16,6 +16,8 @@
         - Integración opcional vía API (SimpleAPI-RCV) con sincronización manual y automática (cron).
         - Boletas por emitir: lista de borradores de boleta y órdenes pagadas sin boleta, con los datos en el formato
           del portal de boletas de Mercado Pago listos para copiar, y el estado del pago de cada una.
+        - Robot de boletas: las boletas listas se aprueban en Odoo y un robot externo (scripts/boletas_mp_robot)
+          las emite en el portal, primero en modo ensayo; el folio vuelve a Odoo y el borrador se publica.
         - Compatible con localización chilena (l10n_cl, l10n_cl_edi) y campos de oulalab_bo_sync / Odoo Studio.
     ''',
     'author': 'Oulalab Chile SpA',
@@ -23,6 +25,7 @@
     'depends': [
         'account',
         'analytic',
+        'mail',
         'l10n_cl',
         'l10n_latam_invoice_document',
         'oulalab_bo_sync',  # define los campos x_bo_* de account.move que este módulo completa
@@ -41,7 +44,9 @@
         'views/account_daily_import_wizard_views.xml',
         'views/menus.xml',
         'views/boleta_pendiente_views.xml',
+        'views/boleta_robot_views.xml',
         'data/ir_cron_data.xml',
+        'data/boleta_robot_data.xml',
     ],
     'installable': True,
     'application': False,

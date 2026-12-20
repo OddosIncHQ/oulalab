@@ -1,0 +1,23 @@
+{
+  "name": "oulalab-boletas-mp-robot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Robot que emite en el portal de boletas de Mercado Pago las boletas aprobadas en Odoo (OulaLab). Primero ensaya; el folio vuelve a Odoo.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "ciclo": "node index.js --una-vez",
+    "login": "node index.js --login",
+    "reconocer": "node index.js --reconocer",
+    "probar": "node index.js --probar",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "playwright": "^1.66.1"
+  }
+}
