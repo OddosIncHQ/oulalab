@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_boleta_pendiente_list" model="ir.ui.view">
+        <field name="name">oulalab.boleta.pendiente.list</field>
+        <field name="model">oulalab.boleta.pendiente</field>
+        <field name="arch" type="xml">
+            <list string="Boletas por emitir" create="false" edit="false" delete="false"
+                  decoration-muted="estado == 'sin_pago'">
+                <header>
+                    <button name="action_actualizar" type="object" string="Actualizar"
+                            class="btn-secondary" display="always"/>
+                    <button name="action_abrir_portal" type="object" string="Abrir portal de boletas"
+                            class="btn-secondary" display="always"/>
+                </header>
+                <field name="estado_orden" column_invisible="True"/>
+                <field name="estado" widget="badge"
+                       decoration-success="estado == 'lista'"
+                       decoration-info="estado == 'folio'"
+                       decoration-warning="estado in ('revisar', 'duplicada')"
+                       decoration-muted="estado == 'sin_pago'"/>
+                <field name="fecha"/>
+                <field name="origen"/>
+                <field name="nombre"/>
+                <field name="rut"/>
+                <field name="total" sum="Total"/>
+                <field name="pago"/>
+                <field name="aviso" optional="show"/>
+                <field name="tipo" optional="hide"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_boleta_pendiente_form" model="ir.ui.view">
+        <field name="name">oulalab.boleta.pendiente.form</field>
+        <field name="model">oulalab.boleta.pendiente</field>
+        <field name="arch" type="xml">
+            <form string="Boleta por emitir" create="false" edit="false" delete="false">
+                <header>
+                    <button name="action_abrir_portal" type="object" string="Abrir portal de boletas"
+                            class="btn-primary"/>
+                    <button name="action_abrir_origen" type="object" string="Abrir en Odoo"
+                            class="btn-secondary"/>
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <h1><field name="origen"/></h1>
+                        <field name="estado" widget="badge"
+                               decoration-success="estado == 'lista'"
+                               decoration-info="estado == 'folio'"
+                               decoration-warning="estado in ('revisar', 'duplicada')"
+                               decoration-muted="estado == 'sin_pago'"/>
+                    </div>
+                    <div class="alert alert-warning" role="alert" invisible="not aviso">
+                        <field name="aviso"/>
+                    </div>
+                    <group>
+                        <group string="Receptor">
+                            <field name="rut" widget="CopyClipboardChar"/>
+                            <field name="nombre" widget="CopyClipboardChar"/>
+                            <field name="direccion" widget="CopyClipboardChar"/>
+                            <field name="comuna" widget="CopyClipboardChar"/>
+                        </group>
+                        <group string="Referencias a otros documentos">
+                            <field name="doc_ref" widget="CopyClipboardChar"/>
+                            <field name="folio_ref" widget="CopyClipboardChar"/>
+                            <field name="cod_ref" widget="CopyClipboardChar"/>
+                        </group>
+                    </group>
+                    <field name="linea_ids">
+                        <list>
+                            <field name="codigo" widget="CopyClipboardChar"/>
+                            <field name="cantidad" widget="CopyClipboardChar"/>
+                            <field name="detalle" widget="CopyClipboardChar"/>
+                            <field name="detalle_adicional" widget="CopyClipboardChar"/>
+                            <field name="valor_unitario" widget="CopyClipboardChar"/>
+                            <field name="descuento" widget="CopyClipboardChar"/>
+                            <field name="subtotal"/>
+                        </list>
+                        <form string="Línea">
+                            <group>
+                                <field name="codigo" widget="CopyClipboardChar"/>
+                                <field name="cantidad" widget="CopyClipboardChar"/>
+                                <field name="detalle" widget="CopyClipboardChar"/>
+                                <field name="detalle_adicional" widget="CopyClipboardChar"/>
+                                <field name="valor_unitario" widget="CopyClipboardChar"/>
+                                <field name="descuento" widget="CopyClipboardChar"/>
+                                <field name="subtotal"/>
+                            </group>
+                        </form>
+                    </field>
+                    <group>
+                        <group>
+                            <field name="total"/>
+                            <field name="pago"/>
+                        </group>
+                        <group>
+                            <field name="fecha"/>
+                            <field name="partner_id"/>
+                            <field name="move_id"/>
+                            <field name="order_id"/>
+                        </group>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_boleta_pendiente_search" model="ir.ui.view">
+        <field name="name">oulalab.boleta.pendiente.search</field>
+        <field name="model">oulalab.boleta.pendiente</field>
+        <field name="arch" type="xml">
+            <search string="Boletas por emitir">
+                <field name="origen"/>
+                <field name="nombre"/>
+                <field name="rut"/>
+                <filter name="lista" string="Listas para emitir" domain="[('estado', '=', 'lista')]"/>
+                <filter name="folio" string="Folio sin publicar" domain="[('estado', '=', 'folio')]"/>
+                <filter name="revisar" string="Revisar el pago" domain="[('estado', '=', 'revisar')]"/>
+                <filter name="duplicada" string="Ya tienen boleta" domain="[('estado', '=', 'duplicada')]"/>
+                <filter name="sin_pago" string="Sin pago confirmado" domain="[('estado', '=', 'sin_pago')]"/>
+                <separator/>
+                <filter name="group_estado" string="Estado" context="{'group_by': 'estado'}"/>
+                <filter name="group_tipo" string="Tipo" context="{'group_by': 'tipo'}"/>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_boleta_pendiente" model="ir.actions.act_window">
+        <field name="name">Boletas por emitir (portal MP)</field>
+        <field name="res_model">oulalab.boleta.pendiente</field>
+        <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_boleta_pendiente_search"/>
+        <field name="context">{'search_default_group_estado': 1}</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">No hay boletas por emitir</p>
+            <p>Aquí aparecen los borradores de boleta y las órdenes pagadas que todavía no tienen
+                boleta, con los datos listos para copiar al portal de Mercado Pago.</p>
+        </field>
+    </record>
+
+    <!-- El menú actualiza la lista antes de abrirla. -->
+    <record id="action_boleta_pendiente_abrir" model="ir.actions.server">
+        <field name="name">Boletas por emitir (portal MP)</field>
+        <field name="model_id" ref="model_oulalab_boleta_pendiente"/>
+        <field name="state">code</field>
+        <field name="code">action = model.action_abrir()</field>
+    </record>
+
+    <menuitem id="menu_boleta_pendiente"
+              name="Boletas por emitir (portal MP)"
+              parent="account.menu_finance_receivables"
+              action="action_boleta_pendiente_abrir"
+              sequence="3"/>
+</odoo>

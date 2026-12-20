@@ -1,6 +1,6 @@
 {
     'name': 'Oulalab - Importador BUK, SII (RCV/BHE/DTE XML) y Mercado Pago',
-    'version': '1.4.0',
+    'version': '1.5.0',
     'category': 'Accounting/Localizations',
     'summary': 'Importa remuneraciones BUK (.xlsx), SII RCV (.csv) / BHE (.xls) / DTE recibidos (.xml/.zip) y Mercado Pago (settlement_v2.csv y cartola: Reporte de Liberaciones)',
     'description': '''
@@ -14,6 +14,8 @@
         - Importación de Reporte de Liquidaciones Mercado Pago (settlement_v2-*.csv) para complementar pagos y conciliar.
         - Cartola de Mercado Pago desde el Reporte de Liberaciones: crea en el diario bancario MP solo los movimientos que faltan (cobros con su comisión, devoluciones, pagos, préstamos, retiros) y cuadra el saldo.
         - Integración opcional vía API (SimpleAPI-RCV) con sincronización manual y automática (cron).
+        - Boletas por emitir: lista de borradores de boleta y órdenes pagadas sin boleta, con los datos en el formato
+          del portal de boletas de Mercado Pago listos para copiar, y el estado del pago de cada una.
         - Compatible con localización chilena (l10n_cl, l10n_cl_edi) y campos de oulalab_bo_sync / Odoo Studio.
     ''',
     'author': 'Oulalab Chile SpA',
@@ -38,6 +40,7 @@
         'views/mp_settlement_import_wizard_views.xml',
         'views/account_daily_import_wizard_views.xml',
         'views/menus.xml',
+        'views/boleta_pendiente_views.xml',
         'data/ir_cron_data.xml',
     ],
     'installable': True,
