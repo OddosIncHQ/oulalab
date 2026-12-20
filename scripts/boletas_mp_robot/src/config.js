@@ -30,6 +30,8 @@ export function leerConfig(env = process.env) {
     puertoWeb: num(env.PUERTO_WEB, 6080),
     dirNovnc: env.NOVNC_DIR || '/usr/share/novnc',
     chrome: env.CHROME_PATH || '',
+    // Aislamiento (sandbox) de Chrome: vacío = activado salvo que el robot corra como root.
+    sandbox: env.CHROME_SANDBOX === 'true' ? true : env.CHROME_SANDBOX === 'false' ? false : null,
     headless: env.HEADLESS === 'true',
     hubUrl: env.HUB_URL || 'https://www.mercadopago.cl/invoice/opt-in/hub',
     portalUrl: (env.PORTAL_URL || 'https://gestion-boletas-mercadopago.qpos.cl').replace(/\/+$/, ''),

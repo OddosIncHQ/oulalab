@@ -37,44 +37,67 @@ Odoo: **Contabilidad › Clientes › Robot de boletas MP**. No hace falta entra
   reintenta solo. Si el robot se cae a medias, a los 30 minutos Odoo la marca para revisar y
   te avisa.
 
-## Instalación (una vez, en la VM del puente de WhatsApp)
+## Instalación (una vez)
 
-Desde Cloud Shell, entra a la VM como siempre (`gcloud compute ssh wa-odoo`) y corre:
+Mercado Pago bloqueó el inicio de sesión desde la VM del puente de WhatsApp, que está en un
+centro de datos de Estados Unidos ("Alcanzaste el límite de intentos"). Por eso el robot va en
+una **VM propia en Santiago de Chile** (`southamerica-west1`). Igual es un centro de datos, así
+que el primer inicio de sesión dirá si Mercado Pago la acepta; si no, se borra la VM.
+
+En Cloud Shell **en el navegador** (https://shell.cloud.google.com), con el proyecto de la VM
+de WhatsApp elegido (`gcloud config set project ID_DEL_PROYECTO`), pega:
 
 ```bash
-cd ~/oulalab && git pull
-cd scripts/boletas_mp_robot && ./instalar.sh
+git clone -q https://github.com/OddosIncHQ/oulalab.git ~/oulalab 2>/dev/null; cd ~/oulalab && git pull -q && bash scripts/boletas_mp_robot/crear_vm_santiago.sh
 ```
 
-Instala la pantalla virtual (Xvfb), la vista remota (x11vnc + noVNC), usa el Google Chrome que
-ya tiene la VM, agrega swap si falta memoria y crea `.env` copiando la conexión a Odoo del
-puente de WhatsApp. Al final dice si se conectó a Odoo (`npm run probar`).
+El script pregunta antes de crear la VM `boletas-mp` (e2-small, Debian 12, Santiago), pide
+una vez la clave de tu llave SSH, copia la conexión a Odoo desde wa-odoo sin mostrarla e
+instala todo con `instalar.sh`:
+
+- pantalla virtual (Xvfb) y vista remota (x11vnc y noVNC);
+- Node y Google Chrome;
+- swap si falta memoria;
+- `.env`;
+- arranque automático con pm2.
+
+Al final dice si se conectó a Odoo (`npm run probar`) e imprime el comando para iniciar
+sesión. Para borrar la VM: `gcloud compute instances delete boletas-mp --zone southamerica-west1-a`.
+
+En una VM que ya tenga el repositorio (por ejemplo wa-odoo), basta con
+`cd ~/oulalab && git pull && cd scripts/boletas_mp_robot && ./instalar.sh`.
 
 ## Iniciar sesión (desde el iPad)
 
-1. Abre Cloud Shell **en el navegador**: https://shell.cloud.google.com (la misma cuenta de
-   Google y el proyecto de la VM del puente de WhatsApp).
-2. Pega este comando (abre un túnel seguro a la VM y el navegador del robot):
+1. Abre Cloud Shell **en el navegador** (https://shell.cloud.google.com), con el mismo
+   proyecto.
+2. Pega este comando. Abre un túnel seguro a la VM y el navegador del robot, y al terminar
+   deja el robot corriendo con pm2 (en otra VM, cambia el nombre y la zona):
 
    ```bash
-   echo "Abre: https://8080-$WEB_HOST" ; gcloud compute ssh wa-odoo -- -L 8080:localhost:6080 -t 'cd ~/oulalab/scripts/boletas_mp_robot && npm run login'
+   echo "Abre: https://8080-$WEB_HOST" ; gcloud compute ssh boletas-mp --zone southamerica-west1-a -- -L 8080:localhost:6080 -t 'cd ~/oulalab/scripts/boletas_mp_robot && npm run login && pm2 start index.js --name boletas-mp --time && pm2 save'
    ```
 
-   Si pregunta la zona, elige la de la VM.
-3. Toca el enlace que imprime (o **Vista previa web › Vista previa en el puerto 8080**). Verás
-   el Chrome del robot. Solo tu cuenta de Google puede abrir esa dirección.
-4. Inicia sesión en Mercado Pago con tu usuario. Para escribir: menú lateral de noVNC › ícono
-   de teclado. Si pide un código, ingrésalo.
-5. Después del inicio de sesión el robot abre Boletas y facturas › Emisión. Cuando aparece el
-   portal ("Hola, Oulalab"), la terminal dice ✅, guarda la sesión y cierra todo.
+3. Cuando la terminal diga "🖥️ Navegador del robot abierto", toca el enlace que imprimió (o
+   **Vista previa web › Vista previa en el puerto 8080**). Verás el Chrome del robot. Solo tu
+   cuenta de Google puede abrir esa dirección. No cierres la pestaña de Cloud Shell: el túnel
+   vive ahí.
+4. Inicia sesión en Mercado Pago con tu usuario y clave, en la ventana normal (no en incógnito:
+   esa sesión no se guarda).
+   - No uses "Iniciar sesión con Google": dejaría tu cuenta de Google abierta en la VM.
+   - Para escribir, abre el teclado desde el menú lateral de noVNC (ícono de teclado).
+   - Si pide un código, ingrésalo.
+   - Si Mercado Pago dice "Alcanzaste el límite de intentos", no insistas: cancela con Ctrl+C.
+5. Después del inicio de sesión, el robot abre Boletas y facturas › Emisión. Cuando aparece el
+   portal ("Hola, Oulalab"), la terminal dice ✅, guarda la sesión, cierra la vista remota y
+   deja el robot corriendo.
 
-Repite estos pasos cuando Odoo avise "El robot de boletas necesita que inicies sesión".
+Repite estos pasos cuando Odoo avise "El robot de boletas necesita que inicies sesión". Si el
+robot ya está corriendo, `pm2 start` avisa que existe: no pasa nada.
 
 ## Primer uso
 
-```bash
-pm2 start index.js --name boletas-mp --time && pm2 save
-```
+Si iniciaste sesión con el comando de arriba, el robot ya quedó corriendo (`pm2 status`).
 
 1. En **Robot de boletas MP**, completa el correo, el teléfono y el giro del emisor (los que
    usas en el portal) y deja el modo en **Ensayo**.

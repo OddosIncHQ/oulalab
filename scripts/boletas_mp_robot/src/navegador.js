@@ -36,13 +36,22 @@ function tomarCandado(cfg) {
   };
 }
 
-export async function abrirNavegador(cfg) {
+// Chrome corre aislado (sandbox), salvo como root, donde no se puede. Playwright lo apaga por
+// defecto (--no-sandbox, con un aviso amarillo en la ventana); el robot lo enciende.
+function usarSandbox(cfg) {
+  if (cfg.sandbox !== null && cfg.sandbox !== undefined) return cfg.sandbox;
+  return !(typeof process.getuid === 'function' && process.getuid() === 0);
+}
+
+export async function abrirNavegador(cfg, log = console.log) {
   if (!cfg.headless) await asegurarPantalla(cfg);
   const soltar = tomarCandado(cfg);
   try {
     fs.mkdirSync(cfg.perfilDir, { recursive: true, mode: 0o700 });
-    const ctx = await chromium.launchPersistentContext(cfg.perfilDir, {
+    let sandbox = usarSandbox(cfg);
+    const abrir = () => chromium.launchPersistentContext(cfg.perfilDir, {
       headless: cfg.headless,
+      chromiumSandbox: sandbox,
       executablePath: cfg.chrome || undefined,
       viewport: null,
       locale: 'es-CL',
@@ -57,6 +66,15 @@ export async function abrirNavegador(cfg) {
       ],
       env: { ...process.env, DISPLAY: cfg.pantalla },
     });
+    let ctx;
+    try {
+      ctx = await abrir();
+    } catch (e) {
+      if (!sandbox || !/sandbox/i.test(String(e && e.message))) throw e;
+      log('⚠️ Chrome no pudo partir aislado (sandbox) en este equipo: parte sin aislamiento.');
+      sandbox = false;
+      ctx = await abrir();
+    }
     ctx.setDefaultTimeout(cfg.timeoutMs);
     ctx.setDefaultNavigationTimeout(Math.max(cfg.timeoutMs, 60000));
     const cerrar = ctx.close.bind(ctx);
