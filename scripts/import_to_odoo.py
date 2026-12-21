@@ -37,7 +37,9 @@ import base64
 import glob
 import os
 import re
+import socket
 import sys
+import time
 import xmlrpc.client
 
 # .strip() en todas: evita que un espacio o salto de linea pegado por error en
@@ -88,6 +90,39 @@ UPDATE_ONLY_ENTITIES = {
 SKIP_TOKENS = ("settlement", "release", "rcv_", "mp_tax", "sii_")
 
 
+# Odoo.sh se reinicia unos minutos con cada merge a main y responde 502/503/504. El sync
+# espera a que vuelva en vez de fallar (el 21-dic-2026 un reinicio hizo perder la carga
+# del dia y el error se informo como "API key no valida").
+ODOO_ESPERA_INTENTOS = int(os.environ.get("ODOO_ESPERA_INTENTOS", "12"))
+ODOO_ESPERA_SEGUNDOS = int(os.environ.get("ODOO_ESPERA_SEGUNDOS", "45"))
+NO_DISPONIBLE = (502, 503, 504)
+
+
+def odoo_no_disponible(exc):
+    """True si el error es de Odoo caido o reiniciandose (no de credenciales)."""
+    if isinstance(exc, xmlrpc.client.ProtocolError):
+        return exc.errcode in NO_DISPONIBLE
+    return isinstance(exc, (ConnectionError, socket.timeout, TimeoutError, OSError))
+
+
+def esperar_odoo(common):
+    """Espera a que Odoo responda (version() no pide credenciales). True si respondio."""
+    for intento in range(1, ODOO_ESPERA_INTENTOS + 1):
+        try:
+            common.version()
+            if intento > 1:
+                print(f"Odoo volvio a responder (intento {intento}).")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if not odoo_no_disponible(exc):
+                print(f"Odoo respondio con un error inesperado: {type(exc).__name__}: {str(exc)[:200]}")
+                return True  # que lo diga la autenticacion
+            print(f"Odoo no disponible ({type(exc).__name__}: {str(exc)[:120]}); "
+                  f"reintento {intento}/{ODOO_ESPERA_INTENTOS} en {ODOO_ESPERA_SEGUNDOS} s...")
+            time.sleep(ODOO_ESPERA_SEGUNDOS)
+    return False
+
+
 def resolve_uid(common, models):
     """Devuelve (uid, metodo) o (None, motivo).
 
@@ -113,6 +148,8 @@ def resolve_uid(common, models):
             DB, uid, API_KEY, "res.users", "read", [[uid]], {"fields": ["login"]}
         )
     except Exception as exc:  # noqa: BLE001
+        if odoo_no_disponible(exc):
+            return None, f"Odoo no esta disponible ({type(exc).__name__}: {str(exc)[:120]})"
         return None, f"la API key no es valida para el uid {uid} ({type(exc).__name__})"
     if not rec or (rec[0].get("login") or "").strip().lower() != LOGIN.lower():
         return None, f"el uid {uid} no corresponde a ODOO_LOGIN"
@@ -222,6 +259,10 @@ def descartar_lotes_reemplazados(call, nuevos):
 def main():
     common = xmlrpc.client.ServerProxy(f"{URL}/xmlrpc/2/common")
     models = xmlrpc.client.ServerProxy(f"{URL}/xmlrpc/2/object")
+    if not esperar_odoo(common):
+        minutos = ODOO_ESPERA_INTENTOS * ODOO_ESPERA_SEGUNDOS // 60
+        print(f"ERROR: Odoo no respondio en {minutos} min (reinicio o caida). Relanza el sync.")
+        sys.exit(1)
     uid, how = resolve_uid(common, models)
     if not uid:
         print(f"ERROR: autenticacion con Odoo fallida: {how}.")
