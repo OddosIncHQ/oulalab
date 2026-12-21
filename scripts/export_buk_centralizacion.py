@@ -447,6 +447,37 @@ def estructura(page, motivo=""):
                      .map(i => (i.type || 'text') + ':' + (i.name || i.id || i.placeholder || '')),
             iframes: [...document.querySelectorAll('iframe')].map(f => ruta(f.src || '')).slice(0, 10),
             tablas: document.querySelectorAll('table').length,
+            // Esqueleto de 'Proceso general' (solo tarjetas, sin personas): etiquetas, clases,
+            // rutas y textos cortos, para ajustar el robot si BUK cambia las tarjetas o su menú.
+            proceso_general: (() => {
+              const n = (t) => String(t || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+              const titulo = [...document.querySelectorAll('h1,h2,h3,h4,legend,div,span')]
+                .find((e) => e.children.length === 0 && n(e.textContent) === 'proceso general');
+              if (!titulo) return null;
+              let caja = titulo.parentElement;
+              for (let i = 0; i < 4 && caja && !n(caja.innerText).includes('contabilidad'); i += 1) caja = caja.parentElement;
+              if (!caja) return null;
+              const nodos = [];
+              const recorrer = (el, nivel) => {
+                if (nodos.length >= 250 || nivel > 9 || el.closest('table')
+                    || ['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(el.tagName)) return;
+                const propio = [...el.childNodes].filter((x) => x.nodeType === 3).map((x) => x.textContent).join(' ');
+                nodos.push('  '.repeat(nivel) + [el.tagName.toLowerCase(),
+                  String(el.className || '').split(/\\s+/).slice(0, 2).join('.'),
+                  el.getAttribute('href') ? 'href=' + ruta(el.getAttribute('href')) : '',
+                  el.getAttribute('role') ? 'role=' + el.getAttribute('role') : '',
+                  [...el.attributes].filter((x) => x.name.startsWith('data-')).map((x) => x.name).join(','),
+                  vis(el) ? '' : '(oculto)', n(propio).slice(0, 25)].filter(Boolean).join(' '));
+                if (el.tagName !== 'svg') [...el.children].forEach((h) => recorrer(h, nivel + 1));
+              };
+              if (['BODY', 'HTML'].includes(caja.tagName) || n(caja.innerText).length > 3000) {
+                let h = titulo.nextElementSibling;
+                for (let i = 0; i < 12 && h; i += 1, h = h.nextElementSibling) recorrer(h, 0);
+              } else {
+                recorrer(caja, 0);
+              }
+              return nodos;
+            })(),
           };
         }""")
     except Exception as exc:  # noqa: BLE001
@@ -601,6 +632,11 @@ def esperar_descarga(page, descargas, segundos):
 # --------------------------------------------------------------------------- #
 JS_NORMAL = """const norm = (t) => String(t || '').normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '')
                  .replace(/\\s+/g, ' ').trim().toLowerCase();
+const ICONOS = ['calculate', 'draft', 'docs', 'blind', 'download', 'menu', 'refresh', 'autorenew',
+                'sync', 'description', 'article', 'receipt', 'payments', 'folder', 'delete', 'edit',
+                'visibility', 'close', 'check', 'lock', 'add', 'remove'];
+const sinIconos = (t) => norm(t).split(' ').filter((w) => w && !w.includes('_') && !ICONOS.includes(w)
+                      && !/^[⋮…]$/.test(w)).join(' ');
 const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
                       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden'; };"""
 
@@ -625,38 +661,47 @@ JS_PERIODO = "(variantes) => {" + JS_NORMAL + """
 }"""
 
 JS_PROCESO = "(nombre) => {" + JS_NORMAL + """
-  for (const tabla of document.querySelectorAll('table')) {
-    const cab = tabla.querySelector('thead tr') || tabla.querySelector('tr');
-    if (!cab) continue;
-    const titulos = [...cab.children].map((c) => norm(c.innerText));
-    const iNombre = titulos.findIndex((t) => t.startsWith('nombre'));
-    const iEstado = titulos.findIndex((t) => t.startsWith('estado'));
-    if (iNombre < 0 || iEstado < 0) continue;
-    for (const fila of tabla.querySelectorAll('tbody tr')) {
-      const celdas = [...fila.children].map((c) => norm(c.innerText));
-      if ((celdas[iNombre] || '').includes(nombre)) return {hallado: true, estado: celdas[iEstado] || ''};
-    }
+  const ESTADOS = ['pagado', 'en revision', 'iniciado', 'calculado', 'aprobado', 'cerrado', 'abierto',
+                   'en proceso', 'procesado', 'pendiente', 'borrador', 'finalizado', 'anulado'];
+  const filas = [...document.querySelectorAll('tr, [role=row]')]
+    .filter((f) => vis(f) && norm(f.innerText).includes(nombre) && !f.querySelector('th, [role=columnheader]'));
+  if (!filas.length) return {hallado: false, estado: ''};
+  filas.sort((a, b) => a.innerText.length - b.innerText.length);
+  const fila = filas[0];
+  const celdas = [...fila.querySelectorAll('td, [role=cell], [role=gridcell]')].filter(vis);
+  const encabezado = [...document.querySelectorAll('th, [role=columnheader]')]
+    .find((e) => vis(e) && sinIconos(e.innerText).startsWith('estado'));
+  if (encabezado) {
+    const r = encabezado.getBoundingClientRect();
+    const celda = celdas.find((c) => { const q = c.getBoundingClientRect(); const x = (q.left + q.right) / 2;
+                                       return x >= r.left - 2 && x <= r.right + 2; });
+    if (celda) return {hallado: true, estado: sinIconos(celda.innerText)};
   }
-  return {hallado: false, estado: ''};
+  const conocida = celdas.map((c) => sinIconos(c.innerText)).find((t) => ESTADOS.includes(t));
+  if (conocida) return {hallado: true, estado: conocida};
+  const texto = sinIconos(fila.innerText);
+  return {hallado: true, estado: ESTADOS.find((e) => texto.includes(e)) || ''};
 }"""
 
 # Tarjeta 'Contabilidad' de Proceso general: marca su botón de menú (⋮) y devuelve el estado
 # que muestra debajo del título ('actualizado', 'no generado', ...).
 JS_TARJETA = "(titulo) => {" + JS_NORMAL + """
   document.querySelectorAll('[data-buk-robot]').forEach((e) => e.removeAttribute('data-buk-robot'));
-  const titulos = [...document.querySelectorAll('body *')].filter((el) =>
-      el.children.length === 0 && !el.closest('table') && norm(el.textContent) === titulo && vis(el));
+  const titulos = [...document.querySelectorAll('body *')].filter((el) => vis(el) && !el.closest('table')
+      && [...el.childNodes].some((n) => n.nodeType === 3 && sinIconos(n.textContent) === titulo));
   for (const t of titulos) {
     let tarjeta = t.parentElement;
     for (let i = 0; i < 6 && tarjeta; i += 1, tarjeta = tarjeta.parentElement) {
-      const texto = norm(tarjeta.innerText);
-      if (texto.length > 120) break;
-      const botones = [...tarjeta.querySelectorAll(
-          'button, a, [role=button], [data-toggle], [data-bs-toggle], .dropdown-toggle')]
-        .filter((b) => vis(b) && !b.contains(t));
-      if (botones.length) {
-        botones[botones.length - 1].setAttribute('data-buk-robot', 'menu');
-        return {hallada: true, estado: norm(tarjeta.innerText.replace(t.textContent, ''))};
+      if (sinIconos(tarjeta.innerText).length > 80) break;
+      const hojas = [...tarjeta.querySelectorAll('*')].filter((e) => vis(e) && !e.contains(t));
+      const kebab = hojas.find((e) => e.children.length === 0
+                                   && /^(more_vert|more_horiz|⋮|…)$/.test(norm(e.textContent)))
+        || hojas.find((e) => e.matches(
+             'button, [role=button], [data-toggle], [data-bs-toggle], .dropdown-toggle, [aria-haspopup]'));
+      if (kebab) {
+        kebab.setAttribute('data-buk-robot', 'menu');
+        const estado = sinIconos(tarjeta.innerText).split(' ').filter((w) => w !== titulo).join(' ');
+        return {hallada: true, estado};
       }
     }
   }
@@ -664,12 +709,19 @@ JS_TARJETA = "(titulo) => {" + JS_NORMAL + """
 }"""
 
 JS_OPCION = "(texto) => {" + JS_NORMAL + """
+  const menu = document.querySelector('[data-buk-robot="menu"]');
+  const m = menu ? menu.getBoundingClientRect() : {left: 0, bottom: 0};
   const opciones = [...document.querySelectorAll(
       'a, button, li, [role=menuitem], [role=option], span, div')]
-    .filter((el) => vis(el) && !el.closest('table') && norm(el.innerText) === texto);
-  opciones.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
+    .filter((el) => vis(el) && !el.closest('table') && el.innerText.length < 60 && sinIconos(el.innerText) === texto);
   if (!opciones.length) return false;
-  opciones[0].setAttribute('data-buk-robot', 'opcion');
+  const lejos = (el) => { const r = el.getBoundingClientRect();
+                          return Math.abs(r.top - m.bottom) + Math.abs(r.left - m.left) / 4; };
+  opciones.sort((a, b) => (a.querySelectorAll('*').length - b.querySelectorAll('*').length) || (lejos(a) - lejos(b)));
+  const minimo = opciones[0].querySelectorAll('*').length;
+  const elegida = opciones.filter((o) => o.querySelectorAll('*').length === minimo)
+    .sort((a, b) => lejos(a) - lejos(b))[0];
+  elegida.setAttribute('data-buk-robot', 'opcion');
   return true;
 }"""
 
@@ -776,9 +828,9 @@ def opcion_menu(page, texto):
 
 def regenerar(page):
     """Regenera la contabilidad del mes y espera a que la tarjeta diga 'Actualizado'."""
-    def responder(dialogo):  # un confirm() del navegador: solo se acepta el de regenerar
+    def responder(dialogo):  # el confirm() que abre el clic en Regenerar
         try:
-            if re.search(r"regener", normal(dialogo.message)):
+            if dialogo.type in ("confirm", "alert"):
                 dialogo.accept()
             else:
                 dialogo.dismiss()
