@@ -1,24 +1,28 @@
 // ==UserScript==
 // @name         OulaLab · Asistente de boletas MP
 // @namespace    https://github.com/OddosIncHQ/oulalab
-// @version      1.0.0
+// @version      1.0.1
 // @description  Llena el formulario del portal de boletas de Mercado Pago con las boletas aprobadas en Odoo. Tú presionas Emitir; el folio vuelve a Odoo.
 // @match        https://gestion-boletas-mercadopago.qpos.cl/*
 // @run-at       document-idle
 // @inject-into  content
 // @noframes
 // @grant        GM.xmlHttpRequest
+// @grant        GM_xmlhttpRequest
 // @grant        GM.getValue
 // @grant        GM.setValue
 // @grant        GM.deleteValue
+// @connect      odoo.com
+// @connect      *
 // @updateURL    https://raw.githubusercontent.com/OddosIncHQ/oulalab/main/scripts/boletas_mp_robot/ipad/oulalab-boletas.meta.js
 // @downloadURL  https://raw.githubusercontent.com/OddosIncHQ/oulalab/main/scripts/boletas_mp_robot/ipad/oulalab-boletas.user.js
 // ==/UserScript==
 
-// Asistente del iPad (modo "Asistido" del robot de boletas en Odoo). Corre en Safari con la app
-// Userscripts, dentro del portal de boletas y con la sesión de Mercado Pago de la persona:
+// Asistente de boletas (modo "Asistido" del robot de boletas en Odoo). Corre dentro del portal de
+// boletas, con la sesión de Mercado Pago de la persona: en el iPad, en Safari con la app
+// Userscripts; en un PC, en Chrome o Edge con Tampermonkey (o Violentmonkey).
 //
-// 1. Pide a Odoo las boletas aprobadas (API JSON-2, con una API Key guardada en este iPad).
+// 1. Pide a Odoo las boletas aprobadas (API JSON-2, con una API Key guardada en el navegador).
 // 2. "Llenar": Odoo la marca "Emitiendo" y el panel completa el formulario igual que el robot
 //    (cada campo por su etiqueta visible) y compara el total con Odoo.
 // 3. La persona revisa y presiona Previsualizar y Emitir en el portal. El asistente nunca emite.
@@ -33,7 +37,7 @@
   if (document.documentElement.dataset.oulalabAsistente) return;
   document.documentElement.dataset.oulalabAsistente = '1';
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const MODELO = 'oulalab.boleta.robot';
   const CLAVE_ESTADO = 'oulalab_asistente';
   const CLAVE_DIAGNOSTICO = 'oulalab_asistente_diagnostico';
@@ -129,6 +133,46 @@
     };
   }
 
+  const SIN_RED = 'Revisa internet y que la extensión de userscripts tenga permiso para el sitio de Odoo.';
+
+  // Pedido a otro sitio por la extensión. Unas extensiones devuelven una promesa y otras avisan por
+  // onload/onerror: se atienden las dos formas y vale la primera respuesta.
+  function pedir(detalles) {
+    return new Promise((resolve, reject) => {
+      let listo = false;
+      const una = (fn) => (valor) => {
+        if (!listo) {
+          listo = true;
+          fn(valor);
+        }
+      };
+      const ok = una(resolve);
+      const mal = una(reject);
+      const conGM = typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function';
+      // eslint-disable-next-line camelcase
+      if (!conGM && typeof GM_xmlhttpRequest !== 'function') {
+        mal(new Error('la extensión de userscripts no permite pedir datos a otros sitios'));
+        return;
+      }
+      const completo = {
+        ...detalles,
+        onload: ok,
+        onerror: (e) => mal(e && (e.error || e.message) ? e : new Error('error de red')),
+        ontimeout: () => mal(new Error('Odoo tardó demasiado en responder')),
+        onabort: () => mal(new Error('pedido cancelado')),
+      };
+      let r;
+      try {
+        // eslint-disable-next-line camelcase, no-undef
+        r = conGM ? GM.xmlHttpRequest(completo) : GM_xmlhttpRequest(completo);
+      } catch (e) {
+        mal(e);
+        return;
+      }
+      if (r && typeof r.then === 'function') r.then(ok, mal);
+    });
+  }
+
   async function odoo(metodo, params = {}) {
     const cfg = await leerConfig();
     if (!cfg.url || !cfg.apiKey) throw new Error('Falta conectar el asistente con Odoo (botón ⚙︎).');
@@ -136,11 +180,11 @@
     if (cfg.db) headers['X-Odoo-Database'] = cfg.db;
     let res;
     try {
-      res = await GM.xmlHttpRequest({
+      res = await pedir({
         method: 'POST', url: `${cfg.url}/json/2/${MODELO}/${metodo}`, headers, data: JSON.stringify(params), timeout: 60000,
       });
     } catch (e) {
-      throw new Error(`Sin conexión con Odoo (${(e && (e.error || e.message)) || 'red'}). Revisa internet y que Userscripts tenga permiso en el sitio de Odoo.`);
+      throw new Error(`Sin conexión con Odoo (${(e && (e.error || e.message)) || 'red'}). ${SIN_RED}`);
     }
     const status = Number(res && res.status) || 0;
     let texto = res ? (res.responseText ?? res.response) : '';
@@ -149,7 +193,7 @@
     try { cuerpo = texto ? JSON.parse(texto) : null; } catch { cuerpo = null; }
     if (status >= 200 && status < 300) return cuerpo;
     const mensaje = cuerpo && (cuerpo.message || (cuerpo.error && (cuerpo.error.message || (cuerpo.error.data && cuerpo.error.data.message))));
-    if (status === 0) throw new Error('Sin conexión con Odoo. Revisa internet y que Userscripts tenga permiso en el sitio de Odoo.');
+    if (status === 0) throw new Error(`Sin conexión con Odoo. ${SIN_RED}`);
     if (status === 401) throw new Error('Odoo no aceptó la API Key (venció o quedó mal copiada). Crea otra en Odoo y guárdala con el botón ⚙︎.');
     if ([502, 503, 504].includes(status)) throw new Error(`Odoo no responde (HTTP ${status}, quizás se está actualizando). Intenta en un minuto.`);
     if (status === 404 && !mensaje) throw new Error('Odoo no tiene el asistente: revisa la dirección de Odoo o actualiza el módulo de boletas.');

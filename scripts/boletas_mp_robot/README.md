@@ -1,6 +1,6 @@
 # Robot de boletas del portal de Mercado Pago
 
-> **Uso diario: el asistente del iPad** ([`ipad/`](ipad/README.md)). Mercado Pago no acepta
+> **Uso diario: el asistente del iPad o del PC** ([`ipad/`](ipad/README.md)). Mercado Pago no acepta
 > que el robot inicie sesión desde servidores en la nube: lo rechazó desde Estados Unidos y desde
 > Santiago ("Alcanzaste el límite de intentos"). El asistente llena el formulario en Safari del
 > iPad, con tu sesión de siempre, y tú presionas Emitir. Lo que sigue (el robot en una VM) queda
