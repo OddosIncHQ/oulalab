@@ -50,6 +50,9 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 BUK_URL = os.environ.get("BUK_URL", "").strip().rstrip("/")
+# Las rutas de BUK se arman desde la dirección base: BUK_URL puede venir con la página de
+# inicio de sesión (…/users/sign_in) y entonces …/users/sign_in/cl/variables da 404.
+BUK_BASE = (lambda p: f"{p.scheme}://{p.netloc}" if p.netloc else BUK_URL)(urlsplit(BUK_URL))
 BUK_USUARIO = os.environ.get("BUK_USUARIO", "").strip()
 BUK_CLAVE = os.environ.get("BUK_CLAVE", "")
 BUK_MES = os.environ.get("BUK_MES", "").strip()
@@ -724,11 +727,12 @@ def sondear(page, funcion, segundos):
 
 def abrir_periodo(page, anio, mes):
     """Remuneraciones → Procesos → el mes, en la pestaña Procesos."""
-    ir(page, BUK_URL + BUK_RUTA)
+    ir(page, BUK_BASE + BUK_RUTA)
     variantes = textos_mes(anio, mes)
     href = sondear(page, lambda: page.evaluate(JS_PERIODO, variantes), 15)
     if not href:
-        # Si la ruta directa cambió, por el menú como se hace a mano.
+        # Si la ruta directa cambió, desde la portada y por el menú, como se hace a mano.
+        ir(page, BUK_BASE + "/")
         for texto in ("remuneraciones", "procesos"):
             elemento = buscar(page, (texto,), segundos=8)
             if elemento:
