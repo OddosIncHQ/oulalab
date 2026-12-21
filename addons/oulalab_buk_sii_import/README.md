@@ -81,6 +81,16 @@ de emisión. La columna **Robot** muestra el estado y el detalle queda en
 - *Cancelada*: se quitó la aprobación, dejó de estar lista, cambiaron sus datos o se publicó
   a mano.
 
+**Folio y PDF, solos:** después de Emitir, el portal muestra la boleta en la ventana
+"Visualización del DTE" (un PDF, sin el folio en el texto de la página). El panel manda ese PDF
+a Odoo, que lee el folio, la fecha, el RUT del emisor y del receptor y el total. Si todo calza
+con la emisión y la fecha es de hoy (o de anoche, si se emitió antes de medianoche), registra
+el folio, publica la boleta con esa fecha y le adjunta el PDF (queda como adjunto principal,
+con una nota en el chatter). Si algo no calza, no registra nada: el panel muestra el motivo y
+el folio leído (o el siguiente al último publicado) para registrarlo a mano, y el PDF se
+adjunta igual si dice ese folio. Si la ventana del portal muestra una boleta que ya está
+publicada en Odoo sin su PDF (por ejemplo, abierta desde Reportes), el panel se lo adjunta.
+
 Antes de llenar, Odoo revisa que la boleta siga lista y con los mismos datos; el panel compara
 el total del formulario con Odoo, y Odoo rechaza un folio que ya esté en otra boleta. En
 **Contabilidad › Clientes › Robot de boletas MP** se elige el modo (Asistido / Pausado y, para el

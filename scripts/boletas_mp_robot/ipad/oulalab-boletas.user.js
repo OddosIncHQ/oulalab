@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         OulaLab · Asistente de boletas MP
 // @namespace    https://github.com/OddosIncHQ/oulalab
-// @version      1.0.2
-// @description  Llena el formulario del portal de boletas de Mercado Pago con las boletas aprobadas en Odoo. Tú presionas Emitir; el folio vuelve a Odoo.
+// @version      1.1.0
+// @description  Llena el formulario del portal de boletas de Mercado Pago con las boletas aprobadas en Odoo. Tú presionas Emitir; el folio y la boleta en PDF vuelven a Odoo.
 // @match        https://gestion-boletas-mercadopago.qpos.cl/*
 // @run-at       document-idle
 // @inject-into  content
@@ -22,8 +22,10 @@
 // 2. "Llenar": Odoo la marca "Emitiendo" y el panel completa el formulario igual que el robot
 //    (cada campo por su etiqueta visible) y compara el total con Odoo.
 // 3. La persona revisa y presiona Previsualizar y Emitir en el portal. El asistente nunca emite.
-// 4. El panel lee el folio que muestra el portal, pide confirmarlo y lo registra en Odoo, que
-//    escribe el folio en el borrador y lo publica. También se puede registrar a mano.
+// 4. Al emitir, el portal muestra la boleta en la ventana "Visualización del DTE" (un PDF). El
+//    panel manda ese PDF a Odoo, que lee el folio, la fecha, los RUT y el total y, si calzan,
+//    escribe el folio en el borrador, lo publica y le adjunta el PDF. Si algo no calza, el panel
+//    muestra el motivo y el folio para registrarlo a mano (el PDF se adjunta igual).
 //
 // Las reglas para ubicar campos y leer el folio son las de src/portal.js y src/formato.js.
 (function () {
@@ -33,7 +35,7 @@
   if (document.documentElement.dataset.oulalabAsistente) return;
   document.documentElement.dataset.oulalabAsistente = '1';
 
-  const VERSION = '1.0.2';
+  const VERSION = '1.1.0';
   const MODELO = 'oulalab.boleta.robot';
   const CLAVE_ESTADO = 'oulalab_asistente';
   const CLAVE_DIAGNOSTICO = 'oulalab_asistente_diagnostico';
@@ -787,6 +789,125 @@
   }
 
   // -------------------------------------------------------------------------
+  // La boleta emitida: el portal la muestra en la ventana "Visualización del DTE" (#ModalDTE)
+  // como un PDF (iframe, embed u object), sin el folio en el texto de la página. El panel toma
+  // ese PDF y Odoo lee el folio, la fecha, los RUT y el total (asistente_dte).
+  // -------------------------------------------------------------------------
+  function ventanasDTE() {
+    return [...document.querySelectorAll('#ModalDTE, .modal, [role=dialog]')].filter((v) => {
+      if (v.id === 'ModalDTE') return true;
+      const titulo = v.querySelector('.modal-title, h1, h2, h3, h4, h5');
+      return Boolean(titulo) && /visualizaci[oó]n del dte/i.test(titulo.textContent || '');
+    });
+  }
+
+  // Dirección del documento de un iframe, embed u object (si el portal usara el visor PDF.js,
+  // el PDF va en viewer.html?file=…).
+  function urlDocumento(el) {
+    let url = (el.getAttribute(el.tagName === 'OBJECT' ? 'data' : 'src') || '').trim();
+    const visor = /viewer/i.test(url) && url.match(/[?&]file=([^&#]+)/);
+    if (visor) {
+      try {
+        url = decodeURIComponent(visor[1]);
+      } catch { /* se deja tal cual */ }
+    }
+    return url === 'about:blank' ? '' : url;
+  }
+
+  const firmaDe = (s) => `${s.length}:${s.slice(0, 48)}:${s.slice(-48)}`;
+
+  // Lo que muestra la ventana: {url} del PDF o, si la muestra como página, {texto}. La firma
+  // distingue una boleta de otra (la vista previa "N° 0" de la emitida, por ejemplo).
+  function documentoDTE() {
+    for (const v of ventanasDTE()) {
+      for (const el of v.querySelectorAll('iframe, embed, object')) {
+        let doc = null;
+        try {
+          doc = el.tagName === 'IFRAME' ? el.contentDocument : null;
+        } catch { doc = null; }
+        const texto = doc && doc.body ? doc.body.innerText || '' : '';
+        if (foliosEn(texto).length) return { texto, firma: firmaDe(texto) };
+        const url = urlDocumento(el);
+        if (url) return { url, firma: firmaDe(url) };
+      }
+      const texto = esVisible(v) ? v.innerText || '' : '';
+      if (/boleta\s+(exenta\s+)?electr[óo]nica/i.test(texto) && foliosEn(texto).length) {
+        return { texto, firma: firmaDe(texto) };
+      }
+    }
+    return null;
+  }
+
+  function base64DeBlob(blob) {
+    return new Promise((ok, mal) => {
+      const lector = new FileReader();
+      lector.onload = () => ok(String(lector.result).replace(/^data:[^,]*,/, ''));
+      lector.onerror = () => mal(lector.error || new Error('no se pudo leer'));
+      lector.readAsDataURL(blob);
+    });
+  }
+
+  // El PDF de la ventana, como lo recibe Odoo: {nombre, mimetype, datos (base64)}.
+  async function archivoDe(doc) {
+    let datos;
+    if (/^data:/i.test(doc.url)) {
+      const coma = doc.url.indexOf(',');
+      const cabeza = doc.url.slice(5, coma);
+      let cuerpo = doc.url.slice(coma + 1);
+      try {
+        cuerpo = decodeURIComponent(cuerpo);
+      } catch { /* ya venía sin escapes */ }
+      datos = /;base64/i.test(cabeza) ? cuerpo.replace(/\s+/g, '') : base64Utf8(cuerpo);
+    } else {
+      let res;
+      try {
+        res = await fetch(doc.url, { credentials: 'include' });
+      } catch (e) {
+        throw new Error(`no pude descargarla (${(e && e.message) || 'red'})`);
+      }
+      if (!res.ok) throw new Error(`el portal respondió HTTP ${res.status}`);
+      datos = await base64DeBlob(await res.blob());
+    }
+    if (!datos.startsWith('JVBER')) throw new Error('la ventana no muestra un PDF');
+    return { nombre: 'boleta_portal.pdf', mimetype: 'application/pdf', datos };
+  }
+
+  // Cómo está armada la ventana (etiquetas, tipo y largo del contenido; sin datos de clientes).
+  function volcarVentanas() {
+    return ventanasDTE().map((v) => {
+      const caja = v.getBoundingClientRect();
+      const elementos = [];
+      for (const el of v.querySelectorAll('*')) {
+        if (elementos.length >= 60) break;
+        const d = { tag: el.tagName.toLowerCase() };
+        if (el.id) d.id = el.id.slice(0, 60);
+        if (typeof el.className === 'string' && el.className) d.clase = el.className.slice(0, 80);
+        for (const atr of ['src', 'data', 'href', 'type', 'srcdoc', 'role']) {
+          const valor = el.getAttribute(atr);
+          if (valor) d[atr] = valor.length > 48 ? `${valor.slice(0, 48)}… (${valor.length})` : valor;
+        }
+        if (/^(iframe|embed|object|img|canvas|svg)$/i.test(el.tagName)) {
+          const r = el.getBoundingClientRect();
+          d.caja = [Math.round(r.width), Math.round(r.height)];
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            const doc = el.contentDocument;
+            d.documento = doc ? `${doc.contentType || ''} · ${((doc.body && doc.body.innerText) || '').length} letras` : 'sin acceso';
+          } catch {
+            d.documento = 'otro origen';
+          }
+        }
+        elementos.push(d);
+      }
+      return {
+        id: v.id, clase: String(v.className).slice(0, 80), visible: caja.width > 0 && caja.height > 0,
+        letras: (v.innerText || '').length, elementos,
+      };
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Diagnóstico: estructura del formulario vacío (sin datos de clientes) para Odoo
   // -------------------------------------------------------------------------
   function volcar() {
@@ -919,6 +1040,8 @@
   const ui = {
     vista: 'lista', lista: null, error: '', aviso: '', ocupado: false, log: [],
     minimizado: false, arriba: false, cfg: { url: '', apiKey: '', db: '' },
+    pdf: null, // {emision, archivo}: la boleta de la ventana, para registrarla a mano con su PDF
+    dtesVistos: [], // firmas de las boletas de la ventana ya mandadas a Odoo
   };
 
   const CSS = `
@@ -1043,9 +1166,15 @@
           <button data-accion="soltar">No la voy a emitir</button></div>`);
         break;
       case 'emitiendo':
-        partes.push(`<p>Esperando el folio del portal…</p>
-          ${a.avisoTarde ? '<div class="aviso">No veo el folio en la página. Búscalo en Reportes y regístralo a mano.</div>' : ''}
-          <div class="fila"><button data-accion="soltar">No la emití</button></div>`);
+        partes.push(a.leyendo ? '<p>Leyendo la boleta de la ventana del portal…</p>'
+          : '<p>Esperando la boleta emitida (ventana «Visualización del DTE»)…</p>');
+        if (a.dudaDTE) {
+          partes.push(`<div class="aviso">${h(a.dudaDTE)} Revisa el N° de la boleta en la ventana y regístralo abajo.</div>
+            <div class="fila"><button class="enlace" data-accion="diagnostico_ventana">Enviar diagnóstico de la ventana</button></div>`);
+        } else if (a.avisoTarde) {
+          partes.push('<div class="aviso">No veo la boleta emitida. Búscala en Reportes y registra el folio a mano.</div>');
+        }
+        partes.push('<div class="fila"><button data-accion="soltar">No la emití</button></div>');
         break;
       case 'folio':
         partes.push(`<p>El portal muestra el folio</p><div class="folio">${h(a.folio)}</div>
@@ -1054,16 +1183,20 @@
           <button data-accion="no_es">No es ese</button></div>`);
         break;
       case 'registrada':
-        partes.push(`<div class="ok">✅ ${h(a.boleta || `Folio ${a.folio}`)} ${a.publicada ? 'quedó publicada en Odoo.' : 'quedó con el folio, pero Odoo no la publicó: revísala en Odoo.'}</div>
+        partes.push(`<div class="ok">✅ ${h(a.boleta || `Folio ${a.folio}`)} ${a.publicada ? 'quedó publicada en Odoo' : 'quedó con el folio, pero Odoo no la publicó: revísala en Odoo'}${a.pdf ? ', con la boleta en PDF adjunta' : ''}.</div>
           <div class="fila"><button class="pri" data-accion="siguiente">Siguiente boleta</button></div>`);
         break;
       default:
         break;
     }
     if (['lleno', 'emitiendo', 'folio', 'error'].includes(a.paso)) {
-      partes.push(`<details><summary>Registrar el folio a mano</summary>
-        <div class="fila"><input id="folio_manual" inputmode="numeric" pattern="[0-9]*" placeholder="Folio emitido">
-        <button data-accion="manual">Registrar</button></div></details>`);
+      // Si Odoo no la registró sola, el folio leído (o el siguiente al último) queda escrito.
+      const abierto = a.paso === 'emitiendo' && Boolean(a.dudaDTE);
+      const sugerido = abierto && Number(a.sugerido) > 0 ? String(Number(a.sugerido)) : '';
+      partes.push(`<details${abierto ? ' open' : ''}><summary>Registrar el folio a mano</summary>
+        <div class="fila"><input id="folio_manual" inputmode="numeric" pattern="[0-9]*" placeholder="Folio emitido" value="${h(sugerido)}">
+        <button data-accion="manual">Registrar</button></div>
+        ${sugerido ? '<p class="gris">Compáralo con el N° de la boleta en la ventana antes de registrarlo.</p>' : ''}</details>`);
     }
     if (ui.log.length) partes.push(`<ul class="log">${ui.log.map((l) => `<li>${h(l)}</li>`).join('')}</ul>`);
     return partes.join('');
@@ -1217,6 +1350,10 @@
         if (vigia) vigia.detener();
         return;
       }
+      if (a.paso === 'emitiendo') {
+        revisarDTE().catch(() => {});
+        if (a.leyendo) return;
+      }
       const nuevos = foliosEn(textoPagina())
         .filter((f) => !(a.antes || []).includes(f) && !(a.propios || []).includes(f));
       if (nuevos.length) {
@@ -1256,10 +1393,107 @@
     if (!b || !/^emitir( documento| dte| boleta)?$/.test(normalizar(b.innerText || b.value || ''))) return;
     a.paso = 'emitiendo';
     a.desde = Date.now();
+    a.firmaPrevia = (documentoDTE() || {}).firma || '';
+    a.firmasVistas = [];
+    a.dudaDTE = '';
+    a.sugerido = '';
+    a.leyendo = false;
+    a.sinBoleta = false;
     estado.guardar(a);
     pintar();
     vigilarFolio();
   }, true);
+
+  // Después de Emitir: la boleta de la ventana va a Odoo, que la registra sola si calza.
+  let leyendoDTE = false;
+  async function revisarDTE() {
+    let a = estado.leer();
+    if (leyendoDTE || !a || a.paso !== 'emitiendo') return;
+    const doc = documentoDTE();
+    if (!doc) {
+      // La ventana está abierta y no se encuentra la boleta (el portal la mostraría de otra
+      // forma): Odoo dice el folio que sigue, para registrarla a mano y mandar el diagnóstico.
+      const abierta = ventanasDTE().some(esVisible);
+      if (abierta && !a.dudaDTE && !a.sinBoleta && Date.now() - (a.desde || 0) > 8000) {
+        a.sinBoleta = true;
+        estado.guardar(a);
+        leyendoDTE = true;
+        let r = null;
+        try {
+          r = await odoo('asistente_dte', { emision_id: a.id, archivo: null, texto: '' });
+        } catch { r = null; }
+        leyendoDTE = false;
+        a = estado.leer();
+        if (!a || a.paso !== 'emitiendo') return;
+        a.dudaDTE = 'No encuentro la boleta (PDF) en la ventana del portal.';
+        a.sugerido = (r && r.sugerido) || '';
+        estado.guardar(a);
+        pintar();
+      }
+      return;
+    }
+    if (doc.firma === a.firmaPrevia || (a.firmasVistas || []).includes(doc.firma)) return;
+    leyendoDTE = true;
+    a.firmasVistas = [...(a.firmasVistas || []), doc.firma].slice(-6);
+    a.leyendo = true;
+    estado.guardar(a);
+    pintar();
+    let r = null;
+    let archivo = null;
+    let error = '';
+    if (doc.url) {
+      try {
+        archivo = await archivoDe(doc);
+      } catch (e) {
+        error = (e && e.message) || String(e);
+      }
+    }
+    try {
+      // Sin el PDF, Odoo igual responde el folio sugerido para registrarla a mano.
+      r = await odoo('asistente_dte', { emision_id: a.id, archivo, texto: archivo ? '' : (doc.texto || '') });
+    } catch (e) {
+      error = error || (e && e.message) || String(e);
+    }
+    leyendoDTE = false;
+    a = estado.leer();
+    if (!a || a.paso !== 'emitiendo') return;
+    a.leyendo = false;
+    if (archivo) ui.pdf = { emision: a.id, archivo };
+    if (r && r.ok) {
+      Object.assign(a, {
+        paso: 'registrada', folio: r.folio, boleta: r.boleta, publicada: Boolean(r.publicada),
+        pdf: Boolean(r.pdf), dudaDTE: '',
+      });
+      ui.pdf = null;
+      ui.dtesVistos = [...ui.dtesVistos, doc.firma].slice(-30);
+      if (vigia) vigia.detener();
+    } else if (!(r && r.vista_previa)) {
+      // La vista previa ("N° 0") no cuenta: se sigue esperando. Lo demás se revisa a mano.
+      a.dudaDTE = error ? `No pude leer la boleta de la ventana: ${error}.`
+        : (r && r.motivo) || 'No pude leer la boleta de la ventana.';
+      a.sugerido = (r && r.sugerido) || a.sugerido || '';
+    }
+    estado.guardar(a);
+    pintar();
+  }
+
+  // Sin boleta en curso: si la ventana muestra una boleta ya publicada en Odoo sin su PDF (por
+  // ejemplo, abierta desde Reportes), Odoo se lo adjunta.
+  async function adjuntarDTEVisto() {
+    if (leyendoDTE || estado.leer() || !ui.cfg.url || !ui.cfg.apiKey) return;
+    const doc = documentoDTE();
+    if (!doc || !doc.url || ui.dtesVistos.includes(doc.firma)) return;
+    ui.dtesVistos = [...ui.dtesVistos, doc.firma].slice(-30);
+    leyendoDTE = true;
+    try {
+      const r = await odoo('asistente_adjuntar_pdf', { archivo: await archivoDe(doc) });
+      if (r && r.ok && r.nuevo && !estado.leer()) {
+        ui.aviso = `📎 Odoo adjuntó la boleta en PDF a ${r.boleta}.`;
+        pintar();
+      }
+    } catch { /* no se reintenta hasta que la ventana muestre otra boleta */ }
+    leyendoDTE = false;
+  }
 
   async function registrarFolio(folio) {
     const a = estado.leer();
@@ -1268,12 +1502,26 @@
     ui.ocupado = true;
     pintar();
     try {
-      const r = await odoo('asistente_folio', { emision_id: a.id, folio: String(folio) });
+      let archivo = ui.pdf && ui.pdf.emision === a.id ? ui.pdf.archivo : null;
+      if (!archivo) {
+        const doc = documentoDTE();
+        if (doc && doc.url && doc.firma !== a.firmaPrevia) archivo = await archivoDe(doc).catch(() => null);
+      }
+      let r;
+      try {
+        r = await odoo('asistente_folio', { emision_id: a.id, folio: String(folio), ...(archivo ? { archivo } : {}) });
+      } catch (e) {
+        // Odoo todavía sin la versión que recibe el PDF: se registra solo el folio.
+        if (!archivo || !/archivo|argument/i.test(e.message)) throw e;
+        r = await odoo('asistente_folio', { emision_id: a.id, folio: String(folio) });
+      }
       a.paso = 'registrada';
       a.folio = r.folio;
       a.boleta = r.boleta;
       a.publicada = Boolean(r.publicada);
+      a.pdf = Boolean(r.pdf);
       estado.guardar(a);
+      ui.pdf = null;
       if (vigia) vigia.detener();
     } catch (e) {
       ui.error = e.message;
@@ -1431,6 +1679,20 @@
       }
       pintar();
     },
+    diagnostico_ventana: async () => {
+      if (!window.confirm('Se envía a Odoo cómo está armada la ventana de la boleta (etiquetas y tipo de contenido, sin datos de clientes). ¿Seguir?')) return;
+      const a = estado.leer();
+      const datos = {
+        asistente: VERSION, navegador: navigator.userAgent, ruta: location.pathname,
+        duda: (a && a.dudaDTE) || '', ventanas: volcarVentanas(),
+      };
+      await odoo('robot_reconocimiento', {
+        archivos: [{ nombre: 'ventana_dte_ipad.json', mimetype: 'application/json', datos: base64Utf8(JSON.stringify(datos, null, 1)) }],
+        mensaje: `Diagnóstico de la ventana de la boleta (asistente del iPad ${VERSION}). ${datos.duda}`,
+      });
+      ui.aviso = 'Diagnóstico de la ventana enviado a Odoo (Robot de boletas MP).';
+      pintar();
+    },
     diagnostico_error: async () => {
       const a = estado.leer();
       if (!window.confirm('Se recarga el formulario (vacío) y se envía a Odoo su estructura, sin datos de clientes. ¿Seguir?')) return;
@@ -1500,6 +1762,12 @@
           + 'no la vuelvas a llenar: busca el folio en Reportes y regístralo a mano. Si no, toca «Volver a llenar».';
         estado.guardar(a);
       } else {
+        if (a.paso === 'emitiendo') {
+          // Si la página cambió mientras se leía la boleta, se vuelve a mirar la ventana.
+          a.leyendo = false;
+          a.firmasVistas = [];
+          estado.guardar(a);
+        }
         vigilarFolio();
       }
     }
@@ -1510,4 +1778,5 @@
     ui.error = e.message || String(e);
     pintar();
   });
+  setInterval(() => { adjuntarDTEVisto().catch(() => {}); }, 2500);
 }());

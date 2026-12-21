@@ -37,6 +37,13 @@ const btl = {
   },
 };
 
+// Lo que Odoo leería en el PDF de la ventana del DTE (el portal simulado deja marcas).
+function leerPdf(archivo) {
+  const texto = archivo ? Buffer.from(archivo.datos, 'base64').toString('latin1') : '';
+  const marca = (nombre) => Number((texto.match(new RegExp(`% ${nombre} (\\d+)`)) || [])[1] ?? NaN);
+  return { pdf: texto.startsWith('%PDF-'), folio: marca('FOLIO'), total: marca('TOTAL') };
+}
+
 // Odoo falso: guarda las llamadas y el estado de cada emisión.
 function odooFalso(boletas) {
   const llamadas = [];
@@ -70,7 +77,23 @@ function odooFalso(boletas) {
           if (!b || b.estado !== 'en_proceso') return { status: 422, responseText: JSON.stringify({ name: 'odoo.exceptions.UserError', message: 'no se le registra un folio' }) };
           b.estado = 'emitida';
           b.folio = String(Number(params.folio)).padStart(6, '0');
-          return ok({ ok: true, folio: b.folio, publicada: true, boleta: `BEL ${b.folio}`, mensaje: '' });
+          b.pdf = Boolean(params.archivo);
+          return ok({ ok: true, folio: b.folio, publicada: true, boleta: `BEL ${b.folio}`, mensaje: '', pdf: b.pdf });
+        case 'asistente_dte': {
+          const leida = leerPdf(params.archivo);
+          const no = (motivo, extra = {}) => ok({ ok: false, motivo, vista_previa: false, folio: String(leida.folio || ''), sugerido: String(leida.folio || 17046), ...extra });
+          if (!b || b.estado !== 'en_proceso') return no('no se está emitiendo');
+          if (leida.folio === 0) return no('La ventana muestra la vista previa (N° 0).', { vista_previa: true });
+          if (leida.total !== b.total) return no(`El total de la boleta del portal ($${leida.total}) no es el de ${b.origen}.`);
+          b.estado = 'emitida';
+          b.folio = String(leida.folio).padStart(6, '0');
+          b.pdf = true;
+          return ok({ ok: true, folio: b.folio, publicada: true, boleta: `BEL ${b.folio}`, mensaje: '', pdf: true });
+        }
+        case 'asistente_adjuntar_pdf': {
+          const leida = leerPdf(params.archivo);
+          return ok({ ok: true, boleta: `BEL ${String(leida.folio).padStart(6, '0')}`, nuevo: true, motivo: '' });
+        }
         case 'robot_reconocimiento':
           return ok([7]);
         default:
@@ -90,7 +113,7 @@ after(async () => {
 
 // Página del portal simulado con el userscript cargado como lo hace Userscripts (al terminar de
 // cargar) y la API GM.* simulada.
-async function abrir({ boletas = [plan, btl], configurado = true, clave = CLAVE, ruta = '/documento/39', confirmar = true } = {}) {
+async function abrir({ boletas = [plan, btl], configurado = true, clave = CLAVE, ruta = '/documento/39', confirmar = true, modoDte = 'pdf' } = {}) {
   const odoo = odooFalso(boletas);
   const valores = new Map(configurado ? [['odoo_url', ODOO], ['odoo_api_key', clave], ['odoo_db', '']] : []);
   const ctx = await browser.newContext({ locale: 'es-CL', timezoneId: 'America/Santiago', viewport: { width: 1180, height: 820 } });
@@ -103,7 +126,7 @@ async function abrir({ boletas = [plan, btl], configurado = true, clave = CLAVE,
     return odoo.responder(a);
   });
   await ctx.addInitScript({
-    content: `window.CONFIRMAR = ${confirmar};
+    content: `window.CONFIRMAR = ${confirmar}; window.MODO_DTE = ${JSON.stringify(modoDte)};
       window.GM = {
         getValue: (k, d) => window.__gm('get', k, d), setValue: (k, v) => window.__gm('set', k, v),
         deleteValue: (k) => window.__gm('del', k),
@@ -176,15 +199,21 @@ test('configura Odoo, llena una boleta de plan y registra el folio emitido', { s
     await page.waitForTimeout(2500);
     assert.match(await panel(page).innerText(), /Formulario listo/);
 
-    // La persona emite (con la pregunta "¿Está seguro?") y el panel ofrece el folio.
+    // La persona emite (con la pregunta "¿Está seguro?"). Como el portal real, este muestra la
+    // boleta en la ventana "Visualización del DTE" (un PDF): el panel la manda a Odoo, que lee el
+    // folio y la registra sola, con el PDF.
     await page.locator('#emitir').click();
     await page.locator('#si').click();
-    await esperarTexto(page, '17046');
-    assert.ok(!odoo.llamadas.some((l) => l.metodo === 'asistente_folio'), 'no registra sin confirmar');
-    await boton(page, 'registrar').click();
-    await esperarTexto(page, 'BEL 017046 quedó publicada en Odoo');
-    assert.deepEqual(odoo.llamadas.filter((l) => l.metodo === 'asistente_folio').map((l) => l.params), [{ emision_id: 1, folio: '17046' }]);
+    await esperarTexto(page, 'BEL 017046 quedó publicada en Odoo, con la boleta en PDF adjunta');
+    const dte = odoo.llamadas.filter((l) => l.metodo === 'asistente_dte');
+    assert.equal(dte.length, 1, 'solo la boleta emitida (la vista previa estaba en la ventana antes de Emitir)');
+    assert.equal(dte[0].params.emision_id, 1);
+    assert.equal(dte[0].params.archivo.mimetype, 'application/pdf');
+    assert.match(Buffer.from(dte[0].params.archivo.datos, 'base64').toString('latin1'), /^%PDF-[\s\S]*% FOLIO 17046/);
+    assert.ok(!odoo.llamadas.some((l) => l.metodo === 'asistente_folio'), 'no hizo falta registrarla a mano');
     assert.equal(odoo.emisiones.get(1).estado, 'emitida');
+    assert.ok(odoo.emisiones.get(1).pdf);
+    await page.locator('#dte_cerrar').click();
 
     // Siguiente: formulario nuevo y solo queda la otra aprobada.
     await boton(page, 'siguiente').click();
@@ -232,6 +261,77 @@ test('si el total del portal no calza con Odoo, avisa y no deja la boleta como l
     await boton(page, 'llenar', '[data-id="1"]').waitFor(); // de vuelta en la lista
     const soltar = odoo.llamadas.find((l) => l.metodo === 'asistente_soltar');
     assert.match(soltar.params.motivo, /no calza con Odoo/);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('si la boleta de la ventana no calza, el folio queda escrito para registrarlo a mano con el PDF', { skip: sinChrome }, async () => {
+  const { ctx, page, odoo } = await abrir({ confirmar: false });
+  try {
+    await boton(page, 'llenar', '[data-id="1"]').click();
+    await esperarTexto(page, 'Formulario listo');
+    await page.locator('#previsualizar').click();
+    await page.evaluate(() => { window.TOTAL_DTE = 150000; });
+    await page.locator('#emitir').click();
+    await esperarTexto(page, 'El total de la boleta del portal ($150000) no es el de OULAPLAN-202612-09001.');
+    assert.equal(await page.locator('#oulalab-asistente #folio_manual').inputValue(), '17046', 'queda el folio leído');
+    assert.equal(odoo.emisiones.get(1).estado, 'en_proceso', 'Odoo no la registró sola');
+
+    // Diagnóstico de la ventana: cómo está armada, sin datos de clientes.
+    await boton(page, 'diagnostico_ventana').click();
+    await esperarTexto(page, 'Diagnóstico de la ventana enviado a Odoo');
+    const diag = odoo.llamadas.find((l) => l.metodo === 'robot_reconocimiento');
+    assert.equal(diag.params.archivos[0].nombre, 'ventana_dte_ipad.json');
+    const texto = Buffer.from(diag.params.archivos[0].datos, 'base64').toString('utf8');
+    const ventana = JSON.parse(texto).ventanas.find((v) => v.id === 'ModalDTE');
+    assert.ok(ventana && ventana.visible, texto);
+    assert.ok(ventana.elementos.some((e) => e.tag === 'iframe' && /^data:application\/pdf;base64,JVBER.*… \(\d+\)$/.test(e.src)), texto);
+    assert.doesNotMatch(texto, /ANA PRUEBA|11111111/);
+
+    // La persona compara con la ventana y registra: el PDF va con el folio.
+    await boton(page, 'manual').click();
+    await esperarTexto(page, 'BEL 017046 quedó publicada en Odoo, con la boleta en PDF adjunta');
+    const llamada = odoo.llamadas.find((l) => l.metodo === 'asistente_folio');
+    assert.equal(llamada.params.folio, '17046');
+    assert.match(Buffer.from(llamada.params.archivo.datos, 'base64').toString('latin1'), /% FOLIO 17046/);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('si el portal muestra el folio como texto, se confirma y se registra', { skip: sinChrome }, async () => {
+  const { ctx, page, odoo } = await abrir({ confirmar: false, modoDte: 'texto' });
+  try {
+    await boton(page, 'llenar', '[data-id="1"]').click();
+    await esperarTexto(page, 'Formulario listo');
+    await page.locator('#previsualizar').click();
+    await page.locator('#emitir').click();
+    await esperarTexto(page, 'El portal muestra el folio');
+    assert.ok(!odoo.llamadas.some((l) => l.metodo === 'asistente_folio'), 'no registra sin confirmar');
+    await boton(page, 'registrar').click();
+    await esperarTexto(page, 'BEL 017046 quedó publicada en Odoo.');
+    assert.deepEqual(odoo.llamadas.filter((l) => l.metodo === 'asistente_folio').map((l) => l.params), [{ emision_id: 1, folio: '17046' }]);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('una boleta ya publicada que se abre en la ventana del portal recibe su PDF en Odoo', { skip: sinChrome }, async () => {
+  const { ctx, page, odoo } = await abrir({ ruta: '/' });
+  try {
+    await esperarTexto(page, 'OULAPLAN-202612-09001');
+    await page.evaluate(() => window.verDTE(17040, 149000, '11111111-1'));
+    await esperarTexto(page, 'Odoo adjuntó la boleta en PDF a BEL 017040');
+    await page.waitForTimeout(3000);
+    let llamadas = odoo.llamadas.filter((l) => l.metodo === 'asistente_adjuntar_pdf');
+    assert.equal(llamadas.length, 1, 'una vez por boleta');
+    assert.match(Buffer.from(llamadas[0].params.archivo.datos, 'base64').toString('latin1'), /% FOLIO 17040/);
+    // Si el portal la muestra como blob: (URL.createObjectURL), el panel la descarga igual.
+    await page.evaluate(() => window.verDTE(17041, 149000, '11111111-1', 'CLIENTA PRUEBA', true));
+    await esperarTexto(page, 'Odoo adjuntó la boleta en PDF a BEL 017041');
+    llamadas = odoo.llamadas.filter((l) => l.metodo === 'asistente_adjuntar_pdf');
+    assert.match(Buffer.from(llamadas[1].params.archivo.datos, 'base64').toString('latin1'), /^%PDF-[\s\S]*% FOLIO 17041/);
   } finally {
     await ctx.close();
   }
