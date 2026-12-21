@@ -12,6 +12,14 @@ on:
         description: 'Importar a Odoo al terminar'
         type: boolean
         default: true
+      buk_mes:
+        description: 'BUK: mes a bajar (AAAA-MM). Vacío = el mes anterior'
+        type: string
+        default: ''
+      buk_forzar:
+        description: 'BUK: bajarlo aunque ya esté en Odoo (prueba; Odoo no lo duplica)'
+        type: boolean
+        default: false
   schedule:
     # Horas en UTC: en invierno (UTC-4) cada carga corre una hora antes en Chile.
     - cron: '0 11 * * *'  # completa: 08:00 Chile (verano)
@@ -46,7 +54,7 @@ jobs:
 
       - name: Instalar dependencias
         run: |
-          pip install playwright requests
+          pip install playwright requests openpyxl
           playwright install chromium
           playwright install-deps chromium
 
@@ -98,8 +106,30 @@ jobs:
           SII_MONTHS: '2'
         run: python scripts/export_sii_rcv.py
 
-      # BUK no se exporta aquí: el plan de BUK no incluye API. La centralización es
-      # mensual y se descarga a mano; se sube directo en Carga Diaria Contable.
+      # BUK no tiene API en el plan de OulaLab: un robot entra con un usuario de BUK y baja la
+      # Centralización Contable del mes cerrado (solo si Odoo todavía no la tiene y si el
+      # proceso de OulaLab del mes está Pagado): Remuneraciones → Procesos → mes → Contabilidad
+      # (regenera si no dice Actualizado) → Descargar. Del ZIP de todas las empresas se queda
+      # con la de OulaLab. Queda en buk_privado/, fuera de los artefactos (el repo es público),
+      # y la carga en borrador el paso de Odoo. Si BUK pide código, captcha o Google, se detiene
+      # y deja el diagnóstico en Odoo, nunca en GitHub. Sin los secretos BUK_* no hace nada.
+      - name: Bajar Centralización Contable de BUK (robot)
+        if: env.MODO == 'completa'
+        continue-on-error: true
+        env:
+          BUK_URL: ${{ secrets.BUK_URL }}
+          BUK_USUARIO: ${{ secrets.BUK_USUARIO }}
+          BUK_CLAVE: ${{ secrets.BUK_CLAVE }}
+          BUK_RUT_EMPRESA: ${{ secrets.SII_RUT_EMPRESA }}
+          BUK_MES: ${{ inputs.buk_mes }}
+          BUK_FORZAR: ${{ inputs.buk_forzar }}
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          ODOO_UID: '2'
+        run: python scripts/export_buk_centralizacion.py
+
       - name: Preparar carpeta de Contabilidad (settlement y cartola MP + RCV SII)
         if: always() && env.MODO == 'completa'
         run: |
@@ -161,4 +191,6 @@ jobs:
           ODOO_SYNC_APPLY: safe
           # Carga también el settlement y la cartola de Mercado Pago (Carga Diaria Contable).
           ODOO_CARGA_MP: '1'
+          # Y la centralización de BUK, si el robot bajó un mes nuevo (en borrador).
+          ODOO_CARGA_BUK: '1'
         run: python scripts/import_to_odoo.py
