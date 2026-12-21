@@ -91,9 +91,23 @@ SKIP_TOKENS = ("settlement", "release", "rcv_", "mp_tax", "sii_")
 # De esos, la cartola y el settlement de Mercado Pago SI se cargan en cada corrida con la
 # Carga Diaria Contable de Odoo (account.daily.import.wizard), igual que al subir el ZIP a
 # mano: el saldo de la cuenta de Mercado Pago queda al dia sin pasos manuales. El RCV del SII
-# y BUK siguen por la carga manual. ODOO_CARGA_MP=0 lo desactiva.
+# sigue por la carga manual. ODOO_CARGA_MP=0 lo desactiva.
 MP_TOKENS = ("settlement", "release")
 CARGA_MP = os.environ.get("ODOO_CARGA_MP", "1").strip().lower() not in ("0", "false", "no")
+# Centralizacion Contable de BUK que bajo el robot (scripts/export_buk_centralizacion.py). Va
+# fuera de bo_exports/ para no entrar en ningun artefacto (el repo es publico) y se carga en
+# borrador. El log publico solo dice el mes y cuantos asientos: el detalle queda en Odoo, en
+# el diario de Remuneraciones. ODOO_CARGA_BUK=0 lo desactiva.
+BUK_DIR = os.environ.get("BUK_DIR", "buk_privado")
+CARGA_BUK = os.environ.get("ODOO_CARGA_BUK", "1").strip().lower() not in ("0", "false", "no")
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def sin_datos(texto):
+    """Quita correos, RUTs y telefonos de un texto que va al log de GitHub (es publico)."""
+    texto = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "[correo]", texto or "")
+    texto = re.sub(r"\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b", "[rut]", texto)
+    return re.sub(r"\+?56\s?9\s?\d{4}\s?\d{4}", "[telefono]", texto)
 
 
 # Odoo.sh se reinicia unos minutos con cada merge a main y responde 502/503/504. El sync
@@ -156,9 +170,62 @@ def cargar_mercado_pago(call):
         log = call("account.daily.import.wizard", "read", [wiz], fields=["result_log"])
         texto = (log[0].get("result_log") if log else "") or "(sin detalle)"
         print(f"Mercado Pago cargado en Odoo ({', '.join(os.path.basename(f) for f in archivos)}):")
-        print(texto)
+        print(sin_datos(texto))
     except Exception as exc:  # noqa: BLE001
         print(f"Aviso: no se pudo cargar Mercado Pago en Odoo: {type(exc).__name__}: {str(exc)[:300]}")
+
+
+def cargar_buk(call, uid):
+    """Carga en borrador la Centralizacion Contable de BUK que bajo el robot, por la Carga
+    Diaria Contable (que no duplica un mes ya cargado). El Excel queda adjunto al diario de
+    Remuneraciones y el resultado completo, como nota en ese diario: el log publico solo
+    dice el mes y cuantos asientos. Un error no frena el sync."""
+    archivos = sorted(glob.glob(os.path.join(BUK_DIR, "*.xlsx")))
+    if not archivos:
+        return
+    try:
+        compania = call("res.users", "read", [uid], fields=["company_id"])[0]["company_id"][0]
+        diario = call("res.company", "read", [compania],
+                      fields=["buk_salary_journal_id"])[0].get("buk_salary_journal_id")
+    except Exception:  # noqa: BLE001
+        diario = False
+    for f in archivos:
+        nombre = os.path.basename(f)
+        try:
+            with open(f, "rb") as fh:
+                vals = {"name": nombre, "datas": base64.b64encode(fh.read()).decode(),
+                        "mimetype": XLSX}
+            if diario:
+                vals.update(res_model="account.journal", res_id=diario[0])
+            adjunto = call("ir.attachment", "create", vals)
+            wiz = call("account.daily.import.wizard", "create", {
+                "attachment_ids": [(6, 0, [adjunto])],
+                "auto_post": False,
+            })
+            call("account.daily.import.wizard", "action_run", [wiz])
+            leido = call("account.daily.import.wizard", "read", [wiz], fields=["result_log"])
+            texto = (leido[0].get("result_log") if leido else "") or ""
+        except Exception as exc:  # noqa: BLE001
+            # Sin el texto del error: podria traer nombres o RUTs de trabajadores.
+            print(f"Aviso: no se pudo cargar la centralizacion de BUK en Odoo ({type(exc).__name__}).")
+            continue
+        cargado = re.search(r"BUK (Remuneracion \S+) \((\d+) asiento", texto)
+        if cargado and "IMPORTADOS" in texto:
+            print(f"BUK: {cargado.group(1)} cargada en borrador ({cargado.group(2)} asiento(s)). "
+                  "Revisala en Odoo antes de publicarla.")
+        elif "ya está importada" in texto:
+            print("BUK: ese mes ya estaba en Odoo; no se duplico.")
+        else:
+            print("BUK: Odoo no cargo la centralizacion; el detalle quedo en el diario de "
+                  "Remuneraciones.")
+        if diario:
+            try:
+                lineas = " · ".join(x.strip() for x in texto.splitlines() if x.strip())
+                call("account.journal", "message_post", [diario[0]],
+                     body=f"Carga automatica de BUK ({nombre}): {lineas or 'sin detalle'}",
+                     message_type="comment", subtype_xmlid="mail.mt_note")
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def resolve_uid(common, models):
@@ -411,6 +478,9 @@ def main():
         #    cobros por la referencia de pago que el sync de BO estampa en las boletas).
         if CARGA_MP:
             cargar_mercado_pago(call)
+        # 6. Centralizacion de BUK, si el robot bajo un mes nuevo.
+        if CARGA_BUK:
+            cargar_buk(call, uid)
     print("Listo.")
 
 
