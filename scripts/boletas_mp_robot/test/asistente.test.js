@@ -156,12 +156,15 @@ test('configura Odoo, llena una boleta de plan y registra el folio emitido', { s
     assert.equal(await v('r_dir'), 'Calle Falsa 123');
     assert.equal(await v('r_com'), 'LAS CONDES');
     assert.equal(await v('r_email'), 'ana@ejemplo.cl');
-    // El portal carga "Medio de Pago" 1,5 s después y trae también "Transferencia Electrónica".
-    assert.equal(await page.locator('#medio').evaluate((s) => s.selectedOptions[0].textContent), 'Pago Electrónico');
+    // Listas de Telerik: el <select> oculto queda vacío; lo elegido se ve en el recuadro. "Medio de
+    // Pago" carga sus opciones al abrirla y trae también "Transferencia Electrónica".
+    assert.equal(await page.locator('#medio .k-input').innerText(), 'Pago Electrónico');
+    // El portal cargó otros datos con el RUT (nombre y dirección): quedan los de Odoo.
     assert.equal(await v('em_email'), 'boletas@ejemplo.cl');
     assert.equal(await v('em_tel'), '900000000');
-    assert.match(await page.locator('#em_giro').evaluate((s) => s.selectedOptions[0].textContent), /ALQUILER DE OTROS EFECTOS/);
-    assert.equal(await v('ref_tipo'), '803');
+    assert.match(await page.locator('#em_giro .k-input').innerText(), /ALQUILER DE OTROS EFECTOS/);
+    assert.equal(await page.locator('#p_un .k-input').innerText(), 'UN');
+    assert.equal(await v('ref_tipo'), 'Contrato (803)');
     assert.equal(await v('ref_folio'), 'OULAPLAN202612');
     assert.equal(await v('ref_cod'), '09001');
     assert.equal(await v('t_total'), '149.000');
@@ -271,6 +274,9 @@ test('diagnóstico: manda a Odoo la estructura del formulario vacío, sin datos 
     assert.deepEqual(datos.notas, ['OK abrir "Datos Receptor"', 'OK marcar "Campos especiales"', 'OK marcar "Agregar Referencia"']);
     assert.ok(datos.elementos.some((e) => e.tag === 'label' && e.texto === 'Rut'));
     assert.ok(datos.elementos.some((e) => e.texto === 'Folio Ref.'));
+    const lista = (nombre) => datos.listas.find((l) => l.etiqueta === nombre) || {};
+    assert.ok((lista('Medio de Pago').opciones || []).includes('Pago Electrónico'), JSON.stringify(datos.listas));
+    assert.ok((lista('Tipo Documento').opciones || []).includes('Contrato (803)'), JSON.stringify(datos.listas));
     assert.doesNotMatch(texto, /ANA PRUEBA|Calle Falsa|ana@ejemplo/);
     assert.match(llamada.params.mensaje, /Diagnóstico del asistente del iPad/);
   } finally {

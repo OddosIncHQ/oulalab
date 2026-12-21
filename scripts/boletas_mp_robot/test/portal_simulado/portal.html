@@ -1,7 +1,14 @@
 <!doctype html>
-<!-- Portal de boletas SIMULADO para las pruebas del robot: copia la disposición de las
-     capturas de la emisión manual (etiquetas arriba de cada campo, interruptor de receptor,
-     campos especiales, referencias en columnas, totales a la derecha, vista previa y Reportes).
+<!-- Portal de boletas SIMULADO para las pruebas del asistente del iPad. Copia la disposición del
+     portal real (etiquetas arriba de cada campo, campos especiales, referencias en columnas,
+     totales a la derecha, vista previa y Reportes) y sus componentes de Telerik (Blazor), según
+     el diagnóstico del 20-dic-2026:
+     - listas: un recuadro .k-dropdown con el texto elegido, un <select> oculto que nunca tiene
+       opciones y una lista emergente (li.k-item[role=option]) que se arma al abrirla;
+     - Tipo Documento: un combobox (input[role=combobox] y flecha .k-select);
+     - "Datos Receptor": un interruptor .k-switch dentro de la etiqueta; al escribir el RUT el
+       portal carga los datos de ese RUT;
+     - productos: grilla .k-grid con la cabecera y las filas en tablas distintas.
      Datos ficticios. -->
 <html lang="es">
 <head>
@@ -27,6 +34,19 @@
   .tarjeta { display: inline-block; border: 1px solid #ccc; padding: 12px; margin: 8px; width: 200px; text-align: center; }
   .error { color: red; }
   [hidden] { display: none !important; }
+  .k-dropdown, .k-combobox { display: inline-block; position: relative; width: 170px; height: 28px; border: 1px solid #aaa; box-sizing: border-box; cursor: pointer; vertical-align: middle; }
+  .col.grande .k-dropdown { width: 310px; }
+  .k-dropdown-wrap { display: flex; justify-content: space-between; align-items: center; height: 100%; }
+  .k-dropdown .k-input { padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .k-combobox input { width: 140px; border: 0; height: 26px; }
+  .k-select { width: 22px; text-align: center; }
+  .k-oculto { position: absolute; left: 0; top: 0; width: 12px; height: 23px; opacity: 0; }
+  .k-switch { display: inline-block; width: 44px; height: 22px; background: #ccc; border-radius: 11px; vertical-align: middle; cursor: pointer; }
+  .k-switch.k-switch-on { background: #3a7; }
+  .k-switch-container { display: block; width: 100%; height: 100%; }
+  .k-switch-container input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .k-switch-label-on, .k-switch-label-off { display: none; }
+  .k-grid-header table, .k-grid-table { border-collapse: collapse; width: 950px; table-layout: fixed; }
 </style>
 </head>
 <body>
@@ -68,7 +88,8 @@
   <section id="s_form" hidden>
     <h4>Boleta Electrónica Afecta</h4>
     <div class="card"><h5>General</h5>
-      <div class="row"><div class="col"><label>Medio de Pago</label><select id="medio"></select></div></div>
+      <div class="row"><div class="col"><label class="k-label k-form-label">Medio de Pago</label>
+        <span class="k-widget k-dropdown k-header" role="listbox" id="medio"><span class="k-dropdown-wrap k-state-default"><span class="k-input"></span><span class="k-select">▾</span></span><select class="k-oculto"></select></span></div></div>
     </div>
     <div class="card"><h5>Datos del Emisor</h5>
       <div class="row">
@@ -81,11 +102,13 @@
         <div class="col"><label>Comuna</label><input readonly value="Las Condes"></div>
         <div class="col"><label>Tipo Venta</label><select><option>Del giro</option></select></div>
       </div>
-      <div class="row"><div class="col grande"><label>Giro</label><select id="em_giro"><option>ACTIVIDADES DE PROGRAMACION INFORMATICA</option><option>ALQUILER DE OTROS EFECTOS PERSONALES Y ENSERES DOMESTIC</option></select></div></div>
+      <div class="row"><div class="col grande"><label>Giro</label>
+        <span class="k-widget k-dropdown k-header" role="listbox" id="em_giro"><span class="k-dropdown-wrap k-state-default"><span class="k-input"></span><span class="k-select">▾</span></span><select class="k-oculto"></select></span></div></div>
     </div>
     <div class="card">
-      <label class="switch" style="display:inline"><input type="checkbox" id="sw_rec"><span class="slider"></span></label>
-      <span id="lbl_rec">Datos Receptor</span>
+      <label id="lbl_rec">
+        <span class="k-switch k-switch-off" id="sw_k"><span class="k-switch-container" role="switch checkbox"><input type="checkbox" id="sw_rec"><span class="k-switch-label-on">On</span><span class="k-switch-label-off">Off</span></span></span>
+        Datos Receptor</label>
       <div id="receptor" hidden>
         <div class="row"><div class="col grande"><label>Rut</label><input id="r_rut"></div><div class="col grande"><label>Nombre Receptor</label><input id="r_nom"></div></div>
         <div class="row"><div class="col grande"><label>Dirección</label><input id="r_dir"></div><div class="col grande"><label>Comuna</label><input id="r_com"></div></div>
@@ -97,18 +120,22 @@
         <div class="col"><label>Código</label><input id="p_cod"></div>
         <div class="col grande"><label>Producto</label><input id="p_prod"></div>
         <div class="col"><label>Cantidad</label><input id="p_cant" value="0,00"></div>
-        <div class="col"><label>Unidad</label><select id="p_un"><option>UN</option><option>KG</option></select></div>
+        <div class="col"><label>Unidad</label>
+          <span class="k-widget k-dropdown k-header" role="listbox" id="p_un"><span class="k-dropdown-wrap k-state-default"><span class="k-input"></span><span class="k-select">▾</span></span><select class="k-oculto"></select></span></div>
         <div class="col"><label>Precio Venta</label><input id="p_precio" value="0"></div>
       </div>
       <div><span>Campos especiales</span><br><input type="checkbox" id="p_esp"></div>
       <div id="especiales" hidden><div class="row"><div class="col grande"><label>Descripción Adicional</label><input id="p_desc"></div><div class="col"><label>% Descuento</label><input id="p_dcto" value="0"></div></div></div>
       <button id="agregar">Agregar $ 0</button>
-      <table border="1"><thead><tr><th>Código</th><th>Producto</th><th>Cantidad</th><th>Unidad</th><th>Precio</th><th>% Dcto.</th><th>Impuesto Específico</th><th>Sub-total</th><th>Opción</th></tr></thead><tbody id="filas"></tbody></table>
+      <div class="k-grid k-widget">
+        <div class="k-grid-header"><div class="k-grid-header-wrap"><table role="grid"><thead><tr><th>Código</th><th>Producto</th><th>Cantidad</th><th>Unidad</th><th>Precio</th><th>% Dcto.</th><th>Impuesto Específico</th><th>Sub-total</th><th>Opción</th></tr></thead></table></div></div>
+        <div class="k-grid-content"><table class="k-grid-table" role="grid"><tbody id="filas"></tbody></table></div>
+      </div>
     </div>
     <div><input type="checkbox" id="ref_chk"> <span>Agregar Referencia</span></div>
     <div id="refs" hidden class="card">
       <div class="row"><div class="col"><label>Tipo Documento</label></div><div class="col"><label>Folio Ref.</label></div><div class="col"><label>Cod. Ref.</label></div><div class="col"><label>Razón Ref</label></div></div>
-      <div class="row"><div class="col"><select id="ref_tipo"><option value="">Seleccione T...</option><option value="801">801 - Orden de Compra</option><option value="803">803 - Contrato</option></select></div><div class="col"><input id="ref_folio"></div><div class="col"><input id="ref_cod"></div><div class="col"><input id="ref_razon"></div></div>
+      <div class="row"><div class="col"><span class="k-widget k-combobox k-header" id="ref_tipo_k"><span class="k-dropdown-wrap k-state-default"><span class="k-searchbar"><input class="k-input" role="combobox" id="ref_tipo" placeholder="Seleccione Tipo Documento"></span><span class="k-select">▾</span></span></span></div><div class="col"><input id="ref_folio"></div><div class="col"><input id="ref_cod"></div><div class="col"><input id="ref_razon"></div></div>
       <div class="row"><div class="col"><select><option value="">Seleccione T...</option><option value="803">803 - Contrato</option></select></div><div class="col"><input></div><div class="col"><input></div><div class="col"><input></div></div>
       <button>Agregar Referencia</button>
     </div>
@@ -136,12 +163,6 @@
 </main>
 <script>
   const $ = (id) => document.getElementById(id);
-  // Como el portal real: la lista "Medio de Pago" se muestra vacía y sus opciones llegan después
-  // (dic-2026: el asistente la leyó vacía y no pudo llenar la boleta).
-  setTimeout(() => {
-    for (const [valor, texto] of [['', 'Seleccione Medio de Pago'], ['1', 'Efectivo'], ['2', 'Pago Electrónico'],
-      ['3', 'Transferencia Electrónica'], ['4', 'Cheque'], ['5', 'Otro']]) $('medio').add(new Option(texto, valor));
-  }, 1500);
   const fmt = (n) => Math.round(n).toLocaleString('es-CL').replace(/,/g, '.');
   const num = (s) => Number(String(s).replace(/\./g, '').replace(',', '.')) || 0;
   const iso = (s) => { const m = String(s).match(/(\d{2})\/(\d{2})\/(\d{4})/); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };
@@ -168,7 +189,85 @@
       && (tipo.startsWith('Todos') || tipo.includes(x.tipo)));
     $('rep').innerHTML = filas.map((x) => `<tr><td>${x.folio}</td><td>${x.rut}</td><td>${x.nombre}</td><td>${x.fecha}</td><td>${x.tipo}</td><td>0</td><td>${fmt(x.total / 1.19)}</td><td>${fmt(x.total - x.total / 1.19)}</td><td>${fmt(x.total)}</td><td>Aceptado</td></tr>`).join('');
   };
-  $('sw_rec').onchange = () => { $('receptor').hidden = !$('sw_rec').checked; $('lbl_rec').textContent = $('sw_rec').checked ? 'Ocultar Datos Receptor' : 'Datos Receptor'; };
+  // Interruptor de Telerik: la etiqueta envuelve la casilla (tocar cualquier parte la cambia).
+  $('sw_rec').onchange = () => {
+    const on = $('sw_rec').checked;
+    $('sw_k').classList.toggle('k-switch-on', on);
+    $('sw_k').classList.toggle('k-switch-off', !on);
+    $('receptor').hidden = !on;
+  };
+  // Al escribir el RUT el portal busca a la persona y llena sus datos (un segundo después).
+  window.REGISTRO_RUT = { '11111111-1': { nom: 'ANA MARIA PRUEBA UNO', dir: 'CALLE FALSA 123 DEPTO 4', com: 'LAS CONDES' } };
+  $('r_rut').addEventListener('change', () => {
+    const d = window.REGISTRO_RUT[$('r_rut').value.replace(/\./g, '')];
+    if (!d) return;
+    setTimeout(() => { $('r_nom').value = d.nom; $('r_dir').value = d.dir; $('r_com').value = d.com; }, 1000);
+  });
+
+  // Listas de Telerik: recuadro con el texto elegido; la lista aparece al tocarlo.
+  let emergente = null;
+  function cerrarEmergente() { if (emergente) { emergente.remove(); emergente = null; } }
+  function abrirEmergente(caja, opciones, alElegir, demora) {
+    cerrarEmergente();
+    const r = caja.getBoundingClientRect();
+    const cont = document.createElement('div');
+    cont.className = 'k-animation-container';
+    cont.style.cssText = `position:absolute;left:${r.left + window.scrollX}px;top:${r.bottom + window.scrollY}px;z-index:20;background:#fff;border:1px solid #888;min-width:${r.width}px`;
+    const ul = document.createElement('ul');
+    ul.className = 'k-list';
+    ul.setAttribute('role', 'listbox');
+    ul.style.cssText = 'list-style:none;margin:0;padding:0';
+    cont.appendChild(ul);
+    document.body.appendChild(cont);
+    emergente = cont;
+    const llenar = () => {
+      ul.innerHTML = '';
+      for (const texto of opciones()) {
+        const li = document.createElement('li');
+        li.className = 'k-item';
+        li.setAttribute('role', 'option');
+        li.textContent = texto;
+        li.style.cssText = 'padding:4px 8px;cursor:pointer';
+        li.addEventListener('click', (e) => { e.stopPropagation(); alElegir(texto); cerrarEmergente(); });
+        ul.appendChild(li);
+      }
+    };
+    if (demora) {
+      ul.innerHTML = '<li class="k-nodata">Cargando…</li>';
+      setTimeout(() => { if (emergente === cont) llenar(); }, demora);
+    } else llenar();
+  }
+  document.addEventListener('click', (e) => {
+    if (emergente && !emergente.contains(e.target) && !e.target.closest('.k-dropdown, .k-combobox')) cerrarEmergente();
+  });
+  function listaK(id, opciones, inicial, demoraPrimera = 0) {
+    const caja = $(id);
+    const texto = caja.querySelector('.k-input');
+    texto.textContent = inicial;
+    let cargada = !demoraPrimera;
+    caja.addEventListener('click', () => {
+      if (emergente) { cerrarEmergente(); return; }
+      abrirEmergente(caja, () => opciones, (t) => { texto.textContent = t; }, cargada ? 0 : demoraPrimera);
+      cargada = true;
+    });
+  }
+  function comboK(id, opciones) {
+    const caja = $(id);
+    const input = caja.querySelector('input');
+    caja.querySelector('.k-select').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (emergente) { cerrarEmergente(); return; }
+      abrirEmergente(caja, () => opciones, (t) => { input.value = t; }, 0);
+    });
+    input.addEventListener('input', () => {
+      const f = input.value.toLowerCase();
+      abrirEmergente(caja, () => opciones.filter((t) => t.toLowerCase().includes(f)), (t) => { input.value = t; }, 0);
+    });
+  }
+  listaK('medio', ['Seleccione Medio de Pago', 'Efectivo', 'Pago Electrónico', 'Transferencia Electrónica', 'Cheque', 'Otro'], 'Seleccione Medio de Pago', 1200);
+  listaK('em_giro', ['ACTIVIDADES DE PROGRAMACION INFORMATICA', 'ALQUILER DE OTROS EFECTOS PERSONALES Y ENSERES DOMESTICOS (INCLUYE MOBILIARIO PARA EVENTOS)'], 'ACTIVIDADES DE PROGRAMACION INFORMATICA');
+  listaK('p_un', ['UN', 'KG', 'LT'], 'UN');
+  comboK('ref_tipo_k', ['Orden de Compra (801)', 'Nota de Pedido (802)', 'Contrato (803)']);
   $('p_esp').onchange = () => { $('especiales').hidden = !$('p_esp').checked; };
   $('ref_chk').onchange = () => { $('refs').hidden = !$('ref_chk').checked; };
   function totales() {

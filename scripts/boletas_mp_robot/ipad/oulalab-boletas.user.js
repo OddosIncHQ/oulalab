@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OulaLab · Asistente de boletas MP
 // @namespace    https://github.com/OddosIncHQ/oulalab
-// @version      1.0.1
+// @version      1.0.2
 // @description  Llena el formulario del portal de boletas de Mercado Pago con las boletas aprobadas en Odoo. Tú presionas Emitir; el folio vuelve a Odoo.
 // @match        https://gestion-boletas-mercadopago.qpos.cl/*
 // @run-at       document-idle
@@ -33,7 +33,7 @@
   if (document.documentElement.dataset.oulalabAsistente) return;
   document.documentElement.dataset.oulalabAsistente = '1';
 
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   const MODELO = 'oulalab.boleta.robot';
   const CLAVE_ESTADO = 'oulalab_asistente';
   const CLAVE_DIAGNOSTICO = 'oulalab_asistente_diagnostico';
@@ -187,7 +187,7 @@
   }
 
   function xpTexto(texto) {
-    return `//*[${NO_TEXTO}][normalize-space(text())=${xpLiteral(texto)}]`;
+    return `//*[${NO_TEXTO}][text()[normalize-space(.)=${xpLiteral(texto)}]]`;
   }
 
   function xpTodos(xp) {
@@ -204,21 +204,59 @@
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
   }
 
+  // Texto propio de un elemento: sus nodos de texto directos (no los de sus hijos).
+  function textoPropio(el) {
+    let s = '';
+    for (const n of el.childNodes) if (n.nodeType === 3) s += ` ${n.textContent}`;
+    return s.replace(/\s+/g, ' ').trim();
+  }
+
+  const SIN_TEXTO = new Set(['SCRIPT', 'STYLE', 'OPTION', 'TITLE', 'NOSCRIPT', 'TEMPLATE']);
+
+  // Elementos visibles cuyo texto propio es uno de `textos` (sin distinguir mayúsculas ni tildes),
+  // en el orden del documento; con `despues`, solo los que vienen después de ese elemento.
+  function conTexto(textos, despues = null) {
+    const buscados = new Set([].concat(textos).map(normalizar));
+    const out = [];
+    for (const el of document.body.querySelectorAll('*')) {
+      if (SIN_TEXTO.has(el.tagName)) continue;
+      if (despues && (despues.contains(el)
+        || !(despues.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))) continue;
+      const propio = textoPropio(el);
+      if (propio && buscados.has(normalizar(propio)) && esVisible(el)) out.push(el);
+    }
+    return out;
+  }
+
+  // `texto` puede ser una lista de nombres posibles; `despuesDe`, el título de la sección.
   async function etiqueta(texto, { despuesDe = '', ultima = false } = {}) {
-    const xp = despuesDe
-      ? `(${xpTexto(despuesDe)})[1]/following::*[${NO_TEXTO}][normalize-space(text())=${xpLiteral(texto)}]`
-      : xpTexto(texto);
     for (let i = 0; i < 15; i++) { // hasta 3 s: algunas secciones aparecen después
-      const todas = xpTodos(xp).filter(esVisible);
-      if (todas.length) return ultima ? todas[todas.length - 1] : todas[0];
+      const ancla = despuesDe ? conTexto(despuesDe)[0] : null;
+      if (!despuesDe || ancla) {
+        const todas = conTexto(texto, ancla);
+        if (todas.length) return ultima ? todas[todas.length - 1] : todas[0];
+      }
       await esperar(200);
     }
-    throw new ErrorPortal(`No encontré "${texto}"${despuesDe ? ` en "${despuesDe}"` : ''} en el portal.`);
+    const nombre = [].concat(texto)[0];
+    throw new ErrorPortal(`No encontré "${nombre}"${despuesDe ? ` en "${[].concat(despuesDe).pop()}"` : ''} en el portal.`);
   }
 
   const SEL_CASILLA = 'input[type=checkbox], [role=switch], [role=checkbox]';
+  // Listas de Telerik (el portal real): un recuadro con el texto elegido, un <select> oculto que
+  // nunca tiene opciones y una lista emergente que aparece al tocar el recuadro.
+  const SEL_LISTA_K = '.k-dropdown, .k-dropdownlist, .k-combobox, .k-picker';
   const SEL_CAMPO = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=button])'
-    + ':not([type=submit]):not([type=file]), select, textarea, [role=combobox], [contenteditable=true]';
+    + ':not([type=submit]):not([type=file]), select, textarea, [role=combobox], [contenteditable=true], '
+    + SEL_LISTA_K;
+  const SEL_OPCION = '[role=option], .k-item, .k-list-item, .ng-option, .select2-results__option, .dropdown-item, '
+    + '.p-dropdown-item, mat-option, .mat-option, .mat-mdc-option';
+
+  const aControl = (el) => (el && el.closest(SEL_LISTA_K)) || el;
+
+  function esLista(el) {
+    return el.tagName === 'SELECT' || el.matches(SEL_LISTA_K) || ['combobox', 'listbox'].includes(el.getAttribute('role'));
+  }
 
   // El control de una etiqueta: el de <label for>, el que está dentro, o por posición (un campo
   // está justo debajo de su etiqueta y alineado a la izquierda; una casilla es la más cercana).
@@ -236,7 +274,7 @@
     const porFor = lab.htmlFor ? document.getElementById(lab.htmlFor) : null;
     const directo = [porFor, lab.querySelector(sel)]
       .find((el) => el && el.matches(sel) && (tipo === 'casilla' || esVisible(el)));
-    if (directo) return directo;
+    if (directo) return tipo === 'casilla' ? directo : aControl(directo);
     let candidatos = [...document.querySelectorAll(sel)];
     if (tipo !== 'casilla') candidatos = candidatos.filter(esVisible);
     let mejor = null;
@@ -260,7 +298,7 @@
         mejor = el;
       }
     }
-    return mejor;
+    return tipo === 'casilla' ? mejor : aControl(mejor);
   }
 
   async function campo(texto, opciones = {}) {
@@ -321,7 +359,7 @@
   // máscara del portal lo rechaza, prueba letra por letra.
   async function escribir(el, valor, nombre, { numero = false, rut = false } = {}) {
     const texto = String(valor ?? '');
-    if (el.tagName === 'SELECT' || el.getAttribute('role') === 'combobox') {
+    if (esLista(el)) {
       await elegir(el, texto, nombre);
       return;
     }
@@ -357,13 +395,50 @@
     if (!calza(el.value)) throw new ErrorPortal(`"${nombre}" quedó como "${el.value}" y debía ser "${texto}".`);
   }
 
-  // Elige la opción cuyo texto cumple `prueba` (texto o expresión regular), en un <select> o en
-  // una lista desplegable propia del portal. El portal llena algunas listas después de mostrar el
-  // formulario, así que se espera hasta ESPERA_LISTA_MS a que aparezca la opción. `buscar` vuelve
-  // a ubicar la lista si el portal la reemplaza mientras carga.
+  const textoOpcion = (o) => (o.innerText || o.textContent || '').replace(/\s+/g, ' ').trim();
+
+  // Lo que muestra una lista de Telerik (o lo escrito en su campo, si es un combobox).
+  function textoLista(el) {
+    const input = el.matches('input') ? el : el.querySelector('input.k-input, input[role=combobox], input:not([type=hidden])');
+    if (input) return (input.value || '').trim();
+    const t = el.querySelector('.k-input-value-text, .k-input');
+    return textoOpcion(t || el);
+  }
+
+  // Las opciones de la lista emergente abierta (fuera del recuadro de la lista).
+  const opcionesVisibles = (caja) => [...document.querySelectorAll(SEL_OPCION)]
+    .filter((o) => !caja.contains(o) && esVisible(o));
+  const emergenteAbierta = (caja) => opcionesVisibles(caja).length > 0
+    || [...document.querySelectorAll('.k-animation-container, .k-popup, .k-list-container, ul[role=listbox]')]
+      .some((x) => !caja.contains(x) && esVisible(x));
+
+  async function cerrarLista(caja) {
+    for (const el of [document.activeElement, caja]) {
+      if (el) el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    }
+    await esperar(200);
+    if (emergenteAbierta(caja)) {
+      clic(caja);
+      await esperar(200);
+    }
+  }
+
+  // Elige la opción cuyo texto cumple `prueba` (texto o expresión regular, o una lista de ellas que
+  // se prueban en orden), en un <select> o en una lista de Telerik. El portal llena algunas listas
+  // después de abrirlas, así que se espera hasta ESPERA_LISTA_MS a que aparezca la opción.
+  // `buscar` vuelve a ubicar un <select> si el portal lo reemplaza mientras carga.
   async function elegir(el, prueba, nombre, buscar = null) {
-    const re = prueba instanceof RegExp ? prueba : null;
-    const cumple = (t) => (re ? re.test(t) : normalizar(t).includes(normalizar(prueba)));
+    const pruebas = [].concat(prueba).map((p) => (p instanceof RegExp
+      ? (t) => p.test(t) : (t) => normalizar(t).includes(normalizar(p))));
+    const describir = [].concat(prueba).map((p) => (p instanceof RegExp ? p.source : p)).join('" o "');
+    const cumple = (t) => pruebas.some((f) => f(t));
+    const primera = (lista, texto) => {
+      for (const f of pruebas) {
+        const o = lista.find((x) => f(texto(x)));
+        if (o) return o;
+      }
+      return null;
+    };
     el.scrollIntoView({ block: 'center' });
     if (el.tagName === 'SELECT') {
       const fin = Date.now() + ESPERA_LISTA_MS;
@@ -374,14 +449,14 @@
         const actual = el.selectedOptions[0] ? el.selectedOptions[0].textContent.trim() : '';
         if (actual && cumple(actual)) return actual;
         opciones = [...el.options];
-        o = opciones.find((x) => cumple((x.textContent || '').trim()));
+        o = primera(opciones, (x) => (x.textContent || '').trim());
         if (o || Date.now() >= fin) break;
         await esperar(250);
       }
       if (!o) {
         const hay = opciones.map((x) => x.textContent.trim()).filter(Boolean);
         throw new ErrorPortal(hay.length
-          ? `"${nombre}": no hay una opción "${re ? re.source : prueba}" (hay: ${hay.slice(0, 10).join(' | ')}).`
+          ? `"${nombre}": no hay una opción "${describir}" (hay: ${hay.slice(0, 10).join(' | ')}).`
           : `"${nombre}": la lista sigue vacía después de ${ESPERA_LISTA_MS / 1000} s. `
             + 'Espera a que el portal termine de cargar y toca «Volver a llenar».');
       }
@@ -392,18 +467,51 @@
       await esperar(150);
       return o.textContent.trim();
     }
-    clic(el);
-    const sel = '[role=option], .ng-option, .select2-results__option, .dropdown-item, .p-dropdown-item, mat-option, .mat-option, .mat-mdc-option';
-    for (let i = 0; i < 40; i++) {
-      const op = [...document.querySelectorAll(sel)].find((o) => esVisible(o) && cumple((o.innerText || o.textContent || '').trim()));
-      if (op) {
-        clic(op);
-        await esperar(250);
-        return (op.innerText || op.textContent || '').trim();
-      }
-      await esperar(200);
+
+    // Lista de Telerik (u otra lista propia del portal).
+    const lista = aControl(el);
+    const caja = lista.matches('input') ? (lista.closest('.k-dropdown-wrap, .k-widget') || lista.parentElement) : lista;
+    const actual = textoLista(lista);
+    if (actual && cumple(actual)) return actual;
+    const campoTexto = lista.matches('input') ? lista : lista.querySelector('input:not([type=hidden])');
+    if (lista.matches('.k-state-disabled, [aria-disabled=true]') || (campoTexto && campoTexto.disabled)) {
+      throw new ErrorPortal(`La lista "${nombre}" no se puede cambiar.`);
     }
-    throw new ErrorPortal(`"${nombre}": no encontré la opción "${re ? re.source : prueba}" en la lista.`);
+    // Un combobox con muchas opciones (comunas) muestra solo las que calzan con lo escrito.
+    const filtro = [].concat(prueba).find((p) => typeof p === 'string');
+    if (campoTexto && filtro) {
+      campoTexto.focus();
+      ponerValor(campoTexto, filtro);
+      avisar(campoTexto, 'input', { data: filtro });
+      for (let i = 0; i < 10 && !emergenteAbierta(caja); i++) await esperar(200);
+    }
+    const flecha = caja.querySelector('.k-select, .k-input-button, .k-icon-button, button');
+    for (const objetivo of [flecha, caja, flecha].filter(Boolean)) {
+      if (emergenteAbierta(caja)) break;
+      clic(objetivo);
+      for (let i = 0; i < 10 && !emergenteAbierta(caja); i++) await esperar(200);
+    }
+    if (!emergenteAbierta(caja)) throw new ErrorPortal(`"${nombre}": no se abrió la lista del portal.`);
+    let op = null;
+    for (const hasta = Date.now() + ESPERA_LISTA_MS; !op && Date.now() < hasta;) {
+      op = primera(opcionesVisibles(caja), textoOpcion);
+      if (!op) await esperar(250);
+    }
+    if (!op) {
+      const hay = opcionesVisibles(caja).map(textoOpcion).filter(Boolean).slice(0, 12);
+      await cerrarLista(caja);
+      throw new ErrorPortal(hay.length
+        ? `"${nombre}": no hay una opción "${describir}" (hay: ${hay.join(' | ')}).`
+        : `"${nombre}": la lista del portal se abrió sin opciones.`);
+    }
+    const elegida = textoOpcion(op);
+    clic(op);
+    for (let i = 0; i < 15; i++) {
+      await esperar(200);
+      const ahora = textoLista(lista);
+      if (ahora && (normalizar(ahora) === normalizar(elegida) || cumple(ahora))) return elegida;
+    }
+    throw new ErrorPortal(`"${nombre}": elegí "${elegida}", pero el portal muestra "${textoLista(lista)}".`);
   }
 
   function botonTexto(re) {
@@ -416,6 +524,15 @@
   }
 
   function filasProductos() {
+    const esCabecera = (txt) => /sub-?total|impuesto espec/.test(normalizar(txt));
+    for (const grilla of document.querySelectorAll('.k-grid')) {
+      const cab = grilla.querySelector('.k-grid-header, thead');
+      if (!cab || !esCabecera(cab.innerText)) continue;
+      return [...grilla.querySelectorAll('.k-grid-content tr, table.k-grid-table tr')]
+        .filter((tr) => !tr.closest('thead'))
+        .map((tr) => [...tr.querySelectorAll('td')].map((td) => td.innerText.trim()))
+        .filter((celdas) => celdas.length > 1 && celdas.some(Boolean));
+    }
     const tabla = [...document.querySelectorAll('table')].find((t) => {
       const cab = (t.tHead ? t.tHead.innerText : t.innerText).toLowerCase();
       return cab.includes('sub-total') || cab.includes('subtotal') || cab.includes('impuesto espec');
@@ -474,10 +591,67 @@
   // -------------------------------------------------------------------------
   // Llenar la boleta (como llenar() de src/portal.js)
   // -------------------------------------------------------------------------
+  // Etiquetas posibles de los datos del receptor (las del portal real se confirman con el diagnóstico).
+  const RECEPTOR = {
+    seccion: ['Ocultar Datos Receptor', 'Datos Receptor'],
+    rut: ['Rut', 'Rut Receptor', 'R.U.T.', 'Rut Cliente'],
+    nombre: ['Nombre Receptor', 'Razón Social', 'Nombre', 'Razón Social Receptor', 'Nombre o Razón Social'],
+    direccion: ['Dirección', 'Dirección Receptor'],
+    comuna: ['Comuna', 'Comuna Receptor'],
+    email: ['Email', 'Correo', 'Correo Electrónico', 'E-mail', 'Email Receptor'],
+  };
+
+  // Estado del interruptor "Datos Receptor" (Telerik: .k-switch-on / .k-switch-off), o null.
+  function receptorEncendido(lab) {
+    const sw = lab.querySelector('.k-switch') || lab.closest('.k-switch');
+    if (sw && sw.classList.contains('k-switch-on')) return true;
+    if (sw && sw.classList.contains('k-switch-off')) return false;
+    const aria = lab.querySelector('[role~=switch][aria-checked], [role~=checkbox][aria-checked]');
+    if (aria) return aria.getAttribute('aria-checked') === 'true';
+    const caja = lab.querySelector('input[type=checkbox]') || controlDe(lab, 'casilla');
+    return caja ? marcada(caja) : null;
+  }
+
+  function receptorVisible() {
+    if (conTexto('Ocultar Datos Receptor').length) return true;
+    const ancla = conTexto('Datos Receptor')[0];
+    return Boolean(ancla && conTexto(RECEPTOR.rut, ancla).length);
+  }
+
+  // Los datos del receptor aparecen al encender el interruptor "Datos Receptor". Se toca una vez
+  // y se revisa el estado antes de tocar otra cosa (dos toques lo volverían a apagar).
   async function abrirReceptor() {
-    if (xpTodos(xpTexto('Ocultar Datos Receptor')).some(esVisible)) return;
-    await marcarCasilla('Datos Receptor');
-    await etiqueta('Rut');
+    if (receptorVisible()) return;
+    const lab = await etiqueta(RECEPTOR.seccion);
+    const objetivos = [lab.querySelector('.k-switch-container, .k-switch, [role~=switch]'),
+      lab.querySelector('input[type=checkbox]'), controlDe(lab, 'casilla'), lab];
+    for (const objetivo of [...new Set(objetivos.filter(Boolean))]) {
+      if (receptorEncendido(lab) === true || receptorVisible()) break;
+      clic(objetivo);
+      for (let i = 0; i < 8; i++) {
+        await esperar(250);
+        if (receptorEncendido(lab) === true || receptorVisible()) break;
+      }
+    }
+    for (let i = 0; i < 15 && !receptorVisible(); i++) await esperar(200);
+    if (!receptorVisible() && receptorEncendido(lab) !== true) throw new ErrorPortal('No pude encender "Datos Receptor".');
+  }
+
+  // Al escribir el RUT el portal carga los datos de ese RUT: se espera a que termine (hasta 5 s)
+  // para no escribir encima mientras carga.
+  async function esperarDatosDelRut(en) {
+    let campoNombre;
+    try { campoNombre = await campo(RECEPTOR.nombre, en); } catch { return; }
+    const valor = () => (campoNombre.matches('input, textarea') ? campoNombre.value : textoLista(campoNombre)) || '';
+    let anterior = valor();
+    let iguales = 0;
+    for (let i = 0; i < 25; i++) {
+      await esperar(200);
+      const ahora = valor();
+      iguales = ahora && ahora === anterior ? iguales + 1 : 0;
+      if (iguales >= 3) return;
+      anterior = ahora;
+    }
   }
 
   // Textos de etiqueta entre la casilla "Campos especiales" y el botón "Agregar $".
@@ -548,7 +722,8 @@
   async function agregarReferencia(ref) {
     if (!ref.tipo) throw new ErrorPortal(`No sé qué tipo de documento es la referencia "${ref.nombre}".`);
     await marcarCasilla('Agregar Referencia');
-    await elegir(await campo('Tipo Documento'), new RegExp(`^\\s*${ref.tipo}\\b`), 'Tipo Documento');
+    const porCodigo = new RegExp(`(^|\\D)${ref.tipo}(\\D|$)`);
+    await elegir(await campo('Tipo Documento'), ref.nombre ? [porCodigo, ref.nombre] : porCodigo, 'Tipo Documento');
     await escribir(await campo('Folio Ref.'), ref.folio, 'Folio Ref.');
     await escribir(await campo('Cod. Ref.'), ref.codigo, 'Cod. Ref.');
   }
@@ -579,13 +754,19 @@
     const r = datos.receptor;
     if (r) {
       await paso('Datos Receptor', () => abrirReceptor());
-      const en = { despuesDe: 'Ocultar Datos Receptor' };
-      await paso('Rut', async () => escribir(await campo('Rut', en), r.rut, 'Rut', { rut: true }));
-      await esperar(1500); // el portal puede autocompletar con el RUT: se sobrescribe con Odoo
-      await paso('Nombre Receptor', async () => escribir(await campo('Nombre Receptor', en), r.nombre, 'Nombre Receptor'));
-      await paso('Dirección', async () => escribir(await campo('Dirección', en), r.direccion, 'Dirección del receptor'));
-      await paso('Comuna', async () => escribir(await campo('Comuna', en), r.comuna, 'Comuna del receptor'));
-      if (r.email) await paso('Email del receptor', async () => escribir(await campo('Email', en), r.email, 'Email del receptor'));
+      const en = { despuesDe: RECEPTOR.seccion };
+      await paso('Rut', async () => escribir(await campo(RECEPTOR.rut, en), r.rut, 'Rut', { rut: true }));
+      await esperarDatosDelRut(en);
+      // Lo que trae Odoo manda; lo que Odoo no tiene queda como lo cargó el portal con el RUT.
+      const receptor = [
+        ['Nombre Receptor', RECEPTOR.nombre, r.nombre],
+        ['Dirección', RECEPTOR.direccion, r.direccion],
+        ['Comuna', RECEPTOR.comuna, r.comuna],
+        ['Email del receptor', RECEPTOR.email, r.email],
+      ].filter(([, , valor]) => valor);
+      for (const [nombre, textos, valor] of receptor) {
+        await paso(nombre, async () => escribir(await campo(textos, en), valor, nombre));
+      }
     }
     for (const linea of datos.lineas || []) await paso(`Línea ${linea.codigo}`, () => agregarLinea(linea));
     if (datos.referencia) await paso('Referencia', () => agregarReferencia(datos.referencia));
@@ -649,6 +830,50 @@
     return { ruta: location.pathname, titulo: document.title, elementos: out };
   }
 
+  // Etiqueta visible justo encima de un control (las de las referencias van en otra fila).
+  function etiquetaArriba(el) {
+    const r0 = el.getBoundingClientRect();
+    let mejor = null;
+    let distancia = 200;
+    for (const lab of document.querySelectorAll('label')) {
+      if (!esVisible(lab)) continue;
+      const r = lab.getBoundingClientRect();
+      if (r.bottom > r0.top + 2 || Math.abs(r.left - r0.left) > 45) continue;
+      if (r0.top - r.bottom < distancia) {
+        distancia = r0.top - r.bottom;
+        mejor = lab;
+      }
+    }
+    return mejor;
+  }
+
+  // Opciones de cada lista del formulario (se abre y se cierra sin elegir nada).
+  async function listasDelFormulario() {
+    const out = [];
+    for (const lista of [...document.querySelectorAll(SEL_LISTA_K)].filter(esVisible)) {
+      const grupo = lista.closest('.form-group, [class*="col"]');
+      const lab = (grupo && grupo.querySelector('label')) || etiquetaArriba(lista);
+      const d = { etiqueta: lab ? textoOpcion(lab) : '', actual: textoLista(lista), clase: String(lista.className).slice(0, 80) };
+      const campoTexto = lista.querySelector('input:not([type=hidden])');
+      if (lista.matches('.k-state-disabled') || (campoTexto && campoTexto.disabled)) {
+        d.deshabilitada = true;
+        out.push(d);
+        continue;
+      }
+      clic(lista.querySelector('.k-select, .k-input-button, .k-icon-button, button') || lista);
+      let ops = [];
+      for (let i = 0; i < 15 && !ops.length; i++) {
+        await esperar(200);
+        ops = opcionesVisibles(lista);
+      }
+      d.opciones = ops.map(textoOpcion).filter(Boolean).slice(0, 60);
+      d.muestra = ops.slice(0, 2).map((o) => ({ tag: o.tagName.toLowerCase(), clase: String(o.className).slice(0, 60), role: o.getAttribute('role') }));
+      await cerrarLista(lista);
+      out.push(d);
+    }
+    return out;
+  }
+
   async function diagnostico(ultimoError = '') {
     ui.aviso = 'Preparando el diagnóstico…';
     pintar();
@@ -672,6 +897,11 @@
       }
     }
     const datos = volcar();
+    try {
+      datos.listas = await listasDelFormulario();
+    } catch (e) {
+      datos.listas_error = e.message;
+    }
     datos.asistente = VERSION;
     datos.navegador = navigator.userAgent;
     datos.notas = notas;
@@ -1022,8 +1252,8 @@
   document.addEventListener('click', (e) => {
     const a = estado.leer();
     if (!a || a.paso !== 'lleno') return;
-    const b = e.target && e.target.closest && e.target.closest('button, a, [role=button], input[type=submit], input[type=button]');
-    if (!b || normalizar(b.innerText || b.value || '') !== 'emitir') return;
+    const b = e.target && e.target.closest && e.target.closest('button, [role=button], input[type=submit], input[type=button]');
+    if (!b || !/^emitir( documento| dte| boleta)?$/.test(normalizar(b.innerText || b.value || ''))) return;
     a.paso = 'emitiendo';
     a.desde = Date.now();
     estado.guardar(a);
