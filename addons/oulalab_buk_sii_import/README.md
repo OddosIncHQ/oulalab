@@ -57,6 +57,13 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
 La fila sale de la lista cuando la factura se publica con su folio o la orden queda facturada.
 La lista se actualiza al abrir el menú, con el botón **Actualizar** y cada 2 horas.
 
+**Folio y fecha de la boleta:** los pone el portal al emitirla; Odoo nunca numera una boleta
+(39 o 41) por su cuenta. La facturación automática de suscripciones (acción programada, usuario
+del sistema) deja la boleta del período en borrador, sin folio ni fecha, con una nota en el
+chatter. Antes la publicaba con el número siguiente de la secuencia y la fecha de la
+renovación, folios que no existían en el portal. Una boleta que ya trae su folio (la registra
+el panel o una persona) se publica como siempre, y la fecha es la del día de emisión.
+
 ### Emisión en el portal (asistente del iPad)
 
 Las filas "Lista para emitir" que tienen borrador se pueden **Aprobar para emitir**. Al aprobar
