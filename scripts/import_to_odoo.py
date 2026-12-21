@@ -88,6 +88,12 @@ UPDATE_ONLY_ENTITIES = {
 }
 # CSVs que NO van por este sync (contabilidad: se importan en oulalab_buk_sii_import).
 SKIP_TOKENS = ("settlement", "release", "rcv_", "mp_tax", "sii_")
+# De esos, la cartola y el settlement de Mercado Pago SI se cargan en cada corrida con la
+# Carga Diaria Contable de Odoo (account.daily.import.wizard), igual que al subir el ZIP a
+# mano: el saldo de la cuenta de Mercado Pago queda al dia sin pasos manuales. El RCV del SII
+# y BUK siguen por la carga manual. ODOO_CARGA_MP=0 lo desactiva.
+MP_TOKENS = ("settlement", "release")
+CARGA_MP = os.environ.get("ODOO_CARGA_MP", "1").strip().lower() not in ("0", "false", "no")
 
 
 # Odoo.sh se reinicia unos minutos con cada merge a main y responde 502/503/504. El sync
@@ -121,6 +127,38 @@ def esperar_odoo(common):
                   f"reintento {intento}/{ODOO_ESPERA_INTENTOS} en {ODOO_ESPERA_SEGUNDOS} s...")
             time.sleep(ODOO_ESPERA_SEGUNDOS)
     return False
+
+
+def cargar_mercado_pago(call):
+    """Sube el settlement y el Reporte de Liberaciones de Mercado Pago y corre la Carga
+    Diaria Contable con ellos (solo crea lo que falta: no duplica). Un error no frena el sync."""
+    archivos = sorted(
+        f for f in glob.glob(os.path.join(EXPORT_DIR, "*.csv"))
+        if any(tok in os.path.basename(f).lower() for tok in MP_TOKENS)
+    )
+    if not archivos:
+        print("Mercado Pago: esta corrida no trae settlement ni cartola (nada que cargar).")
+        return
+    try:
+        adjuntos = []
+        for f in archivos:
+            with open(f, "rb") as fh:
+                adjuntos.append(call("ir.attachment", "create", {
+                    "name": os.path.basename(f),
+                    "datas": base64.b64encode(fh.read()).decode(),
+                    "mimetype": "text/csv",
+                }))
+        wiz = call("account.daily.import.wizard", "create", {
+            "attachment_ids": [(6, 0, adjuntos)],
+            "auto_post": False,
+        })
+        call("account.daily.import.wizard", "action_run", [wiz])
+        log = call("account.daily.import.wizard", "read", [wiz], fields=["result_log"])
+        texto = (log[0].get("result_log") if log else "") or "(sin detalle)"
+        print(f"Mercado Pago cargado en Odoo ({', '.join(os.path.basename(f) for f in archivos)}):")
+        print(texto)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Aviso: no se pudo cargar Mercado Pago en Odoo: {type(exc).__name__}: {str(exc)[:300]}")
 
 
 def resolve_uid(common, models):
@@ -272,101 +310,107 @@ def main():
     def call(model, method, *args, **kw):
         return models.execute_kw(DB, uid, API_KEY, model, method, list(args), kw)
 
-    # 1. Juntar los CSVs del dia (excluyendo los contables) y subirlos como adjuntos.
-    files = sorted(glob.glob(os.path.join(EXPORT_DIR, "*.csv")))
-    files = [
-        f for f in files
-        if not any(tok in os.path.basename(f).lower() for tok in SKIP_TOKENS)
-    ]
-    if not files:
-        print(f"No hay CSVs para importar en {EXPORT_DIR}/ (nada que hacer).")
-        return
-    att_ids = []
-    for f in files:
-        with open(f, "rb") as fh:
-            data = base64.b64encode(fh.read()).decode()
-        att_ids.append(call("ir.attachment", "create", {
-            "name": os.path.basename(f),
-            "datas": data,
-            "mimetype": "text/csv",
-        }))
-    print(f"Adjuntos subidos: {len(att_ids)} ({', '.join(os.path.basename(f) for f in files)})")
+    try:
+        # 1. Juntar los CSVs del dia (excluyendo los contables) y subirlos como adjuntos.
+        files = sorted(glob.glob(os.path.join(EXPORT_DIR, "*.csv")))
+        files = [
+            f for f in files
+            if not any(tok in os.path.basename(f).lower() for tok in SKIP_TOKENS)
+        ]
+        if not files:
+            print(f"No hay CSVs para importar en {EXPORT_DIR}/ (nada que hacer).")
+            return
+        att_ids = []
+        for f in files:
+            with open(f, "rb") as fh:
+                data = base64.b64encode(fh.read()).decode()
+            att_ids.append(call("ir.attachment", "create", {
+                "name": os.path.basename(f),
+                "datas": data,
+                "mimetype": "text/csv",
+            }))
+        print(f"Adjuntos subidos: {len(att_ids)} ({', '.join(os.path.basename(f) for f in files)})")
 
-    # 2. Correr el asistente de sincronizacion diaria (modo revision -> crea lotes).
-    wiz = call("oulalab.bo.daily.sync.wizard", "create", {
-        "attachment_ids": [(6, 0, att_ids)],
-        "execution_mode": "review",
-    })
-    action = call("oulalab.bo.daily.sync.wizard", "action_run_daily_sync", [wiz])
-    batch_ids = []
-    if isinstance(action, dict):
-        for clause in (action.get("domain") or []):
-            if isinstance(clause, (list, tuple)) and len(clause) == 3 \
-                    and clause[0] == "id" and clause[1] == "in":
-                batch_ids = list(clause[2])
-    print(f"Lotes creados: {batch_ids or '(ninguno)'}")
+        # 2. Correr el asistente de sincronizacion diaria (modo revision -> crea lotes).
+        wiz = call("oulalab.bo.daily.sync.wizard", "create", {
+            "attachment_ids": [(6, 0, att_ids)],
+            "execution_mode": "review",
+        })
+        action = call("oulalab.bo.daily.sync.wizard", "action_run_daily_sync", [wiz])
+        batch_ids = []
+        if isinstance(action, dict):
+            for clause in (action.get("domain") or []):
+                if isinstance(clause, (list, tuple)) and len(clause) == 3 \
+                        and clause[0] == "id" and clause[1] == "in":
+                    batch_ids = list(clause[2])
+        print(f"Lotes creados: {batch_ids or '(ninguno)'}")
 
-    if not batch_ids:
-        print("Sin lotes nuevos: nada que aplicar. Listo.")
-        return
+        if not batch_ids:
+            print("Sin lotes nuevos: nada que aplicar. Listo.")
+            return
 
-    # 3. Aprobar y aplicar en el MISMO orden de creacion (= orden de prioridad del
-    #    asistente: ... customers(9) ... mp_preapproval(12), subscriptions(13),
-    #    payments(14) ...). El id creciente preserva ese orden y respeta las
-    #    dependencias (partner antes que suscripcion; preapproval antes que subscripcion).
-    # 'fields' va como OPCION (kwarg), no como dato posicional: pasado como dict
-    # posicional, Odoo 19 lo toma como lista de campos -> "Invalid field 'fields'".
-    batches = call("oulalab.bo.staging.batch", "read", batch_ids,
-                   fields=["id", "entity_type"])
-    batches.sort(key=lambda b: b["id"])
-    if APPLY == "none":
-        print("Modo 'none': los lotes nuevos quedan en la bandeja de revision.")
-    else:
-        applied, partial, held, failed = [], [], [], []
-        for b in batches:
-            ent = b["entity_type"]
+        # 3. Aprobar y aplicar en el MISMO orden de creacion (= orden de prioridad del
+        #    asistente: ... customers(9) ... mp_preapproval(12), subscriptions(13),
+        #    payments(14) ...). El id creciente preserva ese orden y respeta las
+        #    dependencias (partner antes que suscripcion; preapproval antes que subscripcion).
+        # 'fields' va como OPCION (kwarg), no como dato posicional: pasado como dict
+        # posicional, Odoo 19 lo toma como lista de campos -> "Invalid field 'fields'".
+        batches = call("oulalab.bo.staging.batch", "read", batch_ids,
+                       fields=["id", "entity_type"])
+        batches.sort(key=lambda b: b["id"])
+        if APPLY == "none":
+            print("Modo 'none': los lotes nuevos quedan en la bandeja de revision.")
+        else:
+            applied, partial, held, failed = [], [], [], []
+            for b in batches:
+                ent = b["entity_type"]
+                try:
+                    if APPLY == "safe" and ent in UPDATE_ONLY_ENTITIES:
+                        n_ok, n_held = aplicar_solo_actualizaciones(call, b["id"], ent)
+                        partial.append(f"{ent}({b['id']}): {n_ok} actualizaciones aplicadas, "
+                                       f"{n_held} altas/cambios de plan en revision")
+                        continue
+                    if APPLY == "safe" and ent not in SAFE_ENTITIES:
+                        held.append(f"{ent}({b['id']})")
+                        continue
+                    # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
+                    call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
+                    aprobadas = call("oulalab.bo.staging.line", "search_count",
+                                     [["batch_id", "=", b["id"]], ["review_decision", "=", "approved"]])
+                    if aprobadas:
+                        call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
+                    applied.append(f"{ent}({b['id']})")
+                except Exception as exc:  # noqa: BLE001  (un lote con error no frena a los demas)
+                    failed.append(f"{ent}({b['id']}): {type(exc).__name__}: {str(exc)[:160]}")
+            print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
+            for linea in partial:
+                print(f"Solo actualizaciones: {linea}")
+            if held:
+                print(f"En revision manual: {', '.join(held)}")
+            for linea in failed:
+                print(f"ERROR al aplicar {linea}")
+
+            # 3b. Malla del plan por boletas (gaps y ciclos de las ordenes): corre segun el parametro
+            #     oulalab_bo_sync.plan_grid_mode de Odoo ("off" no hace nada). Un error no frena la carga.
             try:
-                if APPLY == "safe" and ent in UPDATE_ONLY_ENTITIES:
-                    n_ok, n_held = aplicar_solo_actualizaciones(call, b["id"], ent)
-                    partial.append(f"{ent}({b['id']}): {n_ok} actualizaciones aplicadas, "
-                                   f"{n_held} altas/cambios de plan en revision")
-                    continue
-                if APPLY == "safe" and ent not in SAFE_ENTITIES:
-                    held.append(f"{ent}({b['id']})")
-                    continue
-                # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
-                call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
-                aprobadas = call("oulalab.bo.staging.line", "search_count",
-                                 [["batch_id", "=", b["id"]], ["review_decision", "=", "approved"]])
-                if aprobadas:
-                    call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
-                applied.append(f"{ent}({b['id']})")
-            except Exception as exc:  # noqa: BLE001  (un lote con error no frena a los demas)
-                failed.append(f"{ent}({b['id']}): {type(exc).__name__}: {str(exc)[:160]}")
-        print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
-        for linea in partial:
-            print(f"Solo actualizaciones: {linea}")
-        if held:
-            print(f"En revision manual: {', '.join(held)}")
-        for linea in failed:
-            print(f"ERROR al aplicar {linea}")
+                malla = call("oulalab.bo.plan.grid", "cron_plan_grid")
+                print(f"Malla del plan: {malla}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"Aviso: la malla del plan no corrio: {type(exc).__name__}: {str(exc)[:200]}")
 
-        # 3b. Malla del plan por boletas (gaps y ciclos de las ordenes): corre segun el parametro
-        #     oulalab_bo_sync.plan_grid_mode de Odoo ("off" no hace nada). Un error no frena la carga.
-        try:
-            malla = call("oulalab.bo.plan.grid", "cron_plan_grid")
-            print(f"Malla del plan: {malla}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"Aviso: la malla del plan no corrio: {type(exc).__name__}: {str(exc)[:200]}")
-
-    # 4. Los lotes abiertos de dias anteriores del mismo tipo quedan reemplazados.
-    if SUPERSEDE:
-        try:
-            reemplazados = descartar_lotes_reemplazados(call, batches)
-            print(f"Lotes anteriores descartados por reemplazo: {', '.join(reemplazados) or '(ninguno)'}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"Aviso: no se pudieron descartar los lotes anteriores: "
-                  f"{type(exc).__name__}: {str(exc)[:200]}")
+        # 4. Los lotes abiertos de dias anteriores del mismo tipo quedan reemplazados.
+        if SUPERSEDE:
+            try:
+                reemplazados = descartar_lotes_reemplazados(call, batches)
+                print(f"Lotes anteriores descartados por reemplazo: {', '.join(reemplazados) or '(ninguno)'}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"Aviso: no se pudieron descartar los lotes anteriores: "
+                      f"{type(exc).__name__}: {str(exc)[:200]}")
+    finally:
+        # 5. Cartola y settlement de Mercado Pago (despues de BO: el settlement reconoce los
+        #    cobros por la referencia de pago que el sync de BO estampa en las boletas).
+        if CARGA_MP:
+            cargar_mercado_pago(call)
     print("Listo.")
 
 
