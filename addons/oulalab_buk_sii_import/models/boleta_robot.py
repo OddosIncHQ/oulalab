@@ -38,6 +38,7 @@ from odoo.exceptions import AccessError, UserError
 from odoo.tools.pdf import PdfReader
 
 from . import boleta_formato as fmt
+from . import pdf_texto
 
 _logger = logging.getLogger(__name__)
 
@@ -491,21 +492,65 @@ class OulalabBoletaRobot(models.Model):
             return None, vacio, _('La boleta del portal llegó dañada.')
         if not crudo.startswith(b'%PDF-'):
             return None, vacio, _('La ventana del portal no muestra un PDF.')
-        return crudo, fmt.leer_dte(self._texto_pdf(crudo)), ''
+        texto, lector = self._leer_texto_pdf(crudo)
+        lectura = fmt.leer_dte(texto)
+        lectura.update(lector=lector, letras=len(texto))
+        return crudo, lectura, ''
 
     @api.model
     def _texto_pdf(self, crudo):
         """Texto de las primeras páginas de un PDF ('' si no se puede leer)."""
+        return self._leer_texto_pdf(crudo)[0]
+
+    @api.model
+    def _leer_texto_pdf(self, crudo):
+        """(texto, lector) de las primeras páginas de un PDF. Primero con la librería de PDF de
+        Odoo; si en ese texto no aparece la boleta, con el lector propio (pdf_texto), que lee las
+        fuentes Type0 del portal aunque Odoo tenga PyPDF2 1.26, que las devuelve vacías.
+        lector: 'libreria', 'propio' o '' si ninguno encontró la boleta."""
         try:
-            lector = PdfReader(io.BytesIO(crudo), strict=False)
-            partes = []
-            for pagina in list(lector.pages)[:3]:
-                extraer = getattr(pagina, 'extract_text', None) or getattr(pagina, 'extractText')
-                partes.append(extraer() or '')
-            return '\n'.join(partes)
+            paginas = list(PdfReader(io.BytesIO(crudo), strict=False).pages)[:3]
         except Exception as error:  # noqa: BLE001 - si no se lee, la persona registra a mano
-            _logger.info('Robot de boletas: no se pudo leer el PDF del portal: %s', error)
-            return ''
+            _logger.info('Robot de boletas: no se pudo abrir el PDF del portal: %s', error)
+            return '', ''
+        partes = []
+        for pagina in paginas:
+            extraer = getattr(pagina, 'extract_text', None) or getattr(pagina, 'extractText', None)
+            try:
+                partes.append((extraer() if extraer else '') or '')
+            except Exception as error:  # noqa: BLE001 - se intenta con el lector propio
+                _logger.info('Robot de boletas: la librería no leyó el PDF del portal: %s', error)
+        texto = '\n'.join(partes)
+        if fmt.DTE_DOCUMENTO_RE.search(texto):
+            return texto, 'libreria'
+        try:
+            propio = '\n'.join(pdf_texto.texto_pagina(pagina) for pagina in paginas)
+        except Exception as error:  # noqa: BLE001 - si no se lee, la persona registra a mano
+            _logger.info('Robot de boletas: el lector propio no leyó el PDF del portal: %s', error)
+            propio = ''
+        if fmt.DTE_DOCUMENTO_RE.search(propio):
+            return propio, 'propio'
+        return texto or propio, ''
+
+    @api.model
+    def asistente_probar_pdf(self, archivo):
+        """Prueba de lectura que no registra nada: qué lee Odoo en la boleta que muestra la
+        ventana del portal (la vista previa, antes de emitir). ok si lee el folio (0 en la vista
+        previa), el emisor y el total. Devuelve {'ok', 'motivo', 'folio', 'fecha', 'total',
+        'emisor', 'receptor', 'letras', 'lector'}, sin RUT ni nombres."""
+        self._asistente_robot()
+        pdf, lectura, problema = self._leer_archivo(archivo)
+        ok = bool(pdf) and lectura.get('folio') is not None and bool(lectura.get('rut_emisor')) \
+            and lectura.get('total') is not None
+        if not problema and not ok:
+            problema = _('Odoo no encontró el folio, el emisor o el total en el PDF.')
+        return {
+            'ok': ok, 'motivo': problema, 'folio': lectura.get('folio'),
+            'fecha': fields.Date.to_string(lectura['fecha']) if lectura.get('fecha') else '',
+            'total': lectura.get('total'), 'emisor': bool(lectura.get('rut_emisor')),
+            'receptor': bool(lectura.get('rut_receptor')), 'letras': lectura.get('letras', 0),
+            'lector': lectura.get('lector', ''),
+        }
 
     @api.model
     def _registrar_asistente(self, emision, folio, fecha=None, pdf=None, nota=''):

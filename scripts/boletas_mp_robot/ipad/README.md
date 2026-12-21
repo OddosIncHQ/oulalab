@@ -31,11 +31,15 @@ porque Mercado Pago no acepta iniciar sesión desde servidores en la nube.
    y el total del PDF calzan con la boleta aprobada.
 6. Cierra la ventana del portal. **Siguiente boleta** abre un formulario nuevo.
 
+Al previsualizar, Odoo prueba que puede leer la vista previa de la ventana (no registra nada)
+y el panel dice "✓ Odoo pudo leer la vista previa". Si no puede, lo avisa antes de emitir.
+
 Si algo no calza o el panel no puede leer la ventana, no se registra nada: el panel dice el
 motivo y abre **Registrar el folio a mano** con el folio escrito (el leído o el siguiente al
 último publicado). Compáralo con el N° de la boleta en la ventana y toca **Registrar**: el PDF
-se adjunta igual si dice ese folio. **Enviar diagnóstico de la ventana** manda a Odoo cómo está
-armada la ventana (sin datos de clientes) para ajustar el panel.
+se adjunta igual si dice ese folio. En esos casos el panel manda solo, una vez por boleta, el
+diagnóstico de la ventana a Odoo (cómo está armada, qué tomó y qué leyó Odoo; sin datos de
+clientes). **Enviar diagnóstico de la ventana** lo manda a mano.
 
 Si abres en la ventana del portal una boleta que ya está publicada en Odoo sin su PDF (por
 ejemplo, desde Reportes), el panel se la adjunta y dice "📎 Odoo adjuntó la boleta en PDF a …".
