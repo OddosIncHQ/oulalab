@@ -1,0 +1,16 @@
+{
+  "name": "oulalab-banco-chile-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Panel del navegador que manda a Odoo los movimientos de Banconexión 2.0 (Banco de Chile). Solo lee la página.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.1"
+  }
+}
