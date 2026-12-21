@@ -163,6 +163,24 @@ jobs:
           ODOO_CARGA_BUK: '1'
         run: python scripts/import_to_odoo.py
 
+      # Alertas del sync: cruza los CSV de esta corrida (BO + preapproval de Mercado Pago) y
+      # deja un ticket por hallazgo en el equipo privado de Helpdesk «Alertas sync» (suscripción
+      # activa en BO sin cobro en MP o al revés, cobros rechazados, arriendos sin pedido o
+      # vencidos). Solo lee los archivos que ya se bajaron: no toca el BO. Los tickets no tienen
+      # contacto ni alias (a las clientas no les llega nada) y se resuelven solos cuando el
+      # hallazgo deja de aparecer. El log público solo trae conteos. Archivar el equipo en Odoo
+      # apaga las alertas.
+      - name: Alertas del sync (tickets en Odoo)
+        if: always() && env.IMPORTAR == 'true'
+        continue-on-error: true
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          ODOO_UID: '2'
+        run: python scripts/alertas_sync.py
+
       # Copias privadas en Odoo Documentos (carpeta "Sync diario", solo para el dueño de la API
       # key): la completa guarda los CSV de BO y el ZIP de Contabilidad (el que se sube a mano en
       # la Carga Diaria Contable); cualquier corrida, las capturas de error. Las de más de 7 días
