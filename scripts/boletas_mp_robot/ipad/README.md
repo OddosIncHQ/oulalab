@@ -1,7 +1,8 @@
-# Asistente de boletas del iPad
+# Asistente de boletas (iPad o PC)
 
-Un userscript de Safari (`oulalab-boletas.user.js`) que agrega un panel de OulaLab al portal de
-boletas de Mercado Pago (gestion-boletas-mercadopago.qpos.cl). El panel muestra las boletas
+Un userscript (`oulalab-boletas.user.js`) que agrega un panel de OulaLab al portal de boletas de
+Mercado Pago (gestion-boletas-mercadopago.qpos.cl). Funciona en Safari del iPad, con la app
+Userscripts, y en Chrome o Edge de un PC, con Tampermonkey. El panel muestra las boletas
 aprobadas en Odoo y llena el formulario "Boleta Afecta (39)" con sus datos. **Tú presionas
 Previsualizar y Emitir**: el asistente nunca emite. Después toma la boleta emitida (el PDF que
 el portal muestra en la ventana "Visualización del DTE") y la manda a Odoo, que lee el folio,
@@ -53,7 +54,7 @@ Si la página se recarga con una boleta a medias, el panel retoma donde iba. Una
 queda "Emitiendo" más de 30 minutos sin folio pasa a "Revisar en el portal" y Odoo avisa. Aún
 se le puede registrar el folio desde el panel.
 
-## Instalación (una vez)
+## Instalación en el iPad (una vez)
 
 1. **App:** instala **Userscripts**, de Justin Wasack, desde el App Store. Es gratuita y de
    código abierto.
@@ -84,14 +85,30 @@ se le puede registrar el folio desde el panel.
    **Asistido**. La actualización del módulo (1.7.0) lo deja así si estaba en Ensayo.
 
 La API Key queda guardada solo en la extensión de este iPad. Para quitarla: **⚙︎ › Borrar la
-API Key de este iPad**. También puedes revocarla en Odoo.
+API Key de este navegador**. También puedes revocarla en Odoo.
+
+## Instalación en un PC (Chrome o Edge, una vez)
+
+1. **Extensión:** instala **Tampermonkey** desde la tienda de extensiones del navegador (Chrome
+   Web Store o Complementos de Edge).
+2. **Permiso:** clic derecho en el ícono de Tampermonkey › **Administrar extensión** (o
+   **Detalles**) y activa **Permitir scripts de usuario**. En versiones de Chrome o Edge
+   anteriores a la 138, activa en cambio el **Modo de desarrollador** en `chrome://extensions`.
+3. **Script:** abre la dirección del script (la misma del paso 3 del iPad). Tampermonkey muestra
+   su página de instalación: **Instalar**.
+4. **API Key y conexión:** igual que en el iPad (pasos 4 a 6), con una API Key nueva para el PC.
+   El script ya declara los sitios `odoo.com`. Si Tampermonkey pregunta si puede conectarse a
+   otro sitio (por ejemplo, el dominio propio de tu Odoo), elige **Permitir siempre el dominio**.
+
+La API Key queda guardada en Tampermonkey, en ese navegador. Cada equipo (iPad o PC) tiene la
+suya: puedes crear una API Key por equipo y revocarlas por separado en Odoo.
 
 ## Problemas comunes
 
 | El panel dice | Qué hacer |
 | --- | --- |
 | Odoo no aceptó la API Key | Venció o quedó mal copiada. Crea otra en Odoo y guárdala en ⚙︎. Odoo limita su duración, así que hay que renovarla cada cierto tiempo. |
-| Sin conexión con Odoo | Revisa internet y que Userscripts tenga permiso en el sitio de Odoo (paso 2). |
+| Sin conexión con Odoo | Revisa internet y que la extensión (Userscripts o Tampermonkey) tenga permiso para el sitio de Odoo. |
 | El robot de boletas está en modo "…" | Cambia el modo a **Asistido** en Odoo. |
 | No encontré "…" en el portal / … quedó como … | El portal cambió o tiene algo distinto. Toca **Enviar diagnóstico a Odoo** y avisa. No emitas ese formulario. |
 | El total del portal no calza con Odoo | No emitas. Revisa la boleta en Odoo (precio, descuento, cliente) o **Devolver a la cola**. |
@@ -115,4 +132,5 @@ Prueba:
   vista previa, y el PDF de una boleta ya publicada;
 - el folio a mano con el PDF cuando la boleta no calza, y el diagnóstico de la ventana;
 - el folio que el portal muestra como texto, la API Key rechazada y el diagnóstico del
-  formulario, siempre sin datos de clientes.
+  formulario, siempre sin datos de clientes;
+- una extensión que responde solo por `onload`, como Tampermonkey en algunas versiones.

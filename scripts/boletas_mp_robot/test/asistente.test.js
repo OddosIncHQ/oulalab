@@ -113,7 +113,9 @@ after(async () => {
 
 // Página del portal simulado con el userscript cargado como lo hace Userscripts (al terminar de
 // cargar) y la API GM.* simulada.
-async function abrir({ boletas = [plan, btl], configurado = true, clave = CLAVE, ruta = '/documento/39', confirmar = true, modoDte = 'pdf' } = {}) {
+// estiloGM: 'promesa' (Userscripts, Violentmonkey) o 'avisos' (la respuesta llega solo por onload,
+// como en algunas versiones de Tampermonkey en un PC).
+async function abrir({ boletas = [plan, btl], configurado = true, clave = CLAVE, ruta = '/documento/39', confirmar = true, modoDte = 'pdf', estiloGM = 'promesa' } = {}) {
   const odoo = odooFalso(boletas);
   const valores = new Map(configurado ? [['odoo_url', ODOO], ['odoo_api_key', clave], ['odoo_db', '']] : []);
   const ctx = await browser.newContext({ locale: 'es-CL', timezoneId: 'America/Santiago', viewport: { width: 1180, height: 820 } });
@@ -127,10 +129,13 @@ async function abrir({ boletas = [plan, btl], configurado = true, clave = CLAVE,
   });
   await ctx.addInitScript({
     content: `window.CONFIRMAR = ${confirmar}; window.MODO_DTE = ${JSON.stringify(modoDte)};
+      const pedido = (d) => window.__gm('xhr', { method: d.method, url: d.url, headers: d.headers, data: d.data });
       window.GM = {
         getValue: (k, d) => window.__gm('get', k, d), setValue: (k, v) => window.__gm('set', k, v),
         deleteValue: (k) => window.__gm('del', k),
-        xmlHttpRequest: (d) => window.__gm('xhr', { method: d.method, url: d.url, headers: d.headers, data: d.data }),
+        xmlHttpRequest: ${JSON.stringify(estiloGM)} === 'avisos'
+          ? (d) => { pedido(d).then((r) => d.onload(r), (e) => d.onerror(e)); return { abort() {} }; }
+          : pedido,
       };
       window.addEventListener('load', function () { setTimeout(function () {\n${fuente}\n}, 30); });`,
   });
@@ -378,7 +383,24 @@ test('diagnóstico: manda a Odoo la estructura del formulario vacío, sin datos 
     assert.ok((lista('Medio de Pago').opciones || []).includes('Pago Electrónico'), JSON.stringify(datos.listas));
     assert.ok((lista('Tipo Documento').opciones || []).includes('Contrato (803)'), JSON.stringify(datos.listas));
     assert.doesNotMatch(texto, /ANA PRUEBA|Calle Falsa|ana@ejemplo/);
-    assert.match(llamada.params.mensaje, /Diagnóstico del asistente del iPad/);
+    assert.match(llamada.params.mensaje, /Diagnóstico del asistente de boletas/);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('funciona con extensiones que responden por onload (Tampermonkey en un PC)', { skip: sinChrome }, async () => {
+  const { ctx, page, odoo } = await abrir({ estiloGM: 'avisos', confirmar: false });
+  try {
+    await esperarTexto(page, 'BTL-RO-20261209005');
+    await boton(page, 'llenar', '[data-id="1"]').click();
+    await esperarTexto(page, 'Formulario listo');
+    await page.locator('#previsualizar').click();
+    await page.locator('#emitir').click();
+    await esperarTexto(page, 'BEL 017046 quedó publicada en Odoo, con la boleta en PDF adjunta');
+    const metodos = odoo.llamadas.map((l) => l.metodo);
+    assert.ok(metodos.includes('asistente_pendientes') && metodos.includes('asistente_tomar'), metodos.join());
+    assert.equal(metodos.filter((m) => m === 'asistente_dte').length, 1, metodos.join());
   } finally {
     await ctx.close();
   }
