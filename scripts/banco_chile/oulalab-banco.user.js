@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OulaLab · Banco de Chile → Odoo
 // @namespace    https://github.com/OddosIncHQ/oulalab
-// @version      1.0.0
+// @version      1.0.1
 // @description  Lee la tabla de movimientos de Banconexión 2.0 y manda a Odoo los que faltan. Solo lee la página: no hace clic en nada del banco.
 // @match        https://portalempresas.bancochile.cl/*
 // @run-at       document-idle
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const MODELO = 'oulalab.banco.panel';
   const CUENTA_RE = /\b\d{2}-\d{3}-\d{5}-\d{2}\b/g;
   const MESES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
@@ -68,12 +68,19 @@
 
   // '$ 1.234.567' -> 1234567 · '1.234,56' -> 1234.56 · '1,234.56' -> 1234.56 · '(1.000)' -> -1000
   function monto(texto) {
-    let s = String(texto || '').replace(/\s|\u00a0|\$|clp|usd|us/gi, '');
-    if (!s || /^[-–—]+$/.test(s)) return 0;
+    let s = String(texto || '').replace(/[\u2212\u2012-\u2015\ufe63\uff0d]/g, '-')
+      .replace(/\s+/g, '').replace(/us\$|\$|clp|usd/gi, '');
+    if (!s || /^-+$/.test(s)) return 0;
+    // Si la celda trae una palabra (p. ej. «Cargo» para lectores de pantalla), vale el número.
+    if (/[a-z]/i.test(s)) {
+      const solo = s.match(/\(?-?\d[\d.,]*\)?-?/);
+      if (!solo) return NaN;
+      s = solo[0];
+    }
     let negativo = false;
     if (/^\(.*\)$/.test(s)) { negativo = true; s = s.slice(1, -1); }
-    if (/^[-–]/.test(s)) { negativo = true; s = s.slice(1); }
-    if (/[-–]$/.test(s)) { negativo = true; s = s.slice(0, -1); }
+    if (s.startsWith('-')) { negativo = true; s = s.slice(1); }
+    if (s.endsWith('-')) { negativo = true; s = s.slice(0, -1); }
     if (/,\d{1,2}$/.test(s)) s = s.replace(/\./g, '').replace(',', '.');
     else if (/\.\d{1,2}$/.test(s)) s = s.replace(/,/g, '');
     else s = s.replace(/[.,]/g, '');
@@ -95,13 +102,25 @@
     ['descripcion', /descrip|detalle|glosa|concepto|movimiento|transaccion/],
   ];
 
+  const MONTOS = ['cargo', 'abono', 'saldo', 'monto'];
+
+  // Cada columna toma el primer encabezado que calza solo con ella. Un encabezado que calza con
+  // dos columnas de montos es ambiguo y no se usa: en Banconexión la columna de los íconos se
+  // llama «Abono Cargo» y le ganaba a «Cargos (CLP)», así que los cargos se leían vacíos.
   function mapaColumnas(encabezados) {
-    const mapa = {};
-    encabezados.forEach((texto, i) => {
+    const calces = encabezados.map((texto) => {
       const t = normal(texto);
-      const col = COLUMNAS.find(([nombre, re]) => mapa[nombre] === undefined && re.test(t));
-      if (col) mapa[col[0]] = i;
+      return COLUMNAS.filter(([, re]) => re.test(t)).map(([nombre]) => nombre);
     });
+    const mapa = {};
+    const usados = new Set();
+    const elegir = (nombre, sirve) => {
+      const i = calces.findIndex((c, j) => !usados.has(j) && c.includes(nombre) && sirve(c));
+      if (i >= 0) { mapa[nombre] = i; usados.add(i); }
+    };
+    const unMonto = (c) => c.filter((n) => MONTOS.includes(n)).length <= 1;
+    for (const [nombre] of COLUMNAS) elegir(nombre, (c) => c.length === 1);
+    for (const [nombre] of COLUMNAS) if (mapa[nombre] === undefined) elegir(nombre, unMonto);
     return mapa;
   }
 
@@ -133,40 +152,51 @@
     return { encabezados, filas: [...new Set(filas.map((f) => JSON.stringify(f)))].map((f) => JSON.parse(f)) };
   }
 
+  // Movimientos de una tabla, más cuántas filas tenían fecha (para avisar si se pierden filas).
+  function leerUna(tabla) {
+    const { encabezados, filas } = filasDeTabla(tabla);
+    const mapa = mapaColumnas(encabezados);
+    const sirve = mapa.fecha !== undefined
+      && (mapa.monto !== undefined || mapa.cargo !== undefined || mapa.abono !== undefined);
+    const movimientos = [];
+    let conFecha = 0;
+    if (sirve) {
+      for (const celdas of filas) {
+        const valor = (col) => (mapa[col] === undefined ? '' : (celdas[mapa[col]] || ''));
+        const fecha = fechaISO(valor('fecha'));
+        if (!fecha) continue;
+        conFecha += 1;
+        let cargo = Math.abs(monto(valor('cargo')) || 0);
+        let abono = Math.abs(monto(valor('abono')) || 0);
+        if (mapa.monto !== undefined && !cargo && !abono) {
+          const m = monto(valor('monto')) || 0;
+          if (m < 0) cargo = -m; else abono = m;
+        }
+        if (!cargo && !abono) continue; // saldo inicial, totales
+        const saldo = mapa.saldo === undefined ? null : monto(valor('saldo'));
+        movimientos.push({
+          fecha,
+          descripcion: valor('descripcion').slice(0, 200),
+          documento: valor('documento').replace(/[^0-9A-Za-z]/g, '').slice(0, 40),
+          cargo,
+          abono,
+          saldo: Number.isFinite(saldo) ? saldo : null,
+        });
+      }
+    }
+    return { sirve, mapa, encabezados, filas, movimientos, conFecha };
+  }
+
   function leerTabla() {
     let mejor = null;
     for (const doc of documentos()) {
       for (const tabla of doc.querySelectorAll('table, [role=table], [role=grid]')) {
-        if (tabla.closest('#oulalab-banco')) continue;
-        const { encabezados, filas } = filasDeTabla(tabla);
-        const mapa = mapaColumnas(encabezados);
-        const sirve = mapa.fecha !== undefined
-          && (mapa.monto !== undefined || mapa.cargo !== undefined || mapa.abono !== undefined);
-        if (!sirve) continue;
-        const movimientos = [];
-        for (const celdas of filas) {
-          const valor = (col) => (mapa[col] === undefined ? '' : (celdas[mapa[col]] || ''));
-          const fecha = fechaISO(valor('fecha'));
-          if (!fecha) continue;
-          let cargo = Math.abs(monto(valor('cargo')) || 0);
-          let abono = Math.abs(monto(valor('abono')) || 0);
-          if (mapa.monto !== undefined && !cargo && !abono) {
-            const m = monto(valor('monto')) || 0;
-            if (m < 0) cargo = -m; else abono = m;
-          }
-          if (!cargo && !abono) continue; // saldo inicial, totales
-          const saldo = mapa.saldo === undefined ? null : monto(valor('saldo'));
-          movimientos.push({
-            fecha,
-            descripcion: valor('descripcion').slice(0, 200),
-            documento: valor('documento').replace(/[^0-9A-Za-z]/g, '').slice(0, 40),
-            cargo,
-            abono,
-            saldo: Number.isFinite(saldo) ? saldo : null,
-          });
-        }
-        if (!mejor || movimientos.length > mejor.movimientos.length) {
-          mejor = { tabla, doc: tabla.ownerDocument, movimientos, columnas: Object.keys(mapa) };
+        if (tabla.closest('#oulalab-banco') || !tabla.getClientRects().length) continue; // oculta
+        const r = leerUna(tabla);
+        if (!r.sirve) continue;
+        if (!mejor || r.movimientos.length > mejor.movimientos.length) {
+          mejor = { tabla, doc: tabla.ownerDocument, movimientos: r.movimientos, conFecha: r.conFecha,
+            columnas: Object.keys(r.mapa) };
         }
       }
     }
@@ -212,13 +242,16 @@
     documentos().forEach((doc, n) => {
       doc.querySelectorAll('table, [role=table], [role=grid]').forEach((t) => {
         if (t.closest('#oulalab-banco')) return;
-        const { encabezados, filas } = filasDeTabla(t);
+        const r = leerUna(t);
+        const forma = (texto) => normal(texto).replace(/[0-9]/g, '9').replace(/[a-z]/g, 'a').slice(0, 30);
         tablas.push({
           marco: n, etiqueta: t.tagName.toLowerCase(), rol: t.getAttribute('role') || '',
+          visible: t.getClientRects().length > 0,
           clases: String(t.className || '').split(/\s+/).slice(0, 4).join(' '),
-          encabezados: encabezados.map((e) => e.slice(0, 40)).slice(0, 15),
-          columnas: Object.keys(mapaColumnas(encabezados)),
-          filas: filas.length, celdas: filas[0] ? filas[0].length : 0,
+          encabezados: r.encabezados.map((e) => e.slice(0, 40)).slice(0, 15),
+          columnas: r.mapa, filas: r.filas.length, celdas: r.filas[0] ? r.filas[0].length : 0,
+          conFecha: r.conFecha, leidas: r.movimientos.length,
+          formas: r.filas.slice(0, 4).map((f) => f.map(forma)),
         });
       });
     });
@@ -381,7 +414,9 @@
         estado = '<div class="estado">La tabla no muestra movimientos con fecha y monto.</div>';
       } else {
         const fechas = lectura.movimientos.map((m) => m.fecha).sort();
+        const perdidas = (lectura.conFecha || n) - n;
         estado = `<div class="estado">Cuenta <b>${escapar(cuenta || '¿?')}</b> (${moneda}) · ${n} movimiento(s) del ${fechaCorta(fechas[0])} al ${fechaCorta(fechas[fechas.length - 1])}.
+          ${perdidas > 0 ? `<div class="ojo">Ojo: ${perdidas} fila(s) con fecha no tienen monto que el panel entienda. Manda el diagnóstico antes de enviar.</div>` : ''}
           <div class="chico">Si la tabla tiene varias páginas, envía cada una: Odoo no repite los que ya tiene.</div></div>`;
       }
       let resultado = '';
