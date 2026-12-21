@@ -154,6 +154,14 @@
     <div id="dte"></div>
     <button id="emitir">Emitir</button> <button id="corregir">Corregir</button>
   </div>
+  <!-- Como el portal real: la boleta (vista previa o emitida) es un PDF en esta ventana. -->
+  <div class="modal fade" role="dialog" id="ModalDTE" hidden>
+    <div class="modal-dialog modal-xl" role="document"><div class="modal-content">
+      <div class="modal-header"><h5 class="modal-title">Visualización del DTE</h5><button type="button" class="close" aria-label="Close" id="dte_x">×</button></div>
+      <div class="modal-body"><iframe id="dte_pdf" width="100%" height="420"></iframe></div>
+      <div class="modal-footer"><button type="button" class="btn btn-secondary" id="dte_cerrar">Cerrar</button></div>
+    </div></div>
+  </div>
   <div class="modal" role="alertdialog" id="exito" hidden>
     <p id="exito_txt"></p><button id="aceptar">Aceptar</button>
   </div>
@@ -170,6 +178,38 @@
   window.DOCS = window.DOCS || [];
   window.FOLIO_SIGUIENTE = 17046;
   window.EMITIDAS = [];
+  // 'pdf' (como el portal real: la emitida aparece en #ModalDTE) o 'texto' (mensaje con el folio).
+  window.MODO_DTE = window.MODO_DTE || 'pdf';
+  // PDF mínimo con el texto de la boleta (y marcas que lee el Odoo falso de la prueba).
+  function pdfDTE(folio, total, rut, nombre) {
+    const lineas = ['EMPRESA PRUEBA SPA', 'R.U.T.:11.111.111-1', 'BOLETA ELECTRONICA', `N ${folio}`,
+      'RECEPTOR', `RUT : ${rut}`, `NOMBRE : ${nombre}`, `TOTAL $ ${fmt(total)}`];
+    const texto = lineas.map((l, i) => `BT /F1 10 Tf 40 ${780 - i * 14} Td (${l}) Tj ET`).join('\n');
+    const objetos = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+      `<< /Length ${texto.length} >>\nstream\n${texto}\nendstream`, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+    let pdf = `%PDF-1.4\n% FOLIO ${folio}\n% TOTAL ${total}\n`;
+    const posiciones = [];
+    objetos.forEach((o, i) => { posiciones.push(pdf.length); pdf += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+    const xref = pdf.length;
+    pdf += `xref\n0 ${objetos.length + 1}\n0000000000 65535 f \n${posiciones.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`
+      + `trailer\n<< /Size ${objetos.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    return `data:application/pdf;base64,${btoa(pdf)}`;
+  }
+  // Abre la ventana con una boleta (como al verla desde Reportes).
+  // comoBlob: el PDF va como blob: (URL.createObjectURL) en vez de data:.
+  window.verDTE = (folio, total, rut, nombre = 'CLIENTA PRUEBA', comoBlob = false) => {
+    let url = pdfDTE(folio, total, rut, nombre);
+    if (comoBlob) {
+      const binario = atob(url.split(',')[1]);
+      const bytes = Uint8Array.from(binario, (c) => c.charCodeAt(0));
+      url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    }
+    $('dte_pdf').src = url;
+    $('ModalDTE').hidden = false;
+  };
+  $('dte_cerrar').onclick = () => { $('ModalDTE').hidden = true; };
+  $('dte_x').onclick = () => { $('ModalDTE').hidden = true; };
   const lineas = [];
   function mostrar(seccion) {
     for (const s of ['s_reportes', 's_emision', 's_form']) $(s).hidden = s !== seccion;
@@ -302,6 +342,8 @@
     $('dte').innerText = `EMPRESA PRUEBA SPA\nR.U.T.:11.111.111-1\nBOLETA ELECTRÓNICA\nN° 0\nRECEPTOR\nRUT : ${rut}\nNOMBRE : ${$('r_nom').value}\nDIRECCIÓN : ${$('r_dir').value} N° 5\n`
       + lineas.map((l) => `${l.cod} ${l.cant} UN ${l.prod.replace(/[-()]/g, '')} ${fmt(l.precio)} ${fmt(l.subtotal)}`).join('\n')
       + `\nReferencias a otros documentos.\nDoc.Ref Folio Cod Ref\nCONTRATO ${ref}\nTOTAL $ ${$('t_total').value}\nDOCUMENTO SIN VALIDEZ TRIBUTARIA`;
+    // La vista previa (N° 0) también queda en la ventana del DTE (oculta).
+    if (window.MODO_DTE === 'pdf') $('dte_pdf').src = pdfDTE(0, num($('t_total').value), rut || '66666666-6', $('r_nom').value);
     $('modal').hidden = false;
   };
   $('corregir').onclick = () => { $('modal').hidden = true; };
@@ -316,6 +358,11 @@
     window.EMITIDAS.push(folio);
     window.DOCS.push({ folio, rut: $('r_rut').value.replace(/\./g, '') || '66666666-6', nombre: $('r_nom').value, fecha: hoy, tipo: '39', total: num($('t_total').value) });
     $('modal').hidden = true;
+    if (window.MODO_DTE === 'pdf') {
+      // Como el portal real: muestra la boleta emitida (PDF) y vacía el formulario.
+      window.verDTE(folio, window.TOTAL_DTE || num($('t_total').value), $('r_rut').value.replace(/\./g, '') || '66666666-6', $('r_nom').value);
+      return;
+    }
     $('exito_txt').textContent = `Documento emitido correctamente con folio N° ${folio}`;
     $('exito').hidden = false;
   }

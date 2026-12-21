@@ -3,8 +3,9 @@
 Un userscript de Safari (`oulalab-boletas.user.js`) que agrega un panel de OulaLab al portal de
 boletas de Mercado Pago (gestion-boletas-mercadopago.qpos.cl). El panel muestra las boletas
 aprobadas en Odoo y llena el formulario "Boleta Afecta (39)" con sus datos. **Tú presionas
-Previsualizar y Emitir**: el asistente nunca emite. Después lee el folio, te pide confirmarlo y
-lo registra en Odoo, que publica la boleta con ese número.
+Previsualizar y Emitir**: el asistente nunca emite. Después toma la boleta emitida (el PDF que
+el portal muestra en la ventana "Visualización del DTE") y la manda a Odoo, que lee el folio,
+publica la boleta con ese número y le adjunta el PDF.
 
 Funciona con tu sesión de Mercado Pago de siempre, en tu iPad. El robot de una VM no sirvió
 porque Mercado Pago no acepta iniciar sesión desde servidores en la nube.
@@ -23,15 +24,26 @@ porque Mercado Pago no acepta iniciar sesión desde servidores en la nube.
 
    Al final compara el total del portal con el de Odoo. Si algo no calza, se detiene y lo dice.
 4. Revisa y presiona **Previsualizar Documento** y **Emitir** en el portal.
-5. El panel muestra el folio que leyó del portal. Toca **Registrar en Odoo** y verás, por
-   ejemplo, "✅ BEL 017046 quedó publicada en Odoo".
-6. **Siguiente boleta** abre un formulario nuevo.
+5. El portal muestra la boleta emitida en una ventana. El panel dice "Leyendo la boleta…" y
+   luego, por ejemplo, "✅ BEL 017046 quedó publicada en Odoo, con la boleta en PDF adjunta".
+   Odoo solo la registra si el folio, la fecha (hoy o anoche), el RUT del emisor y del receptor
+   y el total del PDF calzan con la boleta aprobada.
+6. Cierra la ventana del portal. **Siguiente boleta** abre un formulario nuevo.
+
+Si algo no calza o el panel no puede leer la ventana, no se registra nada: el panel dice el
+motivo y abre **Registrar el folio a mano** con el folio escrito (el leído o el siguiente al
+último publicado). Compáralo con el N° de la boleta en la ventana y toca **Registrar**: el PDF
+se adjunta igual si dice ese folio. **Enviar diagnóstico de la ventana** manda a Odoo cómo está
+armada la ventana (sin datos de clientes) para ajustar el panel.
+
+Si abres en la ventana del portal una boleta que ya está publicada en Odoo sin su PDF (por
+ejemplo, desde Reportes), el panel se la adjunta y dice "📎 Odoo adjuntó la boleta en PDF a …".
 
 Otros botones del panel:
 
 - **No la voy a emitir / Devolver a la cola**: la boleta vuelve a la lista de aprobadas en Odoo.
-- **Registrar el folio a mano**: si el panel no ve el folio, por ejemplo si el portal lo
-  muestra en una ventana del sistema. Lo encuentras en Reportes.
+- **Registrar el folio a mano**: si el panel no ve la boleta emitida. El folio lo encuentras en
+  la ventana del portal o en Reportes.
 - **Diagnóstico**: manda a Odoo (Robot de boletas MP) la estructura del formulario vacío, con
   sus etiquetas y campos y sin datos de clientes. Sirve para ajustar el asistente si un campo
   no se encuentra.
@@ -99,6 +111,8 @@ Prueba:
 - la conexión;
 - el llenado de un plan y de un Book The Look con descuento;
 - que el total que no calza no se deja emitir;
-- la lectura del folio, sin confundir la vista previa ni la referencia;
-- el folio a mano y la API Key rechazada;
-- el diagnóstico sin datos de clientes.
+- la boleta emitida en la ventana del portal (PDF en data: o blob:), sin confundirla con la
+  vista previa, y el PDF de una boleta ya publicada;
+- el folio a mano con el PDF cuando la boleta no calza, y el diagnóstico de la ventana;
+- el folio que el portal muestra como texto, la API Key rechazada y el diagnóstico del
+  formulario, siempre sin datos de clientes.

@@ -14,7 +14,7 @@ las boletas de ejemplo de OulaLab:
 """
 import html
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 try:
     from zoneinfo import ZoneInfo
@@ -216,3 +216,58 @@ def dia_chile(fecha_iso):
     if ZoneInfo is not None:
         momento = momento.astimezone(ZoneInfo('America/Santiago'))
     return momento.date()
+
+
+# Representación de la boleta que muestra el portal después de emitirla (el PDF de la ventana
+# "Visualización del DTE", hecho desde HTML). Su texto trae, en este orden:
+#   R.U.T.:11.111.111-1 / BOLETA ELECTRÓNICA / N°17046 / Domingo  20 de Diciembre del 2026 /
+#   RECEPTOR / RUT : 22222222-2 / ... / TOTAL $ 149.000
+# La vista previa dice "N° 0". La boleta exenta (41) dice "BOLETA EXENTA ELECTRÓNICA".
+MESES = {
+    'enero': 1, 'febrero': 2, 'marzo': 3, 'abril': 4, 'mayo': 5, 'junio': 6, 'julio': 7,
+    'agosto': 8, 'septiembre': 9, 'setiembre': 9, 'octubre': 10, 'noviembre': 11, 'diciembre': 12,
+}
+DTE_DOCUMENTO_RE = re.compile(
+    r'BOLETA\s+(EXENTA\s+)?ELECTR[ÓO]NICA\s*N\s*[°º.]*\s*(\d{1,10})', re.IGNORECASE)
+DTE_FECHA_RE = re.compile(
+    r'(\d{1,2})\s+de\s+([A-Za-zÁÉÍÓÚáéíóú]+)\s+del?\s+(\d{4})', re.IGNORECASE)
+RUT_TEXTO = r'(\d{1,2}(?:\.?\d{3}){2}-[\dkK])'
+DTE_RUT_EMISOR_RE = re.compile(r'R\.\s*U\.\s*T\.?\s*:?\s*' + RUT_TEXTO, re.IGNORECASE)
+DTE_RUT_RECEPTOR_RE = re.compile(r'\bRUT\s*:?\s*' + RUT_TEXTO, re.IGNORECASE)
+DTE_RECEPTOR_RE = re.compile(r'\bRECEPTOR\b', re.IGNORECASE)
+DTE_TOTAL_RE = re.compile(r'\bTOTAL\s*\$\s*:?\s*(\d{1,3}(?:\.\d{3})+|\d+)', re.IGNORECASE)
+
+
+def leer_dte(texto):
+    """Datos de la boleta que mostró el portal, desde el texto de su PDF:
+    {'folio': int (0 en la vista previa) o None, 'exenta': bool, 'fecha': date o None,
+     'rut_emisor': '11111111-1' o '', 'rut_receptor': '22222222-2' o '', 'total': int o None}."""
+    texto = texto or ''
+    datos = {'folio': None, 'exenta': False, 'fecha': None, 'rut_emisor': '',
+             'rut_receptor': '', 'total': None}
+    documento = DTE_DOCUMENTO_RE.search(texto)
+    if documento:
+        datos['folio'] = int(documento.group(2))
+        datos['exenta'] = bool(documento.group(1))
+    emisor = DTE_RUT_EMISOR_RE.search(texto)
+    if emisor:
+        datos['rut_emisor'] = formato_rut(emisor.group(1))
+    # La fecha de emisión va debajo del folio ("Domingo  20 de Diciembre del 2026").
+    for hallada in DTE_FECHA_RE.finditer(texto, documento.end() if documento else 0):
+        mes = MESES.get(hallada.group(2).lower())
+        if not mes:
+            continue
+        try:
+            datos['fecha'] = date(int(hallada.group(3)), mes, int(hallada.group(1)))
+        except ValueError:
+            continue
+        break
+    receptor = DTE_RECEPTOR_RE.search(texto)
+    if receptor:
+        rut = DTE_RUT_RECEPTOR_RE.search(texto, receptor.end())
+        if rut:
+            datos['rut_receptor'] = formato_rut(rut.group(1))
+    totales = DTE_TOTAL_RE.findall(texto)
+    if totales:
+        datos['total'] = int(totales[-1].replace('.', ''))
+    return datos
