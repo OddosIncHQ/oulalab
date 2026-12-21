@@ -91,6 +91,12 @@ el folio leído (o el siguiente al último publicado) para registrarlo a mano, y
 adjunta igual si dice ese folio. Si la ventana del portal muestra una boleta que ya está
 publicada en Odoo sin su PDF (por ejemplo, abierta desde Reportes), el panel se lo adjunta.
 
+El PDF del portal usa fuentes Type0 (Identity-H) con un mapa /ToUnicode. Si la librería de PDF
+de Odoo no encuentra la boleta en su texto (PyPDF2 1.26, en Python 3.10, lo devuelve vacío),
+Odoo usa su lector propio (`models/pdf_texto.py`), que arma el texto con esos mapas. Con la
+vista previa ("N° 0") en la ventana, el panel pide `asistente_probar_pdf`, que solo dice qué
+leyó Odoo (sin registrar nada), y avisa antes de emitir si no puede leerla.
+
 Antes de llenar, Odoo revisa que la boleta siga lista y con los mismos datos; el panel compara
 el total del formulario con Odoo, y Odoo rechaza un folio que ya esté en otra boleta. En
 **Contabilidad › Clientes › Robot de boletas MP** se elige el modo (Asistido / Pausado y, para el

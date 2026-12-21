@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OulaLab · Asistente de boletas MP
 // @namespace    https://github.com/OddosIncHQ/oulalab
-// @version      1.1.1
+// @version      1.1.2
 // @description  Llena el formulario del portal de boletas de Mercado Pago con las boletas aprobadas en Odoo. Tú presionas Emitir; el folio y la boleta en PDF vuelven a Odoo.
 // @match        https://gestion-boletas-mercadopago.qpos.cl/*
 // @run-at       document-idle
@@ -39,7 +39,7 @@
   if (document.documentElement.dataset.oulalabAsistente) return;
   document.documentElement.dataset.oulalabAsistente = '1';
 
-  const VERSION = '1.1.1';
+  const VERSION = '1.1.2';
   const MODELO = 'oulalab.boleta.robot';
   const CLAVE_ESTADO = 'oulalab_asistente';
   const CLAVE_DIAGNOSTICO = 'oulalab_asistente_diagnostico';
@@ -850,6 +850,13 @@
   // el PDF va en viewer.html?file=…).
   function urlDocumento(el) {
     let url = (el.getAttribute(el.tagName === 'OBJECT' ? 'data' : 'src') || '').trim();
+    if (el.tagName === 'IFRAME') {
+      // Si el portal cambia la página del iframe sin tocar su atributo src, vale la dirección real.
+      try {
+        const real = el.contentWindow && el.contentWindow.location.href;
+        if (real && !/^about:/i.test(real) && real !== url) url = real;
+      } catch { /* otro origen: vale el atributo */ }
+    }
     const visor = /viewer/i.test(url) && url.match(/[?&]file=([^&#]+)/);
     if (visor) {
       try {
@@ -915,6 +922,29 @@
     }
     if (!datos.startsWith('JVBER')) throw new Error('la ventana no muestra un PDF');
     return { nombre: 'boleta_portal.pdf', mimetype: 'application/pdf', datos };
+  }
+
+  const tipoUrl = (url) => (/^(data|blob):/i.test(url) ? url.split(':')[0].toLowerCase()
+    : /^https?:/i.test(url) ? 'http' : url ? 'relativa' : 'ninguna');
+
+  // Diagnóstico de la ventana para Odoo (Robot de boletas MP): cómo está armada, qué tomó el
+  // panel y qué leyó Odoo, sin datos de clientes. Automático una vez por boleta si la lectura falla.
+  async function enviarDiagnosticoVentana(motivo, automatico = true) {
+    const a = estado.leer();
+    if (automatico && a) {
+      if (a.diagVentana) return;
+      a.diagVentana = true;
+      estado.guardar(a);
+    }
+    const datos = {
+      asistente: VERSION, navegador: navigator.userAgent, ruta: location.pathname, motivo,
+      paso: (a && a.paso) || '', duda: (a && a.dudaDTE) || '', prueba: (a && a.prueba) || null,
+      lectura: (a && a.lecturaDTE) || null, ventanas: volcarVentanas(),
+    };
+    await odoo('robot_reconocimiento', {
+      archivos: [{ nombre: 'ventana_dte.json', mimetype: 'application/json', datos: base64Utf8(JSON.stringify(datos, null, 1)) }],
+      mensaje: `Diagnóstico ${automatico ? 'automático ' : ''}de la ventana de la boleta (asistente de boletas ${VERSION}): ${motivo}`,
+    });
   }
 
   // Cómo está armada la ventana (etiquetas, tipo y largo del contenido; sin datos de clientes).
@@ -1206,8 +1236,13 @@
         break;
       case 'lleno':
         partes.push(`<div class="ok">Formulario listo. El total calza con Odoo.</div>
-          <p>Revisa, presiona <b>Previsualizar Documento</b> y luego <b>Emitir</b> en el portal. El folio se lee solo.</p>
-          <div class="fila"><button data-accion="reintentar">Volver a llenar</button>
+          <p>Revisa, presiona <b>Previsualizar Documento</b> y luego <b>Emitir</b> en el portal. El folio se lee solo.</p>`);
+        if (a.prueba && a.pruebaOk) {
+          partes.push('<p class="gris">✓ Odoo pudo leer la vista previa: al emitir, el folio y el PDF se registran solos.</p>');
+        } else if (a.prueba) {
+          partes.push(`<div class="aviso">No pude leer la vista previa de la ventana: ${h(a.prueba.motivo || a.prueba.error || 'sin detalle')}. Puedes emitir igual y registrar el folio a mano. Ya mandé el diagnóstico a Odoo.</div>`);
+        }
+        partes.push(`<div class="fila"><button data-accion="reintentar">Volver a llenar</button>
           <button data-accion="soltar">No la voy a emitir</button></div>`);
         break;
       case 'emitiendo':
@@ -1217,7 +1252,8 @@
           partes.push(`<div class="aviso">${h(a.dudaDTE)} Revisa el N° de la boleta en la ventana y regístralo abajo.</div>
             <div class="fila"><button class="enlace" data-accion="diagnostico_ventana">Enviar diagnóstico de la ventana</button></div>`);
         } else if (a.avisoTarde) {
-          partes.push('<div class="aviso">No veo la boleta emitida. Búscala en Reportes y registra el folio a mano.</div>');
+          partes.push(`<div class="aviso">No veo la boleta emitida. Búscala en Reportes y registra el folio a mano.</div>
+            <div class="fila"><button class="enlace" data-accion="diagnostico_ventana">Enviar diagnóstico de la ventana</button></div>`);
         }
         partes.push('<div class="fila"><button data-accion="soltar">No la emití</button></div>');
         break;
@@ -1395,6 +1431,7 @@
         if (vigia) vigia.detener();
         return;
       }
+      if (a.paso === 'lleno') probarVistaPrevia().catch(() => {});
       if (a.paso === 'emitiendo') {
         revisarDTE().catch(() => {});
         if (a.leyendo) return;
@@ -1444,10 +1481,41 @@
     a.sugerido = '';
     a.leyendo = false;
     a.sinBoleta = false;
+    a.diagVentana = false;
     estado.guardar(a);
     pintar();
     vigilarFolio();
   }, true);
+
+  // Con la vista previa en la ventana ("N° 0"), Odoo prueba que puede leerla: no registra nada.
+  // Si no puede, se avisa antes de emitir y se manda el diagnóstico de la ventana.
+  let probandoDTE = false;
+  async function probarVistaPrevia() {
+    let a = estado.leer();
+    if (probandoDTE || !a || a.paso !== 'lleno') return;
+    const doc = documentoDTE();
+    if (!doc || !doc.url || doc.firma === a.firmaProbada) return;
+    probandoDTE = true;
+    a.firmaProbada = doc.firma;
+    estado.guardar(a);
+    const prueba = { tipo: tipoUrl(doc.url), kb: 0, error: '', motivo: '', odoo: null };
+    try {
+      const archivo = await archivoDe(doc);
+      prueba.kb = Math.round((archivo.datos.length * 3) / 4 / 1024);
+      prueba.odoo = await odoo('asistente_probar_pdf', { archivo });
+      prueba.motivo = prueba.odoo.motivo || '';
+    } catch (e) {
+      prueba.error = (e && e.message) || String(e);
+    }
+    probandoDTE = false;
+    a = estado.leer();
+    if (!a || a.paso !== 'lleno' || a.firmaProbada !== doc.firma) return;
+    a.prueba = prueba;
+    a.pruebaOk = Boolean(prueba.odoo && prueba.odoo.ok);
+    estado.guardar(a);
+    pintar();
+    if (!a.pruebaOk) await enviarDiagnosticoVentana(`la vista previa no se pudo leer (${prueba.motivo || prueba.error})`).catch(() => {});
+  }
 
   // Después de Emitir: la boleta de la ventana va a Odoo, que la registra sola si calza.
   let leyendoDTE = false;
@@ -1460,6 +1528,7 @@
       // forma): Odoo dice el folio que sigue, para registrarla a mano y mandar el diagnóstico.
       const abierta = ventanasDTE().some(esVisible);
       if (abierta && !a.dudaDTE && !a.sinBoleta && Date.now() - (a.desde || 0) > 8000) {
+        a.lecturaDTE = { tipo: 'ninguna', error: 'la ventana está abierta y no tiene un PDF reconocible' };
         a.sinBoleta = true;
         estado.guardar(a);
         leyendoDTE = true;
@@ -1474,6 +1543,7 @@
         a.sugerido = (r && r.sugerido) || '';
         estado.guardar(a);
         pintar();
+        await enviarDiagnosticoVentana(a.dudaDTE).catch(() => {});
       }
       return;
     }
@@ -1517,9 +1587,11 @@
       a.dudaDTE = error ? `No pude leer la boleta de la ventana: ${error}.`
         : (r && r.motivo) || 'No pude leer la boleta de la ventana.';
       a.sugerido = (r && r.sugerido) || a.sugerido || '';
+      a.lecturaDTE = { tipo: doc.url ? tipoUrl(doc.url) : 'texto', pdf: Boolean(archivo), error, motivo: (r && r.motivo) || '' };
     }
     estado.guardar(a);
     pintar();
+    if (a.paso === 'emitiendo' && a.dudaDTE) await enviarDiagnosticoVentana(a.dudaDTE).catch(() => {});
   }
 
   // Sin boleta en curso: si la ventana muestra una boleta ya publicada en Odoo sin su PDF (por
@@ -1727,14 +1799,7 @@
     diagnostico_ventana: async () => {
       if (!window.confirm('Se envía a Odoo cómo está armada la ventana de la boleta (etiquetas y tipo de contenido, sin datos de clientes). ¿Seguir?')) return;
       const a = estado.leer();
-      const datos = {
-        asistente: VERSION, navegador: navigator.userAgent, ruta: location.pathname,
-        duda: (a && a.dudaDTE) || '', ventanas: volcarVentanas(),
-      };
-      await odoo('robot_reconocimiento', {
-        archivos: [{ nombre: 'ventana_dte_ipad.json', mimetype: 'application/json', datos: base64Utf8(JSON.stringify(datos, null, 1)) }],
-        mensaje: `Diagnóstico de la ventana de la boleta (asistente de boletas ${VERSION}). ${datos.duda}`,
-      });
+      await enviarDiagnosticoVentana((a && (a.dudaDTE || (a.prueba && a.prueba.motivo))) || 'enviado a mano', false);
       ui.aviso = 'Diagnóstico de la ventana enviado a Odoo (Robot de boletas MP).';
       pintar();
     },
