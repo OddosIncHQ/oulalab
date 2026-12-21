@@ -107,10 +107,12 @@ jobs:
         run: python scripts/export_sii_rcv.py
 
       # BUK no tiene API en el plan de OulaLab: un robot entra con un usuario de BUK y baja la
-      # Centralización Contable del mes cerrado (solo si Odoo todavía no la tiene). Queda en
-      # buk_privado/, fuera de los artefactos (el repo es público), y la carga en borrador el
-      # paso de Odoo. Si BUK pide código, captcha o Google, se detiene y deja el diagnóstico en
-      # Odoo, nunca en GitHub. Sin los secretos BUK_* no hace nada.
+      # Centralización Contable del mes cerrado (solo si Odoo todavía no la tiene y si el
+      # proceso de OulaLab del mes está Pagado): Remuneraciones → Procesos → mes → Contabilidad
+      # (regenera si no dice Actualizado) → Descargar. Del ZIP de todas las empresas se queda
+      # con la de OulaLab. Queda en buk_privado/, fuera de los artefactos (el repo es público),
+      # y la carga en borrador el paso de Odoo. Si BUK pide código, captcha o Google, se detiene
+      # y deja el diagnóstico en Odoo, nunca en GitHub. Sin los secretos BUK_* no hace nada.
       - name: Bajar Centralización Contable de BUK (robot)
         if: env.MODO == 'completa'
         continue-on-error: true
@@ -118,7 +120,7 @@ jobs:
           BUK_URL: ${{ secrets.BUK_URL }}
           BUK_USUARIO: ${{ secrets.BUK_USUARIO }}
           BUK_CLAVE: ${{ secrets.BUK_CLAVE }}
-          BUK_PASOS: ${{ vars.BUK_PASOS }}
+          BUK_RUT_EMPRESA: ${{ secrets.SII_RUT_EMPRESA }}
           BUK_MES: ${{ inputs.buk_mes }}
           BUK_FORZAR: ${{ inputs.buk_forzar }}
           ODOO_URL: ${{ secrets.ODOO_URL }}

@@ -2,15 +2,19 @@
 """Robot de BUK: baja la Centralización Contable del mes cerrado para la Carga Diaria Contable.
 
 El plan de BUK de OulaLab no trae API, así que este robot entra a BUK con un usuario propio
-(secretos BUK_URL, BUK_USUARIO y BUK_CLAVE) y baja el Excel de la centralización.
+(secretos BUK_URL, BUK_USUARIO y BUK_CLAVE) y hace lo mismo que se hace a mano:
+cierra los avisos, va a Remuneraciones → Procesos, abre el mes, revisa que el proceso de OulaLab
+esté Pagado y, en Proceso general → Contabilidad, regenera si no dice «Actualizado» y descarga.
+BUK baja un ZIP con la contabilidad de todas las empresas: el robot se queda solo con la de
+OulaLab (por el RUT de la compañía en Odoo) y del mes pedido.
 
 Reglas:
 - Primero pregunta a Odoo si el mes ya está cargado en el diario de Remuneraciones. Si está,
   no entra a BUK.
 - Si BUK pide un código de verificación o un captcha, o el usuario entra con Google o
   Microsoft, se detiene y lo avisa. No intenta saltarlos.
-- Solo hace clic en enlaces y botones de navegación o descarga. Nunca en los que procesan,
-  cierran, envían, aprueban o borran algo.
+- Solo cierra avisos, navega, regenera la contabilidad del mes y la descarga. Nunca hace clic
+  en lo que procesa, cierra periodos, envía, aprueba, crea o borra algo.
 - El Excel queda en buk_privado/, fuera de los artefactos (el repo es público), y lo carga
   scripts/import_to_odoo.py en borrador. Nunca imprime datos del archivo ni de la página.
 - Si algo falla, la estructura de la página y una captura van al chatter del diario de
@@ -20,22 +24,29 @@ Variables:
   BUK_URL, BUK_USUARIO, BUK_CLAVE   secretos; sin ellos no hace nada.
   BUK_MES      'AAAA-MM' para bajar otro mes (por defecto, el mes anterior en Chile).
   BUK_FORZAR   '1' para bajar aunque el mes ya esté en Odoo (prueba: Odoo no lo duplica).
-  BUK_PASOS    clics para llegar a la descarga, separados por '>'; '{mes}' es el mes.
-               Ejemplo: 'Remuneraciones > Panel de Control > {mes} > Contabilidad'.
+  BUK_RUTA_PROCESOS  ruta de Remuneraciones → Procesos (por defecto /cl/variables).
+  BUK_PROCESO  nombre del proceso de la empresa en la lista del mes (por defecto 'oulalab');
+               si no está Pagado, el robot espera al día siguiente.
+  BUK_RUT_EMPRESA  RUT de la empresa si Odoo no responde (el de la compañía en Odoo manda).
   ODOO_URL, ODOO_DB, ODOO_LOGIN, ODOO_API_KEY, ODOO_UID   para la revisión y el diagnóstico.
 """
 import base64
 import calendar
 import datetime
+import io
 import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import sys
+import tempfile
 import time
 import unicodedata
 import xmlrpc.client
+import zipfile
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 BUK_URL = os.environ.get("BUK_URL", "").strip().rstrip("/")
@@ -43,7 +54,9 @@ BUK_USUARIO = os.environ.get("BUK_USUARIO", "").strip()
 BUK_CLAVE = os.environ.get("BUK_CLAVE", "")
 BUK_MES = os.environ.get("BUK_MES", "").strip()
 BUK_FORZAR = os.environ.get("BUK_FORZAR", "").strip().lower() in ("1", "true", "si", "sí", "yes")
-BUK_PASOS = os.environ.get("BUK_PASOS", "").strip()
+BUK_RUTA = "/" + os.environ.get("BUK_RUTA_PROCESOS", "/cl/variables").strip().strip("/")
+BUK_PROCESO = os.environ.get("BUK_PROCESO", "").strip() or "oulalab"
+BUK_RUT_EMPRESA = os.environ.get("BUK_RUT_EMPRESA", "").strip()
 OUT_DIR = pathlib.Path(os.environ.get("BUK_DIR", "buk_privado"))
 CHROME = os.environ.get("BUK_CHROME", "").strip()  # solo para pruebas locales
 
@@ -56,14 +69,10 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 # Clics que el robot nunca hace, aunque el texto calce con un paso.
 PROHIBIDOS = re.compile(
-    r"\b(cerrar|reabrir|procesar|reprocesar|enviar|eliminar|borrar|aprobar|rechazar|pagar|"
-    r"firmar|anular|confirmar|publicar|guardar|desactivar|finiquit\w*|recalcular|importar|"
-    r"subir)\b")
-# Sin BUK_PASOS: textos que llevan a la centralización (navegación o descarga).
-NAVEGACION = ("panel de control", "remuneraciones", "procesos", "archivos", "reportes",
-              "descargas")
-DESCARGA = ("centralizacion contable", "archivo de contabilidad", "contabilidad",
-            "centralizacion", "descargar excel", "excel")
+    r"\b(cerrar|reabrir|abrir nuevo|procesar|reprocesar|enviar|eliminar|borrar|aprobar|"
+    r"rechazar|pagar|firmar|anular|confirmar|publicar|guardar|desactivar|finiquit\w*|"
+    r"recalcular|importar|subir|crear|analizar)\b")
+MAX_DESCARGA = 200 * 1024 * 1024  # bytes descomprimidos que se aceptan del ZIP de BUK
 
 sys.stdout.reconfigure(line_buffering=True)
 
@@ -133,6 +142,7 @@ class Odoo:
         self.uid_respaldo = os.environ.get("ODOO_UID", "").strip()
         self.uid = None
         self.diario = None
+        self.rut_empresa = ""
 
     def conectar(self):
         if not all((self.url, self.db, self.login, self.key)):
@@ -179,7 +189,9 @@ class Odoo:
         try:
             usuario = self.call("res.users", "read", [self.uid], fields=["company_id"])
             compania = usuario[0]["company_id"][0]
-            datos = self.call("res.company", "read", [compania], fields=["buk_salary_journal_id"])
+            datos = self.call("res.company", "read", [compania],
+                              fields=["buk_salary_journal_id", "vat"])
+            self.rut_empresa = nucleo_rut(datos[0].get("vat"))
             diario = datos[0].get("buk_salary_journal_id")
             if not diario:
                 log("La compañía no tiene Diario de Remuneraciones (BUK) configurado.")
@@ -222,27 +234,109 @@ class Odoo:
 # --------------------------------------------------------------------------- #
 # Excel
 # --------------------------------------------------------------------------- #
-def revisar_excel(ruta, anio, mes):
-    """(True, '') si es la Centralización Contable de ese mes; si no, (False, motivo)."""
+def nucleo_rut(texto):
+    """'78.107.873-5' -> '781078735' (sin puntos ni guion, K mayúscula, sin ceros adelante)."""
+    return re.sub(r"[^0-9K]", "", str(texto or "").upper()).lstrip("0")
+
+
+def leer_hoja(filas):
+    """Lo que dicen las primeras filas de una hoja: la fila de encabezados de la
+    Centralización Contable (None si no la tiene), los meses de 'Periodo:' y el RUT de
+    'Empresa: Nombre (RUT)'."""
+    info = {"encabezado": None, "periodos": set(), "rut": ""}
+    for i, fila in enumerate(filas[:25]):
+        celdas = [str(v).strip() for v in fila if v not in (None, "")]
+        if all(h in [c.upper() for c in celdas] for h in ENCABEZADOS):
+            info["encabezado"] = i
+            break
+        for celda in celdas:
+            base = normal(celda)
+            if base.startswith("periodo"):
+                info["periodos"] |= periodos_en_texto(celda)
+            elif base.startswith("empresa"):
+                match = re.search(r"\(([^)]*)\)\s*$", celda)
+                if match:
+                    info["rut"] = nucleo_rut(match.group(1))
+    return info
+
+
+def hojas_de(datos, nombre):
+    """[(libro, hoja, filas)] del Excel bajado o de cada Excel del ZIP bajado."""
+    import openpyxl
+
     try:
-        import openpyxl
-        libro = openpyxl.load_workbook(ruta, read_only=True, data_only=True)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"no es un Excel legible ({type(exc).__name__})"
-    try:
-        periodos = set()
-        for fila in libro.active.iter_rows(min_row=1, max_row=25, values_only=True):
-            celdas = [str(v).strip() for v in fila if v not in (None, "")]
-            if all(h in [c.upper() for c in celdas] for h in ENCABEZADOS):
-                if periodos and (anio, mes) not in periodos:
-                    return False, "es la centralización de otro mes"
-                return True, ""
-            for celda in celdas:
-                if normal(celda).startswith("periodo"):
-                    periodos |= periodos_en_texto(celda)
-        return False, "no tiene los encabezados de la Centralización Contable"
-    finally:
-        libro.close()
+        contenedor = zipfile.ZipFile(io.BytesIO(datos))
+    except zipfile.BadZipFile:
+        raise Detenido("lo que bajó BUK no es un ZIP ni un Excel") from None
+    with contenedor:
+        nombres = contenedor.namelist()
+        if "xl/workbook.xml" in nombres:  # el Excel mismo (un .xlsx también es un ZIP)
+            libros = [(nombre, datos)]
+        else:
+            libros, total = [], 0
+            for miembro in contenedor.infolist():
+                if not miembro.filename.lower().endswith((".xlsx", ".xlsm")):
+                    continue
+                total += miembro.file_size
+                if total > MAX_DESCARGA:
+                    raise Detenido("el ZIP de BUK es demasiado grande")
+                libros.append((pathlib.PurePosixPath(miembro.filename).name,
+                               contenedor.read(miembro)))
+    hojas = []
+    for libro, contenido in libros:
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(contenido), read_only=True, data_only=True)
+        except Exception:  # noqa: BLE001
+            continue
+        try:
+            for ws in wb.worksheets:
+                hojas.append((libro, ws.title, [tuple(f) for f in ws.iter_rows(values_only=True)]))
+        finally:
+            wb.close()
+    return hojas
+
+
+def extraer_centralizacion(datos, nombre, anio, mes, rut):
+    """Filas de la Centralización Contable de la empresa `rut` para ese mes, sacadas del ZIP
+    (o del Excel) que bajó BUK. Lanza Detenido si no está, sin datos de la planilla."""
+    hojas = hojas_de(datos, nombre)
+    if not hojas:
+        raise Detenido("la descarga de BUK no trae planillas Excel")
+    centralizaciones = [(filas, leer_hoja(filas)) for _, _, filas in hojas]
+    centralizaciones = [(f, i) for f, i in centralizaciones if i["encabezado"] is not None]
+    if not centralizaciones:
+        raise Detenido("la descarga de BUK no trae la Centralización Contable")
+    del_mes = [(f, i) for f, i in centralizaciones if not i["periodos"] or (anio, mes) in i["periodos"]]
+    if not del_mes:
+        raise Detenido("la descarga de BUK es de otro mes")
+    if rut:
+        propias = [(f, i) for f, i in del_mes if i["rut"] == rut]
+    elif len(del_mes) == 1:
+        propias = del_mes
+    else:
+        raise Detenido("la descarga trae varias empresas y no sé el RUT de OulaLab "
+                       "(falta el RUT en la compañía de Odoo)")
+    if not propias:
+        raise Detenido(f"la descarga trae {len(del_mes)} empresa(s) y ninguna con el RUT de la "
+                       "compañía de Odoo")
+    if len(propias) > 1:
+        raise Detenido("la descarga trae más de una planilla de la empresa para ese mes")
+    return propias[0][0]
+
+
+def guardar_filas(filas, anio, mes):
+    """Deja en buk_privado/ un Excel solo con la planilla de la empresa."""
+    import openpyxl
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    libro = openpyxl.Workbook()
+    hoja = libro.active
+    hoja.title = "Centralizacion Contable"
+    for fila in filas:
+        hoja.append(list(fila))
+    ruta = OUT_DIR / f"Centralizacion_Contable_BUK_{anio}-{mes:02d}.xlsx"
+    libro.save(ruta)
+    return ruta
 
 
 # --------------------------------------------------------------------------- #
@@ -316,27 +410,6 @@ def clic(page, elemento):
         page.wait_for_load_state("networkidle", timeout=20000)
     except Exception:  # noqa: BLE001
         pass
-
-
-def elegir_mes_en_selects(page, anio, mes):
-    """Si la página tiene un selector con el mes, lo elige. True si cambió algo."""
-    variantes = textos_mes(anio, mes)
-    for select in page.locator("select:visible").all()[:10]:
-        try:
-            opciones = select.locator("option").all_inner_texts()
-        except Exception:  # noqa: BLE001
-            continue
-        for texto in opciones:
-            if normal(texto) in variantes or periodos_en_texto(texto) == {(anio, mes)}:
-                select.select_option(label=texto)
-                page.wait_for_timeout(1000)  # el cambio puede recargar la página
-                try:
-                    page.wait_for_load_state("networkidle", timeout=20000)
-                except Exception:  # noqa: BLE001
-                    pass
-                log("Mes elegido en el selector de periodo.")
-                return True
-    return False
 
 
 def estructura(page, motivo=""):
@@ -520,53 +593,230 @@ def esperar_descarga(page, descargas, segundos):
     return descargas[0] if descargas else None
 
 
-def guardar(descarga, anio, mes):
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    ruta = OUT_DIR / f"Centralizacion_Contable_BUK_{anio}-{mes:02d}.xlsx"
-    descarga.save_as(str(ruta))
-    return ruta
+# --------------------------------------------------------------------------- #
+# El camino de BUK: avisos, Procesos, mes, proceso Pagado, Contabilidad
+# --------------------------------------------------------------------------- #
+JS_NORMAL = """const norm = (t) => String(t || '').normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '')
+                 .replace(/\\s+/g, ' ').trim().toLowerCase();
+const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+                      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden'; };"""
+
+JS_CERRAR_AVISOS = "() => {" + JS_NORMAL + """
+  const dialogos = [...document.querySelectorAll(
+      '[role=dialog], [role=alertdialog], .modal, .swal2-popup, .ReactModal__Content')].filter(vis);
+  for (const d of dialogos) {
+    const cerrar = [...d.querySelectorAll('button, a, [role=button], span, i')].find((b) => vis(b) && (
+        b.matches('.close, .btn-close, [data-dismiss=modal], [data-bs-dismiss=modal]')
+        || /^(close|cerrar)$/.test(norm(b.getAttribute('aria-label')))
+        || /^[×✕✖x]$/.test(norm(b.textContent))));
+    if (cerrar) { cerrar.click(); return true; }
+  }
+  return false;
+}"""
+
+JS_PERIODO = "(variantes) => {" + JS_NORMAL + """
+  for (const a of document.querySelectorAll('table a[href]')) {
+    if (variantes.includes(norm(a.textContent))) return a.getAttribute('href');
+  }
+  return '';
+}"""
+
+JS_PROCESO = "(nombre) => {" + JS_NORMAL + """
+  for (const tabla of document.querySelectorAll('table')) {
+    const cab = tabla.querySelector('thead tr') || tabla.querySelector('tr');
+    if (!cab) continue;
+    const titulos = [...cab.children].map((c) => norm(c.innerText));
+    const iNombre = titulos.findIndex((t) => t.startsWith('nombre'));
+    const iEstado = titulos.findIndex((t) => t.startsWith('estado'));
+    if (iNombre < 0 || iEstado < 0) continue;
+    for (const fila of tabla.querySelectorAll('tbody tr')) {
+      const celdas = [...fila.children].map((c) => norm(c.innerText));
+      if ((celdas[iNombre] || '').includes(nombre)) return {hallado: true, estado: celdas[iEstado] || ''};
+    }
+  }
+  return {hallado: false, estado: ''};
+}"""
+
+# Tarjeta 'Contabilidad' de Proceso general: marca su botón de menú (⋮) y devuelve el estado
+# que muestra debajo del título ('actualizado', 'no generado', ...).
+JS_TARJETA = "(titulo) => {" + JS_NORMAL + """
+  document.querySelectorAll('[data-buk-robot]').forEach((e) => e.removeAttribute('data-buk-robot'));
+  const titulos = [...document.querySelectorAll('body *')].filter((el) =>
+      el.children.length === 0 && !el.closest('table') && norm(el.textContent) === titulo && vis(el));
+  for (const t of titulos) {
+    let tarjeta = t.parentElement;
+    for (let i = 0; i < 6 && tarjeta; i += 1, tarjeta = tarjeta.parentElement) {
+      const texto = norm(tarjeta.innerText);
+      if (texto.length > 120) break;
+      const botones = [...tarjeta.querySelectorAll(
+          'button, a, [role=button], [data-toggle], [data-bs-toggle], .dropdown-toggle')]
+        .filter((b) => vis(b) && !b.contains(t));
+      if (botones.length) {
+        botones[botones.length - 1].setAttribute('data-buk-robot', 'menu');
+        return {hallada: true, estado: norm(tarjeta.innerText.replace(t.textContent, ''))};
+      }
+    }
+  }
+  return {hallada: false, estado: ''};
+}"""
+
+JS_OPCION = "(texto) => {" + JS_NORMAL + """
+  const opciones = [...document.querySelectorAll(
+      'a, button, li, [role=menuitem], [role=option], span, div')]
+    .filter((el) => vis(el) && !el.closest('table') && norm(el.innerText) === texto);
+  opciones.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
+  if (!opciones.length) return false;
+  opciones[0].setAttribute('data-buk-robot', 'opcion');
+  return true;
+}"""
+
+# Botón de confirmación de un aviso que BUK abra después de 'Regenerar'.
+JS_CONFIRMAR = "() => {" + JS_NORMAL + """
+  const dialogos = [...document.querySelectorAll(
+      '[role=dialog], [role=alertdialog], .modal, .swal2-popup')].filter(vis);
+  for (const d of dialogos) {
+    const b = [...d.querySelectorAll('button, a, [role=button]')].find((x) => vis(x)
+        && /^(regenerar|aceptar|si|si, regenerar|confirmar|continuar|ok)$/.test(norm(x.textContent)));
+    if (b) { b.click(); return true; }
+  }
+  return false;
+}"""
 
 
-def seguir_pasos(page, descargas, anio, mes):
-    """Hace los clics de BUK_PASOS; el último debería bajar el archivo."""
-    pasos = [p.strip() for p in BUK_PASOS.split(">") if p.strip()]
-    for i, paso in enumerate(pasos, 1):
-        if "{mes}" in paso:
-            if elegir_mes_en_selects(page, anio, mes):
-                continue
-            patrones = [normal(paso.replace("{mes}", t)) for t in textos_mes(anio, mes)]
-        else:
-            patrones = [normal(paso)]
-        elemento = buscar(page, patrones)
-        if not elemento:
-            raise Detenido(f"no encontré «{paso}» (paso {i} de {len(pasos)})")
-        log(f"Paso {i}/{len(pasos)}: «{paso}».")
-        clic(page, elemento)
-        if esperar_descarga(page, descargas, 3 if i < len(pasos) else 60):
-            return
-    raise Detenido("hice todos los pasos y BUK no bajó ningún archivo")
+def esperar_red(page):
+    try:
+        page.wait_for_load_state("networkidle", timeout=20000)
+    except Exception:  # noqa: BLE001
+        pass
 
 
-def buscar_sin_pasos(page, descargas, anio, mes):
-    """Sin BUK_PASOS: navega por textos conocidos hasta una descarga de la centralización."""
-    visitados = set()
+def cerrar_avisos(page):
+    """Cierra con su × los avisos que tapan la página (p. ej. 'Aviso de Facturación')."""
     for _ in range(4):
-        elegir_mes_en_selects(page, anio, mes)
-        elemento = buscar(page, DESCARGA, segundos=4)
-        if elemento and elemento["texto"] not in visitados:
-            visitados.add(elemento["texto"])
-            log(f"Probando «{elemento['texto'][:40]}».")
-            clic(page, elemento)
-            if esperar_descarga(page, descargas, 20):
+        try:
+            cerro = page.evaluate(JS_CERRAR_AVISOS)
+        except Exception:  # noqa: BLE001
+            return
+        if not cerro:
+            return
+        log("Cerré un aviso de BUK.")
+        page.wait_for_timeout(800)
+
+
+def ir(page, url):
+    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    esperar_red(page)
+    cerrar_avisos(page)
+
+
+def sondear(page, funcion, segundos):
+    """Repite funcion() hasta que devuelva algo verdadero o pasen `segundos`."""
+    limite = time.monotonic() + segundos
+    while True:
+        try:
+            valor = funcion()
+        except Exception:  # noqa: BLE001  (la página puede estar navegando)
+            valor = None
+        if valor or time.monotonic() >= limite:
+            return valor
+        page.wait_for_timeout(500)
+
+
+def abrir_periodo(page, anio, mes):
+    """Remuneraciones → Procesos → el mes, en la pestaña Procesos."""
+    ir(page, BUK_URL + BUK_RUTA)
+    variantes = textos_mes(anio, mes)
+    href = sondear(page, lambda: page.evaluate(JS_PERIODO, variantes), 15)
+    if not href:
+        # Si la ruta directa cambió, por el menú como se hace a mano.
+        for texto in ("remuneraciones", "procesos"):
+            elemento = buscar(page, (texto,), segundos=8)
+            if elemento:
+                clic(page, elemento)
+                cerrar_avisos(page)
+        href = sondear(page, lambda: page.evaluate(JS_PERIODO, variantes), 15)
+    if not href:
+        raise Detenido(f"no encontré {MESES[mes - 1]} {anio} en Remuneraciones → Procesos")
+    partes = urlsplit(urljoin(page.url, href))
+    consulta = dict(parse_qsl(partes.query))
+    consulta["active_tab"] = "procesos"
+    ir(page, partes._replace(query=urlencode(consulta)).geturl())
+    log(f"Abrí los procesos de {MESES[mes - 1]} {anio}.")
+
+
+def estado_proceso(page):
+    """Estado del proceso de la empresa en la lista del mes ('pagado', 'en revision', ...)."""
+    resultado = sondear(page, lambda: (lambda r: r if r.get("hallado") else None)(
+        page.evaluate(JS_PROCESO, normal(BUK_PROCESO))), 15)
+    if not resultado:
+        raise Detenido(f"no encontré el proceso «{BUK_PROCESO}» en la lista de procesos del mes")
+    return resultado["estado"]
+
+
+def tarjeta_contabilidad(page, segundos=15):
+    resultado = sondear(page, lambda: (lambda r: r if r.get("hallada") else None)(
+        page.evaluate(JS_TARJETA, "contabilidad")), segundos)
+    if not resultado:
+        raise Detenido("no encontré la tarjeta Contabilidad en Proceso general")
+    return resultado["estado"]
+
+
+def opcion_menu(page, texto):
+    """Abre el menú ⋮ de la tarjeta Contabilidad y hace clic en la opción."""
+    tarjeta_contabilidad(page)
+    page.locator('[data-buk-robot="menu"]').first.click(timeout=15000)
+    if not sondear(page, lambda: page.evaluate(JS_OPCION, texto), 8):
+        raise Detenido(f"el menú de Contabilidad no muestra «{texto.capitalize()}»")
+    page.locator('[data-buk-robot="opcion"]').first.click(timeout=15000)
+
+
+def regenerar(page):
+    """Regenera la contabilidad del mes y espera a que la tarjeta diga 'Actualizado'."""
+    def responder(dialogo):  # un confirm() del navegador: solo se acepta el de regenerar
+        try:
+            if re.search(r"regener", normal(dialogo.message)):
+                dialogo.accept()
+            else:
+                dialogo.dismiss()
+        except Exception:  # noqa: BLE001
+            pass
+
+    page.on("dialog", responder)
+    try:
+        opcion_menu(page, "regenerar")
+        page.wait_for_timeout(1500)
+        if page.evaluate(JS_CONFIRMAR):
+            log("Confirmé la regeneración.")
+    finally:
+        page.remove_listener("dialog", responder)
+    for _ in range(30):  # hasta 5 minutos
+        page.wait_for_timeout(10000)
+        page.reload(wait_until="domcontentloaded")
+        esperar_red(page)
+        cerrar_avisos(page)
+        try:
+            if tarjeta_contabilidad(page, segundos=5).startswith("actualizado"):
+                log("Contabilidad regenerada.")
                 return
+        except Detenido:
             continue
-        elemento = buscar(page, [n for n in NAVEGACION if n not in visitados], segundos=4)
-        if not elemento:
-            break
-        visitados.add(normal(elemento["texto"]))
-        log(f"Navegando a «{elemento['texto'][:40]}».")
-        clic(page, elemento)
-    raise Detenido("no encontré la descarga de la Centralización Contable (falta BUK_PASOS)")
+    raise Detenido("BUK no terminó de regenerar la contabilidad en 5 minutos")
+
+
+def descargar(page, descargas):
+    """Contabilidad → ⋮ → Descargar. Devuelve (bytes, nombre) del archivo."""
+    descargas.clear()
+    opcion_menu(page, "descargar")
+    descarga = esperar_descarga(page, descargas, 120)
+    if not descarga:
+        raise Detenido("BUK no bajó el archivo de Contabilidad")
+    carpeta = tempfile.mkdtemp(prefix="buk_")
+    try:
+        ruta = pathlib.Path(carpeta) / "descarga"
+        descarga.save_as(str(ruta))
+        return ruta.read_bytes(), descarga.suggested_filename or "descarga"
+    finally:
+        shutil.rmtree(carpeta, ignore_errors=True)
 
 
 def bajar_centralizacion(anio, mes, odoo):
@@ -590,15 +840,23 @@ def bajar_centralizacion(anio, mes, odoo):
         page.set_default_timeout(30000)
         try:
             entrar(page)
-            if BUK_PASOS:
-                seguir_pasos(page, descargas, anio, mes)
+            cerrar_avisos(page)
+            abrir_periodo(page, anio, mes)
+            estado = estado_proceso(page)
+            if not estado.startswith("pagado"):
+                log(f"El proceso «{BUK_PROCESO}» de {MESES[mes - 1]} {anio} está «{estado or 'sin estado'}»:"
+                    " lo bajo cuando esté Pagado.")
+                return False
+            estado = tarjeta_contabilidad(page)
+            if estado.startswith("actualizado"):
+                log("Contabilidad dice «Actualizado».")
             else:
-                buscar_sin_pasos(page, descargas, anio, mes)
-            ruta = guardar(descargas[0], anio, mes)
-            ok, motivo = revisar_excel(ruta, anio, mes)
-            if not ok:
-                ruta.unlink(missing_ok=True)
-                raise Detenido(f"el archivo que bajó BUK {motivo}")
+                log(f"Contabilidad dice «{estado or 'sin estado'}»: la regenero.")
+                regenerar(page)
+            datos, nombre = descargar(page, descargas)
+            rut = odoo.rut_empresa or nucleo_rut(BUK_RUT_EMPRESA)
+            filas = extraer_centralizacion(datos, nombre, anio, mes, rut)
+            guardar_filas(filas, anio, mes)
             log(f"Centralización de {MESES[mes - 1]} {anio} lista para cargar en Odoo.")
             return True
         except Detenido as exc:
