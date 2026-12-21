@@ -68,7 +68,7 @@
   <section id="s_form" hidden>
     <h4>Boleta Electrónica Afecta</h4>
     <div class="card"><h5>General</h5>
-      <div class="row"><div class="col"><label>Medio de Pago</label><select id="medio"><option>Pago Electrónico</option><option>Efectivo</option></select></div></div>
+      <div class="row"><div class="col"><label>Medio de Pago</label><select id="medio"></select></div></div>
     </div>
     <div class="card"><h5>Datos del Emisor</h5>
       <div class="row">
@@ -136,6 +136,12 @@
 </main>
 <script>
   const $ = (id) => document.getElementById(id);
+  // Como el portal real: la lista "Medio de Pago" se muestra vacía y sus opciones llegan después
+  // (dic-2026: el asistente la leyó vacía y no pudo llenar la boleta).
+  setTimeout(() => {
+    for (const [valor, texto] of [['', 'Seleccione Medio de Pago'], ['1', 'Efectivo'], ['2', 'Pago Electrónico'],
+      ['3', 'Transferencia Electrónica'], ['4', 'Cheque'], ['5', 'Otro']]) $('medio').add(new Option(texto, valor));
+  }, 1500);
   const fmt = (n) => Math.round(n).toLocaleString('es-CL').replace(/,/g, '.');
   const num = (s) => Number(String(s).replace(/\./g, '').replace(',', '.')) || 0;
   const iso = (s) => { const m = String(s).match(/(\d{2})\/(\d{2})\/(\d{4})/); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };

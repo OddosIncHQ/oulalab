@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OulaLab · Asistente de boletas MP
 // @namespace    https://github.com/OddosIncHQ/oulalab
-// @version      1.0.0
+// @version      1.0.1
 // @description  Llena el formulario del portal de boletas de Mercado Pago con las boletas aprobadas en Odoo. Tú presionas Emitir; el folio vuelve a Odoo.
 // @match        https://gestion-boletas-mercadopago.qpos.cl/*
 // @run-at       document-idle

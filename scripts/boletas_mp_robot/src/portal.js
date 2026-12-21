@@ -14,6 +14,10 @@ import {
 export class ErrorPortal extends Error {}
 
 export const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
+// Listas que el portal carga después de mostrar el formulario ("Medio de Pago" llega vacía).
+const ESPERA_LISTA_MS = 10 * 1000;
+// "Pago Electrónico": el portal también tiene "Transferencia Electrónica".
+const MEDIO_DE_PAGO = /^pago electr/i;
 
 // ---------------------------------------------------------------------------
 // Ubicar etiquetas y controles
@@ -175,14 +179,24 @@ export async function elegir(page, loc, prueba, nombre) {
   await loc.scrollIntoViewIfNeeded().catch(() => {});
   const tag = await loc.evaluate((el) => el.tagName.toLowerCase());
   if (tag === 'select') {
-    const opciones = await loc.locator('option').evaluateAll(
-      (os) => os.map((o) => ({ valor: o.value, texto: (o.textContent || '').trim() })));
-    const actual = await loc.evaluate((el) => (el.selectedOptions[0] ? el.selectedOptions[0].textContent.trim() : ''));
-    if (actual && cumple(actual)) return actual;
-    const o = opciones.find((x) => cumple(x.texto));
+    // El portal llena algunas listas después de mostrar el formulario: se espera la opción.
+    const fin = Date.now() + ESPERA_LISTA_MS;
+    let opciones = [];
+    let o = null;
+    for (;;) {
+      const actual = await loc.evaluate((el) => (el.selectedOptions[0] ? el.selectedOptions[0].textContent.trim() : ''));
+      if (actual && cumple(actual)) return actual;
+      opciones = await loc.locator('option').evaluateAll(
+        (os) => os.map((x) => ({ valor: x.value, texto: (x.textContent || '').trim() })));
+      o = opciones.find((x) => cumple(x.texto));
+      if (o || Date.now() >= fin) break;
+      await esperar(250);
+    }
     if (!o) {
-      throw new ErrorPortal(`"${nombre}": no hay una opción "${re ? re.source : prueba}" `
-        + `(hay: ${opciones.map((x) => x.texto).filter(Boolean).slice(0, 10).join(' | ')}).`);
+      const hay = opciones.map((x) => x.texto).filter(Boolean);
+      throw new ErrorPortal(hay.length
+        ? `"${nombre}": no hay una opción "${re ? re.source : prueba}" (hay: ${hay.slice(0, 10).join(' | ')}).`
+        : `"${nombre}": la lista sigue vacía después de ${ESPERA_LISTA_MS / 1000} s.`);
     }
     await loc.selectOption(o.valor);
     return o.texto;
@@ -385,7 +399,7 @@ export async function llenar(page, datos, emisor, cfg) {
     await abrirFormulario(page, cfg);
     if (!(await formularioVacio(page))) throw new ErrorPortal('El formulario del portal no quedó vacío para una boleta nueva.');
   }
-  await elegir(page, await campo(page, 'Medio de Pago'), 'Electr', 'Medio de Pago');
+  await elegir(page, await campo(page, 'Medio de Pago'), MEDIO_DE_PAGO, 'Medio de Pago');
   if (emisor.email) await escribir(await campo(page, 'Email', { despuesDe: 'Datos del Emisor' }), emisor.email, 'Email del emisor');
   if (emisor.telefono) await escribir(await campo(page, 'Teléfono', { despuesDe: 'Datos del Emisor' }), emisor.telefono, 'Teléfono del emisor');
   if (emisor.giro) await elegir(page, await campo(page, 'Giro', { despuesDe: 'Datos del Emisor' }), emisor.giro, 'Giro');

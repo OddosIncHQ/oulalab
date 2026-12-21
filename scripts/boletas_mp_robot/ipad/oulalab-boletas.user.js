@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OulaLab · Asistente de boletas MP
 // @namespace    https://github.com/OddosIncHQ/oulalab
-// @version      1.0.0
+// @version      1.0.1
 // @description  Llena el formulario del portal de boletas de Mercado Pago con las boletas aprobadas en Odoo. Tú presionas Emitir; el folio vuelve a Odoo.
 // @match        https://gestion-boletas-mercadopago.qpos.cl/*
 // @run-at       document-idle
@@ -33,11 +33,15 @@
   if (document.documentElement.dataset.oulalabAsistente) return;
   document.documentElement.dataset.oulalabAsistente = '1';
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const MODELO = 'oulalab.boleta.robot';
   const CLAVE_ESTADO = 'oulalab_asistente';
   const CLAVE_DIAGNOSTICO = 'oulalab_asistente_diagnostico';
   const ESPERA_FOLIO_MS = 3 * 60 * 1000;
+  // Listas que el portal carga después de mostrar el formulario ("Medio de Pago" llega vacía).
+  const ESPERA_LISTA_MS = 10 * 1000;
+  // "Pago Electrónico": el portal también tiene "Transferencia Electrónica".
+  const MEDIO_DE_PAGO = /^pago electr/i;
   const ACENTO = '#d81b60';
 
   // -------------------------------------------------------------------------
@@ -354,19 +358,32 @@
   }
 
   // Elige la opción cuyo texto cumple `prueba` (texto o expresión regular), en un <select> o en
-  // una lista desplegable propia del portal.
-  async function elegir(el, prueba, nombre) {
+  // una lista desplegable propia del portal. El portal llena algunas listas después de mostrar el
+  // formulario, así que se espera hasta ESPERA_LISTA_MS a que aparezca la opción. `buscar` vuelve
+  // a ubicar la lista si el portal la reemplaza mientras carga.
+  async function elegir(el, prueba, nombre, buscar = null) {
     const re = prueba instanceof RegExp ? prueba : null;
     const cumple = (t) => (re ? re.test(t) : normalizar(t).includes(normalizar(prueba)));
     el.scrollIntoView({ block: 'center' });
     if (el.tagName === 'SELECT') {
-      const actual = el.selectedOptions[0] ? el.selectedOptions[0].textContent.trim() : '';
-      if (actual && cumple(actual)) return actual;
-      const opciones = [...el.options];
-      const o = opciones.find((x) => cumple((x.textContent || '').trim()));
+      const fin = Date.now() + ESPERA_LISTA_MS;
+      let opciones = [];
+      let o = null;
+      for (;;) {
+        if (!el.isConnected && buscar) el = await buscar();
+        const actual = el.selectedOptions[0] ? el.selectedOptions[0].textContent.trim() : '';
+        if (actual && cumple(actual)) return actual;
+        opciones = [...el.options];
+        o = opciones.find((x) => cumple((x.textContent || '').trim()));
+        if (o || Date.now() >= fin) break;
+        await esperar(250);
+      }
       if (!o) {
-        throw new ErrorPortal(`"${nombre}": no hay una opción "${re ? re.source : prueba}" `
-          + `(hay: ${opciones.map((x) => x.textContent.trim()).filter(Boolean).slice(0, 10).join(' | ')}).`);
+        const hay = opciones.map((x) => x.textContent.trim()).filter(Boolean);
+        throw new ErrorPortal(hay.length
+          ? `"${nombre}": no hay una opción "${re ? re.source : prueba}" (hay: ${hay.slice(0, 10).join(' | ')}).`
+          : `"${nombre}": la lista sigue vacía después de ${ESPERA_LISTA_MS / 1000} s. `
+            + 'Espera a que el portal termine de cargar y toca «Volver a llenar».');
       }
       if (el.disabled) throw new ErrorPortal(`La lista "${nombre}" no se puede cambiar.`);
       ponerValor(el, o.value);
@@ -547,7 +564,8 @@
   }
 
   async function llenar(datos, emisor) {
-    await paso('Medio de Pago', async () => elegir(await campo('Medio de Pago'), 'Electr', 'Medio de Pago'));
+    const medio = () => campo('Medio de Pago');
+    await paso('Medio de Pago', async () => elegir(await medio(), MEDIO_DE_PAGO, 'Medio de Pago', medio));
     if (emisor.email) {
       await paso('Email del emisor', async () => escribir(await campo('Email', { despuesDe: 'Datos del Emisor' }), emisor.email, 'Email del emisor'));
     }
@@ -555,7 +573,8 @@
       await paso('Teléfono del emisor', async () => escribir(await campo('Teléfono', { despuesDe: 'Datos del Emisor' }), emisor.telefono, 'Teléfono del emisor'));
     }
     if (emisor.giro) {
-      await paso('Giro', async () => elegir(await campo('Giro', { despuesDe: 'Datos del Emisor' }), emisor.giro, 'Giro'));
+      const giro = () => campo('Giro', { despuesDe: 'Datos del Emisor' });
+      await paso('Giro', async () => elegir(await giro(), emisor.giro, 'Giro', giro));
     }
     const r = datos.receptor;
     if (r) {
