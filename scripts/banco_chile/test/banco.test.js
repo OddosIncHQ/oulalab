@@ -37,7 +37,26 @@ function grilla(filas = FILAS) {
     ${filas.map((f) => `<mat-row role="row">${f.map((c) => `<mat-cell role="cell">${c}</mat-cell>`).join('')}</mat-row>`).join('')}</mat-table>`;
 }
 
+const REAL = [
+  ['Cargo', '18/12/2026', 'Traspaso A: Persona Prueba Uno', 'Internet', '$ 350.000', '', '$ 218.026', 'menu'],
+  ['Cargo', '18/12/2026', 'Traspaso A: Persona Prueba Uno', 'Internet', '$ 150.000', '', '$ 568.026', 'menu'],
+  ['Cargo', '16/12/2026', 'Pago: Servicio Prueba 1', 'Apoquindo', '$ 28.143', '', '$ 718.026', 'menu'],
+  ['Cargo', '15/12/2026', 'Pago: Servicio Prueba 2', 'Apoquindo', '$ 200.236', '', '$ 746.169', 'menu'],
+  ['Abono', '14/12/2026', 'Traspaso De: Empresa Prueba', 'Internet', '', '$ 800.000', '$ 946.405', 'menu'],
+  ['Cargo', '14/12/2026', 'Pago: Servicio Prueba 3', 'Apoquindo', '−$ 3.990', '', '$ 146.405', 'menu'],
+];
+const ENC_REAL = ['Abono Cargo', 'Fecha', 'Descripción', 'Canal o Sucursal', 'Cargos (CLP)', 'Abonos (CLP)', 'Saldos (CLP)', 'Acciones'];
+const tablaReal = `<table role="grid" class="bch-table cdk-table"><thead><tr>${ENC_REAL.map((e, i) => (i === 0
+  ? '<th><span class="sr-only">Abono Cargo</span></th>' : `<th>${e}</th>`)).join('')}</tr></thead>
+  <tbody>${REAL.map((f) => `<tr>${f.map((c, i) => (i === 0 ? `<td><span class="sr-only">${c}</span>↗</td>` : `<td>${c}</td>`)).join('')}</tr>`).join('')}</tbody></table>
+  <table role="grid" class="bch-table cdk-table"><thead><tr><th>Fecha y Hora</th><th>Tipo archivo</th><th>Formato</th>
+  <th>Estado solicitud</th><th>Acciones</th></tr></thead><tbody><tr><td>Sin archivos</td></tr></tbody></table>
+  <div style="display:none"><table><thead><tr><th>Fecha</th><th>Cargos</th><th>Abonos</th></tr></thead><tbody>
+  ${['19/11/2026', '20/11/2026', '21/11/2026', '22/11/2026', '23/11/2026', '24/11/2026', '25/11/2026'].map((d) => `<tr><td>${d}</td><td></td><td>$ 1.000</td></tr>`).join('')}
+  </tbody></table></div>`;
+
 const PAGINAS = {
+  real: `${cabecera('00-123-45678-09')}${tablaReal}`,
   tabla: `${cabecera('00-123-45678-09')}${tablaHtml()}`,
   grilla: `${cabecera('00-123-45678-09')}${grilla()}`,
   usd: `${cabecera('05-123-45678-09', 'USD')}${tablaHtml([
@@ -211,6 +230,48 @@ test('el diagnóstico va sin montos ni glosas', { skip: !CHROME && 'no hay Chrom
   for (const prohibido of ['TRANSFERENCIA', '150.000', '2.350.000', '1230500', '00-123-45678-09']) {
     assert.ok(!json.includes(prohibido), `el diagnóstico trae «${prohibido}»`);
   }
-  assert.deepEqual(params.datos.tablas[0].columnas.sort(), ['abono', 'cargo', 'descripcion', 'documento', 'fecha', 'saldo']);
+  assert.deepEqual(Object.keys(params.datos.tablas[0].columnas).sort(), ['abono', 'cargo', 'descripcion', 'documento', 'fecha', 'saldo']);
+  await ctx.close();
+});
+
+test('tabla real de Banconexión: la columna «Abono Cargo» no se confunde con Cargos', { skip: !CHROME && 'no hay Chrome' }, async () => {
+  const { ctx, page, odoo } = await abrir('real');
+  const t = await esperarTexto(page, /6 movimiento\(s\) del 14-12 al 18-12/);
+  assert.doesNotMatch(t, /Ojo:/);
+  const mapa = await page.evaluate((enc) => window.__oulalabBanco.mapaColumnas(enc), ENC_REAL);
+  assert.deepEqual(mapa, { fecha: 1, cargo: 4, abono: 5, saldo: 6, descripcion: 2 });
+  await clicPanel(page, 'enviar');
+  await esperarTexto(page, /nuevo\(s\)/);
+  const { params } = odoo.llamadas.find((l) => l.metodo === 'panel_importar');
+  assert.deepEqual(params.movimientos.map((m) => [m.fecha, m.cargo, m.abono, m.saldo]), [
+    ['2026-12-18', 350000, 0, 218026], ['2026-12-18', 150000, 0, 568026], ['2026-12-16', 28143, 0, 718026],
+    ['2026-12-15', 200236, 0, 746169], ['2026-12-14', 0, 800000, 946405], ['2026-12-14', 3990, 0, 146405]]);
+  assert.equal(params.movimientos[0].descripcion, 'Traspaso A: Persona Prueba Uno');
+  await ctx.close();
+});
+
+test('montos con signo menos de Unicode o con palabras', { skip: !CHROME && 'no hay Chrome' }, async () => {
+  const { ctx, page } = await abrir('vacia');
+  const r = await page.evaluate(() => ['−$ 3.990', '$ −3.990', 'Cargo $ 350.000', '$\u202f350.000', 'Saldo'].map(window.__oulalabBanco.monto));
+  assert.deepEqual(r.slice(0, 4), [-3990, -3990, 350000, 350000]);
+  assert.ok(Number.isNaN(r[4]));
+  await ctx.close();
+});
+
+test('el diagnóstico muestra columnas, conteos y formas sin datos', { skip: !CHROME && 'no hay Chrome' }, async () => {
+  const { ctx, page, odoo } = await abrir('real');
+  await esperarTexto(page, /6 movimiento/);
+  await clicPanel(page, 'diagnostico');
+  await esperarTexto(page, /Diagnóstico enviado a Odoo/);
+  const { params } = odoo.llamadas.find((l) => l.metodo === 'panel_diagnostico');
+  const t = params.datos.tablas[0];
+  assert.equal(t.leidas, 6);
+  assert.equal(t.conFecha, 6);
+  assert.deepEqual(t.formas[0].slice(1, 5), ['99/99/9999', 'aaaaaaaa a: aaaaaaa aaaaaa aaa', 'aaaaaaaa', '$ 999.999']);
+  assert.equal(params.datos.tablas[2].visible, false);
+  const json = JSON.stringify(params);
+  for (const prohibido of ['Persona Prueba', '350.000', '218.026', '00-123-45678-09']) {
+    assert.ok(!json.includes(prohibido), `el diagnóstico trae «${prohibido}»`);
+  }
   await ctx.close();
 });
