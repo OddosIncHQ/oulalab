@@ -109,41 +109,9 @@ jobs:
           cp bo_exports/RCV_* contabilidad/ 2>/dev/null || true
           ls -la contabilidad
 
-      # ZIP 1: módulo sync (oulalab_bo_sync). Solo CSVs operativos de BO; se excluyen
-      # los contables (mismos tokens que SKIP_TOKENS de scripts/import_to_odoo.py).
-      # Las livianas no suben ZIPs: importan directo y no dejan más copias de los datos.
-      - name: Subir ZIP para Sincronización BO (módulo sync)
-        uses: actions/upload-artifact@v4
-        if: always() && env.MODO == 'completa'
-        with:
-          name: sync-bo-${{ github.run_id }}
-          path: |
-            bo_exports/*.csv
-            bo_exports/*.csv.gz
-            !bo_exports/settlement*
-            !bo_exports/release*
-            !bo_exports/RCV_*
-            !bo_exports/*sii_*
-            !bo_exports/*mp_tax*
-          retention-days: 7
-
-      # ZIP 2: módulo de Contabilidad (oulalab_buk_sii_import > Carga Diaria Contable).
-      - name: Subir ZIP para Contabilidad (settlement y cartola MP + RCV SII)
-        uses: actions/upload-artifact@v4
-        if: always() && env.MODO == 'completa'
-        with:
-          name: contabilidad-${{ github.run_id }}
-          path: contabilidad/
-          retention-days: 7
-
-      - name: Subir capturas de depuración (solo si hubo fallos)
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: debug-${{ github.run_id }}
-          path: bo_debug/*.png
-          if-no-files-found: ignore
-          retention-days: 7
+      # Sin artefactos de GitHub: el repo es público y cualquiera con cuenta podía bajar los ZIP.
+      # Las copias del día (CSV de BO, contabilidad y capturas de error) se guardan en Odoo, en la
+      # app Documentos, carpeta privada "Sync diario" (último paso).
 
       - name: Importar a Odoo (sincronización automática)
         if: always() && env.IMPORTAR == 'true'
@@ -162,3 +130,18 @@ jobs:
           # Carga también el settlement y la cartola de Mercado Pago (Carga Diaria Contable).
           ODOO_CARGA_MP: '1'
         run: python scripts/import_to_odoo.py
+
+      # Copias privadas en Odoo Documentos (carpeta "Sync diario", solo para el dueño de la API
+      # key): la completa guarda los CSV de BO y el ZIP de Contabilidad (el que se sube a mano en
+      # la Carga Diaria Contable); cualquier corrida, las capturas de error. Las de más de 7 días
+      # van a la papelera de Documentos.
+      - name: Guardar copias del día en Odoo (privado)
+        if: always()
+        continue-on-error: true
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          ODOO_UID: '2'
+        run: python scripts/guardar_en_odoo.py
