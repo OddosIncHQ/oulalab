@@ -156,6 +156,8 @@ test('configura Odoo, llena una boleta de plan y registra el folio emitido', { s
     assert.equal(await v('r_dir'), 'Calle Falsa 123');
     assert.equal(await v('r_com'), 'LAS CONDES');
     assert.equal(await v('r_email'), 'ana@ejemplo.cl');
+    // El portal carga "Medio de Pago" 1,5 s después y trae también "Transferencia Electrónica".
+    assert.equal(await page.locator('#medio').evaluate((s) => s.selectedOptions[0].textContent), 'Pago Electrónico');
     assert.equal(await v('em_email'), 'boletas@ejemplo.cl');
     assert.equal(await v('em_tel'), '900000000');
     assert.match(await page.locator('#em_giro').evaluate((s) => s.selectedOptions[0].textContent), /ALQUILER DE OTROS EFECTOS/);
