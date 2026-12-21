@@ -57,8 +57,11 @@ jobs:
           BO_EXPORT_MODE: ${{ env.MODO }}
         run: python scripts/export_bo_csvs.py
 
+      # Mercado Pago corre en todas las corridas (también las livianas): el sync carga el
+      # settlement y la cartola en Odoo cada vez, así el saldo de la cuenta queda al día.
       - name: Exportar settlement de Mercado Pago (API, sin Google Auth)
-        if: env.MODO == 'completa'
+        # En las livianas un fallo de MP no marca la corrida como fallida (BO sí se cargó).
+        continue-on-error: ${{ env.MODO != 'completa' }}
         env:
           MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
           MP_REPORT_DAYS: '45'
@@ -68,11 +71,13 @@ jobs:
         # Cartola de la cuenta MP (cobros liberados, devoluciones, comisiones y retiros).
         # continue-on-error: si falla, el resto del export sigue; la cartola se completa
         # con la corrida siguiente (el importador no duplica movimientos ya cargados).
-        if: env.MODO == 'completa'
         continue-on-error: true
         env:
           MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
           MP_RELEASE_DAYS: '45'
+          # Completa: espera hasta 15 min el reporte nuevo. Liviana: 5 min; si no llega, usa el
+          # más reciente (el que pidió la corrida anterior y MP terminó después).
+          MP_RELEASE_POLL_MAX: ${{ env.MODO == 'completa' && '60' || '20' }}
         run: python scripts/export_mp_release.py
 
       - name: Exportar preapproval (estado de suscripciones) de Mercado Pago
@@ -154,4 +159,6 @@ jobs:
           # all = aplicar todos los lotes válidos | safe = aplicar solo bajo riesgo
           # y dejar los financieros en revisión | none = solo crear lotes a revisar
           ODOO_SYNC_APPLY: safe
+          # Carga también el settlement y la cartola de Mercado Pago (Carga Diaria Contable).
+          ODOO_CARGA_MP: '1'
         run: python scripts/import_to_odoo.py
