@@ -143,7 +143,8 @@
                         La sesión de Mercado Pago expiró o pide verificarla: inicia sesión desde
                         Cloud Shell (README del robot). Mientras tanto no se emite nada.
                     </div>
-                    <div class="alert alert-info" role="alert" invisible="not pedir_reconocimiento">
+                    <div class="alert alert-info" role="alert"
+                         invisible="not pedir_reconocimiento or modo not in ('ensayo', 'emitir')">
                         En su próximo ciclo el robot recorrerá los formularios del portal y dejará
                         aquí su estructura.
                     </div>
@@ -176,6 +177,7 @@
     <record id="action_boleta_robot_abrir" model="ir.actions.server">
         <field name="name">Robot de boletas MP</field>
         <field name="model_id" ref="model_oulalab_boleta_robot"/>
+        <field name="group_ids" eval="[(4, ref('account.group_account_invoice'))]"/>
         <field name="state">code</field>
         <field name="code">action = model.action_abrir_robot()</field>
     </record>
