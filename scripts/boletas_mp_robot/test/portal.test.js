@@ -1,4 +1,4 @@
-// Prueba del robot contra un portal SIMULADO (test/portal_simulado/portal.html) en un Chrome
+// Prueba del robot contra un portal SIMULADO (test/portal_simulado/portal_vm.html) en un Chrome
 // sin ventana. Comprueba la lógica (ubicar campos por etiqueta, llenar, vista previa, folio,
 // Reportes y duplicados); el portal real se confirma con `npm run reconocer` y el modo ensayo.
 import assert from 'node:assert/strict';
@@ -17,7 +17,7 @@ import { entrarAlPortal, RequiereLogin } from '../src/sesion.js';
 
 const CHROME = process.env.CHROME_PATH
   || ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium'].find((p) => fs.existsSync(p));
-const html = fs.readFileSync(new URL('./portal_simulado/portal.html', import.meta.url), 'utf8');
+const html = fs.readFileSync(new URL('./portal_simulado/portal_vm.html', import.meta.url), 'utf8');
 const cfg = {
   portalUrl: 'http://portal.prueba', hubUrl: 'http://mp.prueba/hub', timeoutMs: 8000, rutEmpresa: '11.111.111-1',
 };

@@ -1,0 +1,230 @@
+<!doctype html>
+<!-- Portal SIMULADO del robot de VM (listas nativas; el robot de VM ya no se usa).
+     El del asistente del iPad es portal.html, con los componentes de Telerik del portal real.
+     Portal de boletas SIMULADO para las pruebas del robot: copia la disposición de las
+     capturas de la emisión manual (etiquetas arriba de cada campo, interruptor de receptor,
+     campos especiales, referencias en columnas, totales a la derecha, vista previa y Reportes).
+     Datos ficticios. -->
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Gestión boletas mercado pago</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  header { display: flex; justify-content: flex-end; gap: 24px; padding: 12px 24px; }
+  nav { position: fixed; left: 0; top: 60px; width: 200px; }
+  nav a { display: block; padding: 10px 16px; }
+  main { margin-left: 220px; padding: 16px; width: 1000px; }
+  .card { border: 1px solid #ddd; padding: 12px; margin: 12px 0; }
+  .row { display: flex; gap: 20px; margin: 8px 0; }
+  .col { width: 180px; }
+  .col.grande { width: 320px; }
+  label { display: block; margin-bottom: 4px; }
+  input, select { width: 170px; height: 28px; box-sizing: border-box; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .switch .slider { display: inline-block; width: 40px; height: 20px; background: #ccc; border-radius: 10px; vertical-align: middle; }
+  .totales .ig { display: flex; width: 320px; margin: 4px 0 4px 600px; }
+  .totales .lab { width: 120px; }
+  .modal { position: fixed; inset: 40px; background: #fff; border: 2px solid #333; padding: 16px; overflow: auto; }
+  .tarjeta { display: inline-block; border: 1px solid #ccc; padding: 12px; margin: 8px; width: 200px; text-align: center; }
+  .error { color: red; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header><span>Hola, <b>Empresa Prueba (ADMIN)</b></span><span>Empresa 11111111-1 EMPRESA PRUEBA SPA</span><a href="#" id="salir">Salir</a></header>
+<nav>
+  <a href="#reportes" id="nav_rep">Reportes</a>
+  <a href="#emision" id="nav_emi">Emitir boletas o facturas</a>
+  <a href="#conf">Configuración</a>
+</nav>
+<main>
+  <!-- Reportes -->
+  <section id="s_reportes">
+    <h4>Reporte de documentos tributarios electrónicos</h4>
+    <div class="row">
+      <div class="col"><label>Monto Desde:</label><input id="f_mdesde" value="0"></div>
+      <div class="col"><label>Monto Hasta:</label><input id="f_mhasta" value="0"></div>
+      <div class="col"><label>Fecha Desde:</label><input id="f_fdesde"></div>
+      <div class="col"><label>Fecha Hasta:</label><input id="f_fhasta"></div>
+    </div>
+    <div class="row">
+      <div class="col"><label>Folio:</label><input id="f_folio" value="0"></div>
+      <div class="col"><label>Receptor (RUT o Nombre):</label><input id="f_rec"></div>
+      <div class="col"><label>Estado:</label><select><option>Todos los estados</option></select></div>
+      <div class="col"><label>Tipo DTE:</label><select id="f_tipo"><option>Todos los tipo DTE</option><option>Boleta Electrónica (39)</option><option>Boleta Exenta (41)</option></select></div>
+    </div>
+    <button id="mostrar">Mostrar reporte</button>
+    <table border="1"><thead><tr><th>Folio</th><th>RUT Receptor</th><th>Nombre Receptor</th><th>Fecha</th><th>Tipo</th><th>Monto Exento</th><th>Monto Neto</th><th>IVA</th><th>Monto Total</th><th>Estado</th></tr></thead><tbody id="rep"></tbody></table>
+  </section>
+
+  <!-- Elegir documento -->
+  <section id="s_emision" hidden>
+    <h4>Emitir boletas y facturas</h4>
+    <p>Selecciona el Documento Electrónico que quieres emitir</p>
+    <div class="tarjeta"><div>Boleta Afecta (39)</div><div>DTE disponible</div><button id="emitir39">Emitir</button></div>
+    <div class="tarjeta"><div>Boleta Exenta (41)</div><div>DTE disponible</div><button id="emitir41">Emitir</button></div>
+  </section>
+
+  <!-- Formulario -->
+  <section id="s_form" hidden>
+    <h4>Boleta Electrónica Afecta</h4>
+    <div class="card"><h5>General</h5>
+      <div class="row"><div class="col"><label>Medio de Pago</label><select id="medio"></select></div></div>
+    </div>
+    <div class="card"><h5>Datos del Emisor</h5>
+      <div class="row">
+        <div class="col grande"><label>Razón Social</label><select disabled><option>11111111-1 EMPRESA PRUEBA SPA</option></select></div>
+        <div class="col"><label>Email</label><input id="em_email" value="emisor@ejemplo.cl"></div>
+        <div class="col"><label>Teléfono</label><input id="em_tel" value="0"></div>
+      </div>
+      <div class="row">
+        <div class="col grande"><label>Dirección</label><select id="em_dir"><option>CALLE UNO 123</option></select></div>
+        <div class="col"><label>Comuna</label><input readonly value="Las Condes"></div>
+        <div class="col"><label>Tipo Venta</label><select><option>Del giro</option></select></div>
+      </div>
+      <div class="row"><div class="col grande"><label>Giro</label><select id="em_giro"><option>ACTIVIDADES DE PROGRAMACION INFORMATICA</option><option>ALQUILER DE OTROS EFECTOS PERSONALES Y ENSERES DOMESTIC</option></select></div></div>
+    </div>
+    <div class="card">
+      <label class="switch" style="display:inline"><input type="checkbox" id="sw_rec"><span class="slider"></span></label>
+      <span id="lbl_rec">Datos Receptor</span>
+      <div id="receptor" hidden>
+        <div class="row"><div class="col grande"><label>Rut</label><input id="r_rut"></div><div class="col grande"><label>Nombre Receptor</label><input id="r_nom"></div></div>
+        <div class="row"><div class="col grande"><label>Dirección</label><input id="r_dir"></div><div class="col grande"><label>Comuna</label><input id="r_com"></div></div>
+        <div class="row"><div class="col grande"><label>Email</label><input id="r_email"></div></div>
+      </div>
+    </div>
+    <div class="card"><h5>Productos</h5>
+      <div class="row">
+        <div class="col"><label>Código</label><input id="p_cod"></div>
+        <div class="col grande"><label>Producto</label><input id="p_prod"></div>
+        <div class="col"><label>Cantidad</label><input id="p_cant" value="0,00"></div>
+        <div class="col"><label>Unidad</label><select id="p_un"><option>UN</option><option>KG</option></select></div>
+        <div class="col"><label>Precio Venta</label><input id="p_precio" value="0"></div>
+      </div>
+      <div><span>Campos especiales</span><br><input type="checkbox" id="p_esp"></div>
+      <div id="especiales" hidden><div class="row"><div class="col grande"><label>Descripción Adicional</label><input id="p_desc"></div><div class="col"><label>% Descuento</label><input id="p_dcto" value="0"></div></div></div>
+      <button id="agregar">Agregar $ 0</button>
+      <table border="1"><thead><tr><th>Código</th><th>Producto</th><th>Cantidad</th><th>Unidad</th><th>Precio</th><th>% Dcto.</th><th>Impuesto Específico</th><th>Sub-total</th><th>Opción</th></tr></thead><tbody id="filas"></tbody></table>
+    </div>
+    <div><input type="checkbox" id="ref_chk"> <span>Agregar Referencia</span></div>
+    <div id="refs" hidden class="card">
+      <div class="row"><div class="col"><label>Tipo Documento</label></div><div class="col"><label>Folio Ref.</label></div><div class="col"><label>Cod. Ref.</label></div><div class="col"><label>Razón Ref</label></div></div>
+      <div class="row"><div class="col"><select id="ref_tipo"><option value="">Seleccione T...</option><option value="801">801 - Orden de Compra</option><option value="803">803 - Contrato</option></select></div><div class="col"><input id="ref_folio"></div><div class="col"><input id="ref_cod"></div><div class="col"><input id="ref_razon"></div></div>
+      <div class="row"><div class="col"><select><option value="">Seleccione T...</option><option value="803">803 - Contrato</option></select></div><div class="col"><input></div><div class="col"><input></div><div class="col"><input></div></div>
+      <button>Agregar Referencia</button>
+    </div>
+    <div class="totales">
+      <div class="ig"><span class="lab">Descuentos</span><input readonly id="t_desc" value="0"></div>
+      <div class="ig"><span class="lab">Monto Neto</span><input readonly id="t_neto" value="0"></div>
+      <div class="ig"><span class="lab">IVA 19%</span><input readonly id="t_iva" value="0"></div>
+      <div class="ig"><span class="lab">Total</span><input readonly id="t_total" value="0"></div>
+    </div>
+    <ul id="errores" class="error"></ul>
+    <button id="previsualizar">Previsualizar Documento</button>
+  </section>
+
+  <div class="modal" role="dialog" id="modal" hidden>
+    <h3>Visualización del DTE</h3>
+    <div id="dte"></div>
+    <button id="emitir">Emitir</button> <button id="corregir">Corregir</button>
+  </div>
+  <div class="modal" role="alertdialog" id="exito" hidden>
+    <p id="exito_txt"></p><button id="aceptar">Aceptar</button>
+  </div>
+  <div class="modal" role="dialog" id="pregunta" hidden>
+    <p>¿Está seguro que desea emitir el documento?</p><button id="si">Sí</button> <button id="no">No</button>
+  </div>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  // Como el portal real: la lista "Medio de Pago" se muestra vacía y sus opciones llegan después
+  // (dic-2026: el asistente la leyó vacía y no pudo llenar la boleta).
+  setTimeout(() => {
+    for (const [valor, texto] of [['', 'Seleccione Medio de Pago'], ['1', 'Efectivo'], ['2', 'Pago Electrónico'],
+      ['3', 'Transferencia Electrónica'], ['4', 'Cheque'], ['5', 'Otro']]) $('medio').add(new Option(texto, valor));
+  }, 1500);
+  const fmt = (n) => Math.round(n).toLocaleString('es-CL').replace(/,/g, '.');
+  const num = (s) => Number(String(s).replace(/\./g, '').replace(',', '.')) || 0;
+  const iso = (s) => { const m = String(s).match(/(\d{2})\/(\d{2})\/(\d{4})/); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };
+  // Reportes ficticios (window.DOCS se puede cambiar desde la prueba)
+  window.DOCS = window.DOCS || [];
+  window.FOLIO_SIGUIENTE = 17046;
+  window.EMITIDAS = [];
+  const lineas = [];
+  function mostrar(seccion) {
+    for (const s of ['s_reportes', 's_emision', 's_form']) $(s).hidden = s !== seccion;
+  }
+  $('nav_rep').onclick = (e) => { e.preventDefault(); mostrar('s_reportes'); };
+  $('nav_emi').onclick = (e) => { e.preventDefault(); mostrar('s_emision'); };
+  $('emitir39').onclick = () => { mostrar('s_form'); };
+  const hoy = new Date().toISOString().slice(0, 10).split('-').reverse().join('/');
+  $('f_fdesde').value = hoy; $('f_fhasta').value = hoy;
+  $('mostrar').onclick = () => {
+    const rec = $('f_rec').value.trim(); const folio = num($('f_folio').value);
+    const md = num($('f_mdesde').value); const mh = num($('f_mhasta').value);
+    const d = iso($('f_fdesde').value); const h = iso($('f_fhasta').value);
+    const tipo = $('f_tipo').value;
+    const filas = window.DOCS.filter((x) => (!rec || x.rut.includes(rec)) && (!folio || x.folio === folio)
+      && (!md || x.total >= md) && (!mh || x.total <= mh) && (!d || iso(x.fecha) >= d) && (!h || iso(x.fecha) <= h)
+      && (tipo.startsWith('Todos') || tipo.includes(x.tipo)));
+    $('rep').innerHTML = filas.map((x) => `<tr><td>${x.folio}</td><td>${x.rut}</td><td>${x.nombre}</td><td>${x.fecha}</td><td>${x.tipo}</td><td>0</td><td>${fmt(x.total / 1.19)}</td><td>${fmt(x.total - x.total / 1.19)}</td><td>${fmt(x.total)}</td><td>Aceptado</td></tr>`).join('');
+  };
+  $('sw_rec').onchange = () => { $('receptor').hidden = !$('sw_rec').checked; $('lbl_rec').textContent = $('sw_rec').checked ? 'Ocultar Datos Receptor' : 'Datos Receptor'; };
+  $('p_esp').onchange = () => { $('especiales').hidden = !$('p_esp').checked; };
+  $('ref_chk').onchange = () => { $('refs').hidden = !$('ref_chk').checked; };
+  function totales() {
+    const total = lineas.reduce((a, l) => a + l.subtotal, 0);
+    const desc = lineas.reduce((a, l) => a + (l.precio * l.cant - l.subtotal), 0);
+    const neto = Math.round(total / 1.19);
+    $('t_desc').value = fmt(desc); $('t_neto').value = fmt(neto); $('t_iva').value = fmt(total - neto); $('t_total').value = fmt(total);
+  }
+  $('agregar').onclick = () => {
+    const cant = num($('p_cant').value); const precio = num($('p_precio').value);
+    const dcto = $('p_esp').checked ? num($('p_dcto').value) : 0;
+    if (!cant || !precio || !$('p_cod').value) return;
+    const l = { cod: $('p_cod').value, prod: $('p_prod').value, desc: $('p_esp').checked ? $('p_desc').value : '', cant, precio, dcto, subtotal: Math.round(precio * cant * (1 - dcto / 100)) };
+    lineas.push(l);
+    $('filas').innerHTML = lineas.map((x) => `<tr><td>${x.cod}</td><td>${x.prod}<br><small>${x.desc}</small></td><td>${x.cant.toFixed(2).replace('.', ',')}</td><td>UN</td><td>${fmt(x.precio)}</td><td>${x.dcto}</td><td>0</td><td>${fmt(x.subtotal)}</td><td>🗑</td></tr>`).join('');
+    for (const id of ['p_cod', 'p_prod', 'p_desc']) $(id).value = '';
+    $('p_cant').value = '0,00'; $('p_precio').value = '0'; $('p_dcto').value = '0';
+    $('p_esp').checked = false; $('especiales').hidden = true;
+    totales();
+  };
+  $('previsualizar').onclick = () => {
+    const errores = [];
+    if ($('sw_rec').checked) {
+      if (!$('r_rut').value) errores.push('Rut es obligatorio.');
+      if (!$('r_nom').value) errores.push('Nombre Receptor es obligatorio.');
+      if (!$('r_dir').value) errores.push('Dirección es obligatorio.');
+    }
+    $('errores').innerHTML = errores.map((e) => `<li>${e}</li>`).join('');
+    if (errores.length) return;
+    const rut = $('r_rut').value.replace(/\./g, '');
+    const ref = $('ref_chk').checked ? `${$('ref_folio').value.replace(/-/g, '')} ${$('ref_cod').value}` : '';
+    $('dte').innerText = `EMPRESA PRUEBA SPA\nR.U.T.:11.111.111-1\nBOLETA ELECTRÓNICA\nN° 0\nRECEPTOR\nRUT : ${rut}\nNOMBRE : ${$('r_nom').value}\nDIRECCIÓN : ${$('r_dir').value} N° 5\n`
+      + lineas.map((l) => `${l.cod} ${l.cant} UN ${l.prod.replace(/[-()]/g, '')} ${fmt(l.precio)} ${fmt(l.subtotal)}`).join('\n')
+      + `\nReferencias a otros documentos.\nDoc.Ref Folio Cod Ref\nCONTRATO ${ref}\nTOTAL $ ${$('t_total').value}\nDOCUMENTO SIN VALIDEZ TRIBUTARIA`;
+    $('modal').hidden = false;
+  };
+  $('corregir').onclick = () => { $('modal').hidden = true; };
+  $('emitir').onclick = () => {
+    if (window.CONFIRMAR) { $('pregunta').hidden = false; return; }
+    emitirDocumento();
+  };
+  $('si').onclick = () => { $('pregunta').hidden = true; emitirDocumento(); };
+  $('no').onclick = () => { $('pregunta').hidden = true; };
+  function emitirDocumento() {
+    const folio = window.FOLIO_SIGUIENTE;
+    window.EMITIDAS.push(folio);
+    window.DOCS.push({ folio, rut: $('r_rut').value.replace(/\./g, '') || '66666666-6', nombre: $('r_nom').value, fecha: hoy, tipo: '39', total: num($('t_total').value) });
+    $('modal').hidden = true;
+    $('exito_txt').textContent = `Documento emitido correctamente con folio N° ${folio}`;
+    $('exito').hidden = false;
+  }
+  $('aceptar').onclick = () => { $('exito').hidden = true; };
+  // La dirección del formulario en el portal real: /documento/39 (la usa el asistente del iPad).
+  if (/\/documento\/39\/?$/.test(location.pathname)) mostrar('s_form');
+</script>
+</body>
+</html>
