@@ -50,10 +50,13 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
   Pago y el Banco de Chile; lo que informa el BO solo se muestra como aviso):
   - *Lista para emitir:* la boleta ya está conciliada con un pago de banco o caja, hay un pago
     en línea de Odoo, o la clienta tiene un pago sin asociar por el total que le corresponde a
-    esta boleta según "un pago por período, en orden" (ver abajo).
+    esta boleta según "un pago por período, en orden" (ver abajo). En Book The Look, el cobro
+    de la reserva, buscado por su referencia (ver abajo).
   - *Folio ingresado: falta publicar:* el borrador ya tiene folio; publícalo en Odoo.
   - *Revisar el pago:* el pago está conciliado solo en parte; la liberación de Mercado Pago está
-    en la cartola pero sin conciliar con la clienta; o Book The Look o venta sin pago en Odoo.
+    en la cartola pero sin conciliar con la clienta; venta sin pago en Odoo; o Book The Look
+    sin la referencia del pago en BO, con el cobro asociado a otro documento o en la cuenta de
+    otro contacto, o con un monto que no calza con la boleta.
   - *Ya tiene boleta:* hay una boleta publicada para el mismo período u orden; no la emitas.
   - *Sin pago confirmado:* Odoo no tiene el pago del período. Si el BO lo informa como pagado,
     la fila lo dice, pero no queda lista hasta que el pago esté en Odoo.
@@ -65,6 +68,15 @@ pago del mismo total (en borrador o publicadas) se ordenan por el inicio del per
 y los pagos por fecha. Un pago sin asociar es un saldo a favor de la clienta en su cuenta por
 cobrar que viene de un diario de banco o caja; por ejemplo, la liberación de la cartola de
 Mercado Pago conciliada con la clienta.
+
+**Book The Look: el pago de la reserva, por su referencia.** La reserva de BO es el arriendo (la
+orden BTL-RO-*, con su fecha de inicio y término) y guarda el ID de su pago, que el sync deja en
+la orden. Mercado Pago trae ese mismo ID como referencia externa del cobro, y la carga de la
+cartola (Reporte de Liberaciones) lo guarda en cada liberación y devolución (también en las que
+ya estaban cargadas, cuando vuelven a venir en el reporte). El panel busca el cobro de la
+reserva solo por esa referencia, nunca por monto: una suscriptora puede arrendar un BTL por el
+mismo valor de su plan. Si Mercado Pago devolvió el cobro, la fila queda sin pago. Los cobros de
+reservas no se usan para boletas del plan ni de otras ventas.
 
 **Pago asociado al publicar:** cuando el panel registra el folio y publica la boleta, Odoo la
 concilia con el pago sin asociar que le corresponde y lo anota en el chatter. Ya no hace falta

@@ -204,6 +204,31 @@ def emparejar_en_orden(periodos, pagos):
     return {periodo[-1]: pago[-1] for periodo, pago in zip(sorted(periodos), sorted(pagos))}
 
 
+def estado_pago_reserva(total, cobrado, devuelto, por_asociar):
+    """Estado del pago de una reserva Book The Look, buscado por su referencia (nunca por monto).
+
+    total: total de la boleta; cobrado: suma de los cobros de la cartola de Mercado Pago con la
+    referencia de la reserva; devuelto: lo que Mercado Pago devolvió de esos cobros (positivo);
+    por_asociar: saldo de esos cobros aún sin asociar en la cuenta de la clienta, o None si el
+    cobro no está conciliado con ella.
+
+    Devuelve 'sin_cobro', 'devuelto', 'sin_conciliar', 'asociado' (ya está en otro documento),
+    'devolucion_parcial', 'monto_distinto' u 'ok'."""
+    if cobrado < 0.5:
+        return 'sin_cobro'
+    if devuelto > cobrado - 0.5:
+        return 'devuelto'
+    if por_asociar is None:
+        return 'sin_conciliar'
+    if por_asociar < 0.5:
+        return 'asociado'
+    if devuelto >= 0.5:
+        return 'devolucion_parcial'
+    if abs(por_asociar - total) >= 0.5:
+        return 'monto_distinto'
+    return 'ok'
+
+
 def estado_nota_pago(body, ref):
     """(estado, fecha ISO) de la nota de pago BO con esa referencia, o None."""
     ref = (ref or '').strip()

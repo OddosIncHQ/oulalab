@@ -17,7 +17,11 @@ Chile; lo que informa el BO solo se muestra como aviso:
 * la boleta ya está conciliada con un pago de banco o caja;
 * pago en línea realizado en Odoo (subastas y ventas directas);
 * un pago de la clienta todavía sin asociar, por el total, que le corresponde a esta boleta
-  según "un pago por período, en orden" (el panel lo asocia al publicar la boleta).
+  según "un pago por período, en orden" (el panel lo asocia al publicar la boleta);
+* Book The Look: el cobro de su reserva, buscado por referencia y nunca por monto. La reserva
+  de BO es el arriendo (la orden BTL-RO-*, con su fecha de inicio y término) y guarda el ID de
+  su pago, que Mercado Pago trae como referencia externa del cobro en la cartola. Esos cobros
+  no se usan para boletas del plan ni de otras ventas.
 
 También marca los borradores que ya tienen folio (falta publicarlos) y los que ya tienen una
 boleta publicada para el mismo período u orden (para no duplicar). Una fila sale de la lista
@@ -217,9 +221,15 @@ class OulalabBoletaPendiente(models.Model):
         sobrantes.unlink()
         return len(filas)
 
-    def _datos_borrador(self, move):
+    @api.model
+    def _origen_de(self, move):
+        """(orden, origen) de un borrador: la orden de sus líneas y su nombre, o el origen o la
+        referencia de la factura."""
         orden = move.invoice_line_ids.sale_line_ids.order_id[:1]
-        origen = orden.name or move.invoice_origin or move.ref or move.display_name or ''
+        return orden, orden.name or move.invoice_origin or move.ref or move.display_name or ''
+
+    def _datos_borrador(self, move):
+        orden, origen = self._origen_de(move)
         tipo = fmt.tipo_de(origen)
         items = [
             (linea.product_id, linea.quantity, linea.price_total, linea.discount, linea.name,
@@ -448,7 +458,9 @@ class OulalabBoletaPendiente(models.Model):
         2. hay un pago en línea realizado en Odoo: la transacción de la orden (en el plan, solo
            una de esta factura, porque el contrato guarda la de su primer pago);
         3. la clienta tiene un pago sin asociar, por el total, que le corresponde a esta boleta
-           según "un pago por período, en orden" (el panel lo asocia al publicarla).
+           según "un pago por período, en orden" (el panel lo asocia al publicarla);
+        4. Book The Look: el cobro de la reserva, buscado solo por su referencia (ver
+           _pago_reserva).
 
         Sin pago en Odoo, la fila dice lo que se sabe por la referencia del pago, pero nunca
         queda lista para emitir."""
@@ -466,6 +478,10 @@ class OulalabBoletaPendiente(models.Model):
             transaccion = fuente.transaction_ids.filtered(lambda t: t.state == 'done')[:1]
             if transaccion:
                 return 'lista', f'Pagado en línea ({transaccion.reference}).'
+
+        if tipo == 'btl':
+            estado, texto, _pago = self._pago_reserva(move, orden)
+            return estado, texto
 
         if move:
             pago = self._pago_para_boleta(move)
@@ -492,7 +508,8 @@ class OulalabBoletaPendiente(models.Model):
         if tipo != 'plan' and orden and 'x_bo_mp_external_ref' in orden._fields \
                 and orden.x_bo_mp_external_ref:
             refs.append(orden.x_bo_mp_external_ref.strip())
-        refs = list(dict.fromkeys(ref for ref in refs if ref))
+        # Una referencia 'btl:' es de una reserva Book The Look, nunca de esta boleta.
+        refs = list(dict.fromkeys(ref for ref in refs if ref and not ref.lower().startswith('btl:')))
 
         cartola = self.env['account.bank.statement.line'].sudo()
         for ref in refs:
@@ -560,14 +577,99 @@ class OulalabBoletaPendiente(models.Model):
             ('journal_id.type', 'in', DIARIOS_PAGO),
         ], order='date, id')
         moneda = compania.currency_id
-        return lineas.filtered(lambda l: moneda.compare_amounts(-l.amount_residual, total) == 0)
+        reservas = self._refs_reservas()
+        return lineas.filtered(
+            lambda l: moneda.compare_amounts(-l.amount_residual, total) == 0
+            and (l.move_id.statement_line_id.x_mp_external_ref or '') not in reservas)
+
+    @api.model
+    def _refs_reservas(self):
+        """Referencias de pago de las reservas Book The Look (el ID del pago en BO que guarda la
+        orden BTL-RO-*): sus cobros son de la reserva, no del plan ni de otras ventas."""
+        orden = self.env['sale.order'].sudo().with_context(active_test=False)
+        if 'x_bo_last_payment_id' not in orden._fields:
+            return set()
+        return set(orden.search([('name', '=like', 'BTL-RO-%'),
+                                 ('x_bo_last_payment_id', '!=', False)]).mapped('x_bo_last_payment_id'))
+
+    @api.model
+    def _pago_reserva(self, move, orden):
+        """(estado, texto, pago) de una boleta Book The Look. El pago se busca solo por su
+        referencia, nunca por monto: la reserva de BO (la orden BTL-RO-*, con su fecha de inicio
+        y término) guarda el ID de su pago (x_bo_last_payment_id) y Mercado Pago lo trae como
+        referencia externa del cobro, que la cartola guarda en x_mp_external_ref. `pago` es lo
+        que se asocia al publicar la boleta: vacío si la fila no queda lista para emitir."""
+        Linea = self.env['account.move.line'].sudo()
+        documento = move or orden
+        if not orden and move and move.invoice_origin:
+            orden = self.env['sale.order'].sudo().search([('name', '=', move.invoice_origin)],
+                                                         limit=1)
+        ref = ''
+        if orden and 'x_bo_last_payment_id' in orden._fields:
+            ref = (orden.x_bo_last_payment_id or '').strip()
+        if not ref:
+            return 'revisar', ('La reserva no tiene en BO la referencia de su pago de Mercado Pago, '
+                               'y el pago de un Book The Look no se busca por monto: asócialo a '
+                               'mano.'), Linea
+        cartola = self.env['account.bank.statement.line'].sudo().search(
+            [('x_mp_external_ref', '=', ref)], order='date, id')
+        cobros = cartola.filtered(lambda l: (l.payment_ref or '').startswith('Liberación de dinero'))
+        devoluciones = cartola.filtered(lambda l: (l.payment_ref or '').startswith('Devolución de pago'))
+        cliente = documento.partner_id.commercial_partner_id
+        por_cobrar = cobros.move_id.line_ids.filtered(lambda l: l.account_type == 'asset_receivable')
+        de_la_clienta = por_cobrar.filtered(lambda l: l.partner_id.commercial_partner_id == cliente)
+        if por_cobrar and not de_la_clienta:
+            return 'revisar', (f'El pago de la reserva ({self._describir_cartola(cobros)}) quedó '
+                               f'en la cuenta de {por_cobrar[0].partner_id.display_name}, no en la '
+                               'de la clienta: revísalo.'), Linea
+        abiertos = de_la_clienta.filtered(lambda l: not l.reconciled and l.amount_residual < 0)
+        estado = fmt.estado_pago_reserva(
+            documento.amount_total,
+            sum(cobros.mapped('amount')),
+            -sum(devoluciones.mapped('amount')),
+            -sum(abiertos.mapped('amount_residual')) if de_la_clienta else None,
+        )
+        if estado == 'ok':
+            return 'lista', (f'Pago de la reserva en Odoo sin asociar: '
+                             f'{self._describir_pagos(abiertos)}. Se asocia al publicar la '
+                             'boleta.'), abiertos
+        if estado == 'sin_cobro':
+            aviso = ''
+            if 'x_bo_last_payment_status' in orden._fields and orden.x_bo_last_payment_status == 'paid':
+                aviso = ' BO lo informa pagado: revisa que la cartola esté al día.'
+            return 'sin_pago', (f'Sin pago en Odoo para la reserva: la cartola de Mercado Pago no '
+                                f'tiene el cobro con su referencia ({ref[:8]}…).{aviso}'), Linea
+        if estado == 'devuelto':
+            return 'sin_pago', (f'Mercado Pago devolvió el pago de la reserva '
+                                f'({self._describir_cartola(devoluciones)}).'), Linea
+        if estado == 'sin_conciliar':
+            return 'revisar', (f'El pago de la reserva está en la cartola de Mercado Pago '
+                               f'({self._describir_cartola(cobros)}) pero sin conciliar con la '
+                               'clienta: concílialo en Odoo.'), Linea
+        if estado == 'asociado':
+            otros = de_la_clienta.matched_debit_ids.debit_move_id.move_id - (move or self.env['account.move'])
+            donde = ', '.join(otros.mapped('display_name')) or 'otro documento'
+            return 'revisar', (f'El pago de la reserva ({self._describir_cartola(cobros)}) ya está '
+                               f'asociado a {donde}.'), Linea
+        if estado == 'devolucion_parcial':
+            return 'revisar', (f'Mercado Pago devolvió parte del pago de la reserva '
+                               f'({self._describir_cartola(devoluciones)}): revisa el monto de la '
+                               'boleta.'), Linea
+        return 'revisar', (f'El pago de la reserva ({self._describir_cartola(cobros)}) deja '
+                           f'{self._pesos(-sum(abiertos.mapped("amount_residual")))} por asociar y '
+                           f'la boleta es por {self._pesos(documento.amount_total)}: revisa.'), Linea
 
     @api.model
     def _pago_para_boleta(self, move):
         """El pago sin asociar que le corresponde a la boleta según "un pago por período, en
         orden" (ver fmt.emparejar_en_orden): las boletas de la clienta todavía sin pago y del
         mismo total, en borrador o publicadas, se ordenan por el inicio del período de la glosa,
-        y los pagos por fecha. Vacío si no le toca ninguno."""
+        y los pagos por fecha. En Book The Look, el cobro de la reserva buscado por su referencia
+        (ver _pago_reserva). Vacío si no le toca ninguno."""
+        orden, origen = self._origen_de(move)
+        if fmt.tipo_de(origen) == 'btl':
+            estado, _texto, pago = self._pago_reserva(move, orden)
+            return pago if estado == 'lista' else pago.browse()
         cuentas = move.line_ids.filtered(lambda l: l.account_type == 'asset_receivable').account_id
         pagos = self._pagos_sin_asociar(move.commercial_partner_id, move.company_id,
                                         move.amount_total, cuentas)
@@ -607,6 +709,11 @@ class OulalabBoletaPendiente(models.Model):
                 or linea.name or linea.move_id.name
             partes.append(f'{texto}, {linea.date:%d-%m-%Y} ({linea.journal_id.name})')
         return '; '.join(partes)
+
+    @api.model
+    def _describir_cartola(self, lineas):
+        """'Liberación de dinero #123, 16-12-2026' por cada línea de la cartola."""
+        return '; '.join(f'{linea.payment_ref}, {linea.date:%d-%m-%Y}' for linea in lineas)
 
     @api.model
     def _pesos(self, monto):

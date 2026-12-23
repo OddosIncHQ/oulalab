@@ -16,6 +16,11 @@ Cada línea lleva unique_import_id 'MPAS-<SOURCE_ID>-<tipo>-<parte>' (el mismo e
 de la cartola cargada antes), así que volver a subir el mismo reporte, o el del día
 siguiente que repite movimientos, no duplica nada. Solo se cargan movimientos desde
 la fecha de la última línea de cartola del diario: lo anterior ya está en Odoo.
+
+Los cobros y devoluciones guardan la referencia externa del movimiento (EXTERNAL_REFERENCE,
+campo x_mp_external_ref), también los que ya estaban cargados y vuelven a venir en el
+reporte. En un cobro Book The Look es el ID del pago en BO, que BO guarda en la reserva:
+con ella el panel de boletas calza el pago de la reserva sin mirar el monto.
 """
 
 import csv
@@ -219,6 +224,27 @@ class MpReleaseService(models.AbstractModel):
             or self.env['res.partner']
 
     @api.model
+    def _refs_externas(self, parsed):
+        """{unique_import_id: EXTERNAL_REFERENCE} de los cobros y devoluciones del reporte, en
+        todas sus partes (bruto y comisión, o neto). Sin préstamos ni referencias genéricas."""
+        refs = {}
+        for row in parsed['rows']:
+            ext = row['ext']
+            if row['record_type'] != 'release' or not ext or ext.lower() in IGNORED_EXT_REFS \
+                    or ext.lower().startswith('loan-'):
+                continue
+            desc = row['desc'].lower()
+            if desc == 'payment' and row['net'] > 0:
+                code = 'LIB'
+            elif desc == 'refund' and row['net'] < 0:
+                code = 'DEV'
+            else:
+                continue
+            for part in ('GROSS', 'FEE', 'NET'):
+                refs[self._uid(row, code, part)] = ext[:255]
+        return refs
+
+    @api.model
     def _uid(self, row, code, part):
         sid = row['source_id'] or 'SINID'
         if code in REPEATABLE_CODES or not row['source_id']:
@@ -349,6 +375,7 @@ class MpReleaseService(models.AbstractModel):
 
         StatementLine = self.env['account.bank.statement.line']
         has_uid = 'unique_import_id' in StatementLine._fields
+        refs = self._refs_externas(parsed) if 'x_mp_external_ref' in StatementLine._fields else {}
         fnames = ['date', 'amount', 'payment_ref'] + (['unique_import_id'] if has_uid else [])
         existing = StatementLine.search_read([('journal_id', '=', journal.id)], fnames)
         existing_uids = {str(l.get('unique_import_id') or '') for l in existing} - {''}
@@ -387,6 +414,8 @@ class MpReleaseService(models.AbstractModel):
             }
             if has_uid:
                 vals['unique_import_id'] = spec['uid']
+                if refs.get(spec['uid']):
+                    vals['x_mp_external_ref'] = refs[spec['uid']]
             if 'transaction_type' in StatementLine._fields:
                 vals['transaction_type'] = spec['transaction_type']
             to_create.append(vals)
@@ -394,6 +423,27 @@ class MpReleaseService(models.AbstractModel):
 
         created = StatementLine.create(to_create) if to_create else StatementLine
         balance_after = balance_before + sum(v['amount'] for v in to_create)
+
+        # Los cobros y devoluciones que ya estaban en la cartola (cargados antes de guardar la
+        # referencia, o por un reporte anterior) reciben la referencia externa del movimiento.
+        refs_completadas = 0
+        if refs and has_uid:
+            sin_ref = StatementLine.search([
+                ('journal_id', '=', journal.id),
+                ('unique_import_id', 'in', list(refs)),
+                ('x_mp_external_ref', '=', False),
+            ])
+            por_ref = defaultdict(list)
+            for linea in sin_ref:
+                por_ref[refs[linea.unique_import_id]].append(linea.id)
+            for ext, ids in por_ref.items():
+                try:
+                    with self.env.cr.savepoint():
+                        StatementLine.browse(ids).write({'x_mp_external_ref': ext})
+                    refs_completadas += len(ids)
+                except Exception as error:  # noqa: BLE001 - la referencia nunca frena la carga
+                    _logger.warning('Cartola MP: no se guardó la referencia externa en las líneas '
+                                    '%s: %s', ids, error)
 
         rows = parsed['rows']
         mp_final = parsed['total'] if parsed['total'] is not None else rows[-1]['running']
@@ -413,6 +463,7 @@ class MpReleaseService(models.AbstractModel):
             'created_last': created_specs[-1]['date'] if created_specs else None,
             'before_cutoff': before_cutoff,
             'duplicates': duplicates,
+            'refs_completadas': refs_completadas,
             'reserve_pairs': skipped_pairs,
             'cutoff': cutoff,
             'first_date': rows[0]['date'],
@@ -445,6 +496,9 @@ class MpReleaseService(models.AbstractModel):
         if res['before_cutoff']:
             text += _('; %(n)s movimiento(s) anteriores al %(d)s ya están en la cartola') % {
                 'n': res['before_cutoff'], 'd': day(res['cutoff'])}
+        if res.get('refs_completadas'):
+            text += _('; %s línea(s) ya cargadas recibieron su referencia de Mercado Pago') % \
+                res['refs_completadas']
         text += '.'
         if res['mp_at_cutoff'] is not None and abs(res['mp_at_cutoff'] - res['balance_before']) >= 0.5:
             text += _(

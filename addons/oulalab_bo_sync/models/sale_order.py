@@ -5,6 +5,7 @@ from odoo import api, fields, models
 from . import bo_rental_matching as brm
 from .bo_sync_rules import (
     BTL_NO_ACTION,
+    PAYMENT_NOTE_TITLE,
     bo_manual_reservation_skip_reason,
     bo_payment_is_latest,
     bo_payment_note_matches,
@@ -110,6 +111,9 @@ class SaleOrder(models.Model):
     x_bo_order_code = fields.Char(string='Código Pedido / Suscripción BO', index=True, copy=False, readonly=True)
     x_bo_rental_id = fields.Char(string='ID Alquiler BO', index=True, copy=False, readonly=True)
     x_bo_btl_booking_id = fields.Char(string='ID Reserva Book The Look (BO)', index=True, copy=False, readonly=True)
+    # Hold de la reserva BTL: los pagos BO de la reserva traen la referencia 'btl:<hold>'.
+    x_bo_btl_hold_id = fields.Char(string='ID Hold Book The Look (BO)', index='btree_not_null',
+                                   copy=False, readonly=True)
     x_bo_subscription_id = fields.Char(string='ID Suscripción BO', index=True, copy=False, readonly=True)
     x_bo_channel = fields.Char(string='Canal Origen BO', copy=False, readonly=True)
     x_bo_last_sync_at = fields.Datetime(string='Fecha Última Sync BO', copy=False, readonly=True)
@@ -773,6 +777,15 @@ class SaleOrder(models.Model):
                 f"Método: {method_raw or 'N/A'} | Monto: {amount_clp:,.0f} CLP)."
             )
 
+        # Pago de una reserva Book The Look (ref. 'btl:<hold>'): va a la orden BTL de la reserva,
+        # nunca a un contrato del plan, aunque la clienta también sea suscriptora.
+        if ref_raw.lower().startswith('btl:'):
+            return self._bo_btl_payment(
+                pay_id=pay_id, status_raw=status_raw, client_name=client_name,
+                amount_clp=amount_clp, method_raw=method_raw, ref_raw=ref_raw,
+                paid_at_str=paid_at_str, dry_run=dry_run,
+            )
+
         sub_uuid = ''
         mp_op_id = ''
         m_checkout = re.match(r'^checkout:([0-9a-fA-F-]{36}):', ref_raw)
@@ -932,6 +945,65 @@ class SaleOrder(models.Model):
                     )
                 )
         return 'updated', sub, f"Referencia pago BO ({status_raw} - {amount_clp:,.0f} CLP) registrada en {sub.name} (sin alterar precios ni conciliación MP)"
+
+    @api.model
+    def _bo_btl_payment(self, pay_id, status_raw, client_name, amount_clp, method_raw, ref_raw,
+                        paid_at_str, dry_run=False):
+        """Pago BO de una reserva Book The Look (ref. 'btl:<hold>') -> la orden BTL de la reserva.
+
+        La reserva de BO es el arriendo BTL, con su fecha de inicio y término, y su pago se
+        identifica por referencia: el hold de la referencia, o el ID del pago que BO guarda en
+        la reserva (Mercado Pago lo trae como referencia externa del cobro). No se busca un
+        contrato del plan: una suscriptora puede arrendar un BTL aparte, y antes ese pago
+        quedaba como "último pago" de su contrato. Solo informativo: el pago real llega por la
+        cartola de Mercado Pago.
+        """
+        hold = ref_raw.split(':', 1)[1].strip()
+        dominios = []
+        if hold:
+            dominios.append([('x_bo_btl_hold_id', '=', hold)])
+        if pay_id:
+            dominios.append([('name', '=like', 'BTL-RO-%'), ('x_bo_last_payment_id', '=', pay_id)])
+        order = self.browse()
+        for dominio in dominios:
+            order = (self.search(dominio + [('state', '!=', 'cancel')], order='id desc', limit=1)
+                     or self.search(dominio, order='id desc', limit=1))
+            if order:
+                break
+        label = (
+            f"Pago BO {(pay_id or hold)[:8]} de Book The Look ({client_name or 'sin nombre'}, "
+            f"{status_raw or 'sin estado'}, {amount_clp:,.0f} CLP)"
+        )
+        if not order:
+            if status_raw == 'paid':
+                return 'skipped', self.browse(), (
+                    f"{label}: ninguna orden BTL de Odoo tiene su reserva (hold {hold[:8] or 'sin dato'}). "
+                    "Si la orden existe, aplica la reserva en el lote de Book The Look para que quede "
+                    "vinculada; si no, revisa la reserva en BO."
+                )
+            return 'skipped', self.browse(), f"{BTL_NO_ACTION}: {label}, reserva sin orden BTL en Odoo."
+        if order._bo_payment_note_exists(pay_id, status_raw):
+            return 'skipped', order, f"{BTL_NO_ACTION}: {label} ya registrado en {order.name}."
+        if not dry_run:
+            if pay_id and pay_id == (order.x_bo_last_payment_id or ''):
+                paid_dt, _hour = parse_bo_iso_datetime(paid_at_str)
+                vals = {
+                    'x_bo_last_payment_status': status_raw or False,
+                    'x_bo_last_payment_amount': amount_clp,
+                    'x_bo_last_payment_method': method_raw or False,
+                }
+                if paid_dt:
+                    vals['x_bo_last_payment_date'] = paid_dt
+                order.write(self._filter_existing_fields(vals))
+            order.message_post(body=Markup(
+                "<b>{} ({}) — pago de la reserva Book The Look, solo informativo (conciliación "
+                "contable vía MP/Cartola)</b><br/>Estado BO: <b>{}</b> | Monto Ref: <b>{} CLP</b> | "
+                "Método: {} | Ref: <code>{}</code> | Fecha: {}"
+            ).format(
+                PAYMENT_NOTE_TITLE, pay_id, status_raw, f"{amount_clp:,.0f}", method_raw or 'N/A',
+                ref_raw, paid_at_str or 'Pendiente',
+            ))
+        return 'updated', order, f"{label} registrado en {order.name} (reserva Book The Look, solo informativo)."
 
     @api.model
     def _bo_contract_for_period(self, partner, pay_dt, current=None):
@@ -2070,6 +2142,7 @@ class SaleOrder(models.Model):
             'amount': amount,
             'order_code': _pick(row, ['Código pedido BO']) or btl_order_code(order_uuid),
             'payment_id': _pick(row, ['ID pago BO']),
+            'hold_id': _pick(row, ['ID hold']),
             'created_at': _pick(row, ['Fecha de creación']),
         }
 
@@ -2214,7 +2287,11 @@ class SaleOrder(models.Model):
         if info['order_code'] and not (order and order.x_bo_order_code):
             vals['x_bo_order_code'] = info['order_code']
         if info['payment_id']:
+            # ID del pago en BO: Mercado Pago lo trae como referencia externa del cobro, y con él
+            # el panel de boletas calza el pago de la reserva (nunca por monto).
             vals['x_bo_last_payment_id'] = info['payment_id']
+        if info.get('hold_id') and not (order and order.x_bo_btl_hold_id == info['hold_id']):
+            vals['x_bo_btl_hold_id'] = info['hold_id']
         return vals
 
     @api.model

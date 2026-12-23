@@ -1017,8 +1017,9 @@ class OulalabBoletaEmision(models.Model):
     @api.model
     def _asociar_pago(self, move):
         """Concilia la boleta recién publicada con el pago sin asociar que le corresponde ("un
-        pago por período, en orden"), para no tener que confirmarla y devolverla a borrador solo
-        para asociar el pago. Devuelve el texto para el chatter ('' si no había pago)."""
+        pago por período, en orden"; en Book The Look, el cobro de su reserva por referencia),
+        para no tener que confirmarla y devolverla a borrador solo para asociar el pago.
+        Devuelve el texto para el chatter ('' si no había pago)."""
         if move.payment_state in ('paid', 'in_payment', 'reversed'):
             return ''
         Fila = self.env['oulalab.boleta.pendiente']
@@ -1029,7 +1030,8 @@ class OulalabBoletaEmision(models.Model):
         try:
             with self.env.cr.savepoint():
                 # Lo mismo que "Agregar" en los pagos pendientes de la factura.
-                move.js_assign_outstanding_line(pago.id)
+                for linea in pago:
+                    move.js_assign_outstanding_line(linea.id)
         except Exception as error:  # noqa: BLE001 - la boleta ya quedó publicada con su folio
             _logger.warning('Robot de boletas: no se pudo asociar el pago de %s: %s',
                             move.display_name, error)
