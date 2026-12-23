@@ -46,13 +46,30 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
   más el 20 % de rebaja de suscriptora (solo si da un precio redondo), y la fila lo avisa.
 - **Referencia:** CONTRATO / OULAPLAN202611 / 04087, o CONTRATO / BTLRO2026 / 1000342 (prefijo y
   número del pedido del arriendo).
-- **Estado:**
-  - *Lista para emitir:* pago confirmado por la nota del pago BO en "paid" con la misma
-    referencia de Mercado Pago, por la liberación en la cartola o por un pago en línea de Odoo.
+- **Estado** (mandan los pagos registrados en Odoo, que se concilian con la cartola de Mercado
+  Pago y el Banco de Chile; lo que informa el BO solo se muestra como aviso):
+  - *Lista para emitir:* la boleta ya está conciliada con un pago de banco o caja, hay un pago
+    en línea de Odoo, o la clienta tiene un pago sin asociar por el total que le corresponde a
+    esta boleta según "un pago por período, en orden" (ver abajo).
   - *Folio ingresado: falta publicar:* el borrador ya tiene folio; publícalo en Odoo.
-  - *Revisar el pago:* Book The Look o venta sin referencia de pago en Odoo.
+  - *Revisar el pago:* el pago está conciliado solo en parte; la liberación de Mercado Pago está
+    en la cartola pero sin conciliar con la clienta; o Book The Look o venta sin pago en Odoo.
   - *Ya tiene boleta:* hay una boleta publicada para el mismo período u orden; no la emitas.
-  - *Sin pago confirmado:* el período no tiene pago, o BO lo informa como no pagado.
+  - *Sin pago confirmado:* Odoo no tiene el pago del período. Si el BO lo informa como pagado,
+    la fila lo dice, pero no queda lista hasta que el pago esté en Odoo.
+
+**Un pago por período, en orden:** la glosa de Odoo manda (es el período que se cobra) y el pago
+puede ser anterior o posterior a la boleta. El pago más antiguo de la clienta que no está
+asociado a ninguna boleta corresponde al período más antiguo que no tiene pago: las boletas sin
+pago del mismo total (en borrador o publicadas) se ordenan por el inicio del período de la glosa
+y los pagos por fecha. Un pago sin asociar es un saldo a favor de la clienta en su cuenta por
+cobrar que viene de un diario de banco o caja; por ejemplo, la liberación de la cartola de
+Mercado Pago conciliada con la clienta.
+
+**Pago asociado al publicar:** cuando el panel registra el folio y publica la boleta, Odoo la
+concilia con el pago sin asociar que le corresponde y lo anota en el chatter. Ya no hace falta
+confirmar la boleta y devolverla a borrador para asociar el pago: cada confirmación le pone el
+número siguiente de la secuencia, un folio que no existe en el portal.
 
 La fila sale de la lista cuando la factura se publica con su folio o la orden queda facturada.
 La lista se actualiza al abrir el menú, con el botón **Actualizar** y cada 2 horas.

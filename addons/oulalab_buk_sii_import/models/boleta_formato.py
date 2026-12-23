@@ -193,6 +193,17 @@ def mp_payment_id(ref):
     return hallado.group(1) if hallado else ''
 
 
+def emparejar_en_orden(periodos, pagos):
+    """Un pago por período, en orden: el pago más antiguo que no está asociado a ninguna boleta
+    corresponde al período más antiguo que no tiene pago, aunque el pago sea anterior o
+    posterior a la boleta (la glosa manda: es el período que se cobra).
+
+    periodos: [(inicio del período, id de la boleta)]; pagos: [(fecha del pago, id del pago)].
+    Devuelve {id de la boleta: id del pago}. Los períodos que sobran quedan sin pago y los
+    pagos que sobran quedan libres para el período siguiente."""
+    return {periodo[-1]: pago[-1] for periodo, pago in zip(sorted(periodos), sorted(pagos))}
+
+
 def estado_nota_pago(body, ref):
     """(estado, fecha ISO) de la nota de pago BO con esa referencia, o None."""
     ref = (ref or '').strip()
