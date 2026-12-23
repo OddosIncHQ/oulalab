@@ -4,7 +4,7 @@ import re
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
-from .bo_sync_rules import bo_manual_reservation_needs_review
+from .bo_sync_rules import BTL_NO_ACTION, bo_manual_reservation_needs_review
 
 _logger = logging.getLogger(__name__)
 
@@ -408,6 +408,11 @@ class OulalabBoStagingLine(models.Model):
             # orden) se descartan solas; el resto de omisiones queda como alerta.
             warnings, diffs = self.env['sale.order']._bo_btl_review(row, action, rec, dry_msg)
             return blockers, warnings, diffs
+
+        if action == 'skipped' and (dry_msg or '').startswith(BTL_NO_ACTION):
+            # Pagos de reservas Book The Look sin nada que hacer en Odoo (ya registrados en su
+            # orden BTL, o de reservas que nunca llegaron a Odoo): se descartan solos.
+            return blockers, warnings, [dry_msg]
 
         if action == 'skipped':
             warnings.append(f"Omitido: {dry_msg}")

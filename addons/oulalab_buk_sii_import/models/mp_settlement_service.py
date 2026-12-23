@@ -266,9 +266,11 @@ class MpSettlementService(models.AbstractModel):
             for _c in (ext_core, ext_core2):
                 if _c and _c not in ext_candidates:
                     ext_candidates.append(_c)
+            # x_bo_last_payment_id: un cobro Book The Look trae como referencia el ID del pago
+            # en BO, que el sync guarda en la orden BTL de la reserva.
             clauses = []
             for f in ('x_bo_subscription_id', 'x_bo_order_code', 'x_bo_mp_external_ref',
-                      'x_studio_referencia_externa_mercado_pago'):
+                      'x_studio_referencia_externa_mercado_pago', 'x_bo_last_payment_id'):
                 if f in Order._fields:
                     for val in ext_candidates:
                         clauses.append((f, '=', val))
