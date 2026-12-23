@@ -527,11 +527,12 @@ class SaleOrder(models.Model):
             if motivo:
                 accion = 'Cancelación' if is_cancelled else 'Pausa'
                 return 'skipped', existing, (
-                    f"{accion} NO aplicada al contrato vigente {existing.name}: {motivo}. "
-                    f"Un ciclo mensual o un registro de la migración en BO no cambia el estado "
-                    f"de la suscripción; se requiere confirmación en Mercado Pago (preapproval)."
+                    f"{accion} informada por BO para el contrato vigente {existing.name} no se "
+                    f"registra: {motivo}. Un ciclo mensual o un registro de la migración en BO no "
+                    f"prueba la baja; el estado real es el del preapproval de Mercado Pago."
                 )
-            # Mercado Pago confirma la baja o la pausa -> continúa el flujo normal.
+            # Mercado Pago confirma la baja o la pausa: se registra lo que informa BO (estado BO
+            # y una nota), pero el contrato no se cierra ni se pausa desde el sync.
 
         # Proteger contrato activo contra ciclos futuros pre-creados (ej. 3 días antes por cron BO)
         today = fields.Date.today()
@@ -548,11 +549,17 @@ class SaleOrder(models.Model):
                 f"en estado '{status_raw}' y no debe alterar el contrato activo en curso."
             )
 
-        # Una fila cancelada de un contrato antiguo no toca a la clienta si ella tiene otro
-        # contrato vigente (p. ej. volvió a suscribirse): no se la marca como ex-miembro ni
-        # se le cambia el tope de prendas con el plan del contrato viejo.
+        # Una fila cancelada no toca a la clienta si su contrato sigue vigente en Odoo (el sync
+        # no lo cierra: lo decide una persona) ni si tiene otro contrato vigente (p. ej. volvió
+        # a suscribirse): no se la marca como ex-miembro ni se le cambia el tope de prendas con
+        # el plan de un contrato viejo.
+        contrato_vivo = bool(existing) and 'subscription_state' in existing._fields \
+            and existing.subscription_state in BO_GUARDED_SUBSCRIPTION_STATES
         if partner and not dry_run and not (
-            is_cancelled and self._bo_partner_has_other_live_contract(partner, exclude=existing)
+            is_cancelled and (
+                contrato_vivo
+                or self._bo_partner_has_other_live_contract(partner, exclude=existing)
+            )
         ):
             p_vals = {
                 'is_oulalab_member': not is_cancelled,
@@ -581,6 +588,8 @@ class SaleOrder(models.Model):
 
         if existing:
             plan_changed_msg = ''
+            estado_bo_anterior = (getattr(existing, 'x_bo_sync_status', '') or '').strip().lower()
+            conflicto = self._bo_estado_en_conflicto(existing, status_raw)
             if not dry_run:
                 existing.write(self._filter_existing_fields(vals))
                 if product and existing.order_line:
@@ -599,24 +608,27 @@ class SaleOrder(models.Model):
                             )
                         )
 
-                # Estado y nota solo cuando el estado cambia: el export trae cada día todas
-                # las suscripciones, y un contrato ya dado de baja recibía otra vez la nota
-                # "Suscripción Cancelada desde BO" en cada aplicación.
-                if is_cancelled and 'subscription_state' in existing._fields:
-                    if existing.subscription_state != '6_churn':
-                        existing.subscription_state = '6_churn'
-                        existing.message_post(body=Markup("<b>Suscripción Cancelada desde BO.</b>"))
-                elif is_paused and 'subscription_state' in existing._fields:
-                    if existing.subscription_state != '4_paused':
-                        existing.subscription_state = '4_paused'
-                        existing.message_post(body=Markup("<b>Suscripción Pausada desde BO.</b>"))
+                # El sync no cierra, no pausa ni reabre contratos (dic-2026): BO marca
+                # canceladas suscripciones por errores propios o semanas después de que
+                # cambiaron en Mercado Pago, y el contrato de Odoo lo decide una persona. Si lo
+                # que informa BO no calza con el contrato, queda una nota (solo cuando BO cambia
+                # lo que informa: el export trae cada día todas las suscripciones) y la alerta
+                # «Contratos» del sync (scripts/alertas_sync.py) abre un ticket para revisarlo.
+                if conflicto and estado_bo_anterior != status_raw:
+                    existing.message_post(body=self._bo_nota_estado(
+                        existing, status_raw, self._bo_estado_mp(bo_sub_id, email)))
                 elif (
                     status_raw in ('active', 'trial')
                     and 'subscription_state' in existing._fields
-                    and existing.subscription_state in ('4_paused', '6_churn', '1_draft')
+                    and existing.subscription_state == '1_draft'
                 ):
+                    # Una alta que sigue en presupuesto sí se activa: no es reabrir un contrato.
                     existing.subscription_state = '3_progress'
                     existing.message_post(body=Markup(f"<b>Suscripción Activada desde BO ({status_raw}).</b>"))
+            if conflicto:
+                plan_changed_msg += (
+                    f" | BO informa '{status_raw}' y el contrato sigue "
+                    f"'{existing.subscription_state}' en Odoo: el sync no cambia su estado")
 
             inv_tag = 'Factura OK' if has_invoice else 'Sin factura previa'
             return 'updated', existing, (
@@ -649,6 +661,57 @@ class SaleOrder(models.Model):
             elif is_paused and 'subscription_state' in existing._fields:
                 existing.subscription_state = '4_paused'
         return 'created', existing, f"Nuevo contrato creado ({existing.name if existing else 'OULAPLAN'} - {client_name})"
+
+    @api.model
+    def _bo_estado_mp(self, bo_sub_id, email):
+        """Estado de la suscripción en Mercado Pago: 'active', 'paused', 'cancelled' o None."""
+        try:
+            return self.env['oulalab.mp.preapproval'].status_for(
+                external_reference=bo_sub_id, email=email, bo_sub_id=bo_sub_id,
+            )
+        except KeyError:
+            return None
+
+    @api.model
+    def _bo_estado_en_conflicto(self, contrato, status_raw):
+        """True si lo que informa BO cambiaría el estado del contrato en Odoo: baja de un
+        contrato vigente o pausado, pausa de uno vigente, o activa de uno pausado o cerrado.
+        El sync ya no hace ese cambio: lo deja anotado y lo avisa la alerta «Contratos»."""
+        if not contrato or 'subscription_state' not in contrato._fields:
+            return False
+        estado = contrato.subscription_state
+        status = (status_raw or '').strip().lower()
+        if status in ('cancelled', 'canceled', 'churned'):
+            return estado in BO_GUARDED_SUBSCRIPTION_STATES
+        if status == 'paused':
+            return estado in ('3_progress', '5_renewed')
+        if status in ('active', 'trial'):
+            return estado in ('4_paused', '6_churn')
+        return False
+
+    @api.model
+    def _bo_nota_estado(self, contrato, status_raw, mp_status):
+        """Nota del contrato cuando BO informa un estado distinto al de Odoo."""
+        status = (status_raw or '').strip().lower()
+        texto_bo = {
+            'cancelled': 'cancelada', 'canceled': 'cancelada', 'churned': 'cancelada',
+            'paused': 'pausada', 'active': 'activa', 'trial': 'en prueba',
+        }.get(status, status)
+        texto_mp = {
+            'active': 'autorizada', 'paused': 'pausada', 'cancelled': 'cancelada',
+        }.get(mp_status, 'sin dato')
+        texto_odoo = {
+            '3_progress': 'vigente', '4_paused': 'pausado', '5_renewed': 'renovado',
+            '6_churn': 'cerrado',
+        }.get(contrato.subscription_state, contrato.subscription_state)
+        if status in ('active', 'trial'):
+            accion = ('El sync no reabre contratos: si la clienta sigue, reactívalo en Odoo; si '
+                      'se fue, cancela su suscripción en Mercado Pago y en BO.')
+        else:
+            accion = ('El sync no cierra ni pausa contratos: si la baja es real, ciérralo (o '
+                      'páusalo) en Odoo con la fecha de término de su último período pagado.')
+        return Markup('<b>BO informa la suscripción %s</b> (Mercado Pago: %s) y el contrato '
+                      'sigue %s en Odoo. %s') % (texto_bo, texto_mp, texto_odoo, accion)
 
     @api.model
     def _bo_partner_has_other_live_contract(self, partner, exclude=None):

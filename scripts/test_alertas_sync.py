@@ -276,6 +276,102 @@ class TestAlertas(unittest.TestCase):
         abierto = claves["arriendo-sin-pedido:a-sin-pedido"]
         self.assertNotEqual(odoo.tickets[abierto]["stage_id"], odoo.etapa(A.ETAPA_RESUELTA))
 
+    def contratos(self):
+        """Contratos de Odoo como los devuelve leer_contratos() (datos ficticios)."""
+        def dia(dias):
+            return (AHORA + timedelta(days=dias)).strftime("%Y-%m-%d")
+
+        def contrato(i, nombre, estado, cliente, prox, sub=False, email="", fin=False, cierre=45):
+            return {"id": i, "name": nombre, "subscription_state": estado, "cliente": cliente,
+                    "email": email, "x_bo_subscription_id": sub, "next_invoice_date": dia(prox),
+                    "end_date": dia(fin) if fin is not False else False, "cierre_dias": cierre}
+        return [
+            # cancelada en BO, MP sigue autorizado, contrato vigente (cruce por ID de BO)
+            contrato(1, "OULAPLAN-202601-00003", "3_progress", "Clienta Tres Pérez", 5, "s-tres"),
+            # activa en BO y MP, pero su único contrato está cerrado
+            contrato(2, "OULAPLAN-202601-00001", "6_churn", "Clienta Uno", -40, "s-uno"),
+            # activa en BO con contrato vigente (cruce por correo): sin alerta
+            contrato(3, "OULAPLAN-202601-00007", "3_progress", "Otra Forma De Nombre", 8,
+                     email="siete@ejemplo.cl"),
+            # cancelada en BO sin MP vinculado, contrato pausado (cruce por nombre)
+            contrato(4, "OULAPLAN-202601-00101", "4_paused", "Relleno 1", -30),
+            # renovación atrasada 10 días; Odoo la cierra en 5: prioridad alta
+            contrato(5, "OULAPLAN-202601-00005", "3_progress", "Clienta Cinco", -10, cierre=15),
+            # atrasada solo 3 días: todavía no
+            contrato(6, "OULAPLAN-202601-00006", "3_progress", "Clienta Seis", -3),
+            # su fecha de término es antes de la próxima factura: termina, no se renueva
+            contrato(7, "OULAPLAN-202601-00008", "3_progress", "Clienta Ocho", -20, fin=-25),
+            # contrato de prueba
+            contrato(8, "OULAPLAN-202601-00009", "3_progress", "Clienta Demo", -20),
+            # pausado con la próxima factura antigua: no es una renovación atrasada
+            contrato(9, "OULAPLAN-202601-00010", "4_paused", "Clienta Diez", -60),
+            # cancelada en BO, pero el contrato ya tiene fecha de término: sin alerta
+            contrato(10, "OULAPLAN-202601-00102", "4_paused", "Relleno 2", 10, fin=25),
+        ]
+
+    def test_contratos(self):
+        alertas, evaluados, _ = A.calcular(AHORA, self.contratos())
+        t = {a.clave: a for a in alertas}
+        contratos = {c: a for c, a in t.items() if a.tipo.startswith("contrato-")}
+        self.assertEqual(set(contratos), {
+            "contrato-baja-pendiente:oulaplan-202601-00003",
+            "contrato-baja-pendiente:oulaplan-202601-00101",
+            "contrato-sin-vigente:clienta-uno",
+            "contrato-renovacion-atrasada:oulaplan-202601-00005",
+        })
+        baja = t["contrato-baja-pendiente:oulaplan-202601-00003"]
+        self.assertIn("sigue autorizado", baja.que_hacer)
+        self.assertEqual(baja.datos[0], ("Contrato en Odoo", baja.datos[0][1]))
+        self.assertIn("vigente", baja.datos[0][1])
+        self.assertIn("Si la baja es real",
+                      t["contrato-baja-pendiente:oulaplan-202601-00101"].que_hacer)
+        atrasada = t["contrato-renovacion-atrasada:oulaplan-202601-00005"]
+        self.assertEqual(atrasada.prioridad, "2")
+        self.assertIn("26-12-2026", atrasada.que_pasa)  # 11-12 + 15 días de cierre automático
+        self.assertTrue(set(A.GRUPOS["Contratos"]) <= evaluados)
+        # Sin contratos (p. ej. ALERTAS_DRY_RUN) no se evalúan ni se resuelven.
+        _, evaluados, _ = A.calcular(AHORA)
+        self.assertFalse(set(A.GRUPOS["Contratos"]) & evaluados)
+
+    def test_contratos_sin_export_completo(self):
+        datos_de_prueba(self.tmp.name, filas_subs=5)
+        alertas, evaluados, _ = A.calcular(AHORA, self.contratos())
+        self.assertEqual({a.tipo for a in alertas if a.tipo.startswith("contrato-")},
+                         {"contrato-renovacion-atrasada"})
+        self.assertIn("contrato-renovacion-atrasada", evaluados)
+        self.assertNotIn("contrato-baja-pendiente", evaluados)
+
+    def test_leer_contratos(self):
+        llamadas = []
+
+        def call(model, method, *args, **kw):
+            llamadas.append((model, method))
+            if model == "sale.order":
+                self.assertIn(("is_subscription", "=", True), args[0])
+                return [{"id": 1, "name": "OULAPLAN-202601-00001", "partner_id": [7, "X"],
+                         "plan_id": [3, "Mensual"], "subscription_state": "3_progress",
+                         "next_invoice_date": "2026-12-01", "end_date": False,
+                         "x_bo_subscription_id": "s-uno"}]
+            if model == "res.partner":
+                return [{"id": 7, "name": "Clienta Uno", "email": " Uno@Ejemplo.cl "}]
+            if model == "sale.subscription.plan":
+                return [{"id": 3, "auto_close_limit": 15}]
+            raise AssertionError(f"llamada no esperada: {model}.{method}")
+
+        c = A.leer_contratos(call)[0]
+        self.assertEqual((c["cliente"], c["email"], c["cierre_dias"]),
+                         ("Clienta Uno", "uno@ejemplo.cl", 15))
+        self.assertTrue(all(m in ("search_read", "read") for _, m in llamadas))
+
+    def test_tickets_de_contratos(self):
+        odoo = FakeOdoo()
+        alertas, evaluados, _ = A.calcular(AHORA, self.contratos())
+        A.sincronizar(odoo, 2, alertas, evaluados, "21-12-2026 17:00")
+        self.assertIn("Alerta · Contrato", odoo.etiquetas.values())
+        etiqueta = next(i for i, n in odoo.etiquetas.items() if n == "Alerta · Contrato")
+        de_contratos = [t for t in odoo.tickets.values() if t["tag_ids"] == [(6, 0, [etiqueta])]]
+        self.assertEqual(len(de_contratos), 4)
+
     def test_equipo_archivado(self):
         odoo = FakeOdoo()
         odoo.equipos[1] = {"name": A.EQUIPO, "active": False, "alias_name": False}
