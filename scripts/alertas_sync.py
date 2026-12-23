@@ -3,8 +3,9 @@
 en Odoo, en el equipo de Helpdesk «Alertas sync».
 
 Solo LEE los archivos que la corrida ya bajo en bo_exports/ (export de BO y preapproval de
-Mercado Pago): no consulta ni modifica el BO. Reemplaza, con datos, los avisos que BO manda
-por correo a operador@ o a Mailpit (donde nadie los ve).
+Mercado Pago) y, en Odoo, los contratos del plan: no consulta ni modifica el BO ni los
+contratos. Reemplaza, con datos, los avisos que BO manda por correo a operador@ o a Mailpit
+(donde nadie los ve).
 
 Hallazgos (un ticket por cada uno, identificado por su clave):
   Suscripciones (subscriptions + payments + mp_preapproval [+ customers]). Se cruza por
@@ -22,6 +23,14 @@ Hallazgos (un ticket por cada uno, identificado por su clave):
     vinculo-conflicto       pedido con el vinculo pedido-arriendo en «conflict»
     arriendo-vencido        devolucion estimada hace 7+ dias (u «overdue» en BO), sin recibir
     devolucion-sin-cerrar   devolucion recibida, pero el arriendo sigue abierto en BO
+  Contratos (contratos OULAPLAN de Odoo, cruzados con subscriptions + payments +
+  mp_preapproval). El sync no cierra, no pausa ni reabre contratos: estos tickets lo avisan.
+    contrato-baja-pendiente cancelada o pausada en BO, y su contrato sigue vigente en Odoo
+                            (sin fecha de termino)
+    contrato-sin-vigente    activa en BO y con cobro autorizado en MP, sin contrato vigente
+                            en Odoo (Odoo no genera sus boletas)
+    contrato-renovacion-atrasada  contrato vigente con la proxima factura vencida hace 7+
+                            dias: Odoo lo cierra solo al cumplir el «Cierre automatico» del plan
 
 Tickets: equipo privado «Alertas sync» (lo crea la primera corrida), sin alias, sin contacto
 y con etapas sin plantilla de correo: a una clienta nunca le llega nada. Si un hallazgo ya
@@ -33,7 +42,8 @@ apaga las alertas sin tocar el codigo.
 El log de GitHub es publico: solo imprime conteos por tipo, nunca nombres, correos ni IDs.
 
 Variables: ODOO_URL, ODOO_DB, ODOO_LOGIN, ODOO_API_KEY, ODOO_UID (las mismas del sync).
-  ALERTAS_DRY_RUN=1      solo calcula y muestra los conteos (no se conecta a Odoo).
+  ALERTAS_DRY_RUN=1      solo calcula y muestra los conteos (no se conecta a Odoo, asi
+                         que no revisa los contratos).
   ALERTAS_ACTIVIDADES=0  no agenda una actividad «Revisar alerta» por ticket nuevo.
   BO_EXPORT_DIR          carpeta de los CSV (default: bo_exports).
 """
@@ -89,11 +99,14 @@ GRUPOS = {
     "Cobros": ("pago-rechazado",),
     "Arriendos": ("arriendo-sin-pedido", "vinculo-conflicto", "arriendo-vencido",
                   "devolucion-sin-cerrar"),
+    "Contratos": ("contrato-baja-pendiente", "contrato-sin-vigente",
+                  "contrato-renovacion-atrasada"),
 }
 ETIQUETAS = {
     "Suscripciones": "Alerta · Suscripción",
     "Cobros": "Alerta · Cobro",
     "Arriendos": "Alerta · Arriendo",
+    "Contratos": "Alerta · Contrato",
 }
 GRUPO_DE = {tipo: grupo for grupo, tipos in GRUPOS.items() for tipo in tipos}
 
@@ -102,6 +115,8 @@ ESTADO_BO = {"active": "activa", "trial": "en prueba", "paused": "pausada",
              "cancelled": "cancelada"}
 ESTADO_MP = {"authorized": "autorizada", "paused": "pausada", "cancelled": "cancelada",
              "pending": "pendiente"}
+ESTADO_ODOO = {"3_progress": "vigente", "4_paused": "pausado", "5_renewed": "renovado",
+               "6_churn": "cerrado"}
 CLAVE_RE = re.compile(r"Clave de alerta:\s*([A-Za-z0-9][A-Za-z0-9:_.\-]*)")
 
 
@@ -203,7 +218,15 @@ def _cobros_checkout(pagos):
     return salida
 
 
-def chequear_suscripciones(subs, pagos, preaps, clientes, ahora):
+def estado_bo(rows):
+    """Estado de la clienta en BO: el mejor de sus ciclos (activa > en prueba > pausada >
+    cancelada). BO crea un ciclo por mes y un ciclo «cancelled» no prueba la baja."""
+    return max((r.get("estado", "") for r in rows), key=lambda e: RANGO_BO.get(e, 0))
+
+
+def vincular_clientas(subs, pagos, preaps, clientes):
+    """Ciclos de BO, pagos, correos y suscripciones de Mercado Pago de cada clienta (por su
+    nombre normalizado). Devuelve (filas, pagos_de, vinculadas, calzadas, correos)."""
     por_ref, por_correo, por_id = defaultdict(list), defaultdict(list), {}
     for m in preaps:
         if m.get("external_reference"):
@@ -246,9 +269,6 @@ def chequear_suscripciones(subs, pagos, preaps, clientes, ahora):
                     recs[m["id"]] = m
         vinculadas[cli] = recs
 
-    def estado_bo(rows):
-        return max((r.get("estado", "") for r in rows), key=lambda e: RANGO_BO.get(e, 0))
-
     # 2. Una suscripcion autorizada en MP sin vinculo se asigna a la clienta activa cuyo
     #    pago por checkout calza en monto y fecha (+-2 dias): la mas cercana, si le saca 12 h
     #    a la siguiente, y solo si ninguna otra clienta la eligio. Sirve solo para no
@@ -279,54 +299,67 @@ def chequear_suscripciones(subs, pagos, preaps, clientes, ahora):
         if veces[mid] == 1:
             vinculadas[cli][mid] = sueltas[mid]
             calzadas.add(cli)
+    return filas, pagos_de, vinculadas, calzadas, correos
 
-    # 3. Comparar por clienta.
+
+def ficha_clienta(rows, vinculadas_cli, pagos_cli, calzada):
+    """Estado de una clienta en BO y en Mercado Pago, y el detalle para sus tickets."""
+    bo = estado_bo(rows)
+    vigente = max(rows, key=lambda r: (RANGO_BO.get(r.get("estado"), 0),
+                                       r.get("expiracion", ""), r.get("inicio", "")))
+    reales = [m for m in vinculadas_cli.values() if not es_prueba(m.get("reason"))]
+    mp = resumen_mp(reales)
+    autorizadas = [m for m in reales if m.get("status") == "authorized"]
+    pagados = sorted(
+        (p for p in pagos_cli if p.get("estado") == "paid"),
+        key=lambda p: p.get("fecha de pago") or p.get("fecha de alta", ""))
+    ultimo = pagados[-1] if pagados else None
+    expira = fecha(vigente.get("expiracion"))
+
+    datos = [
+        ("BO", f"{ESTADO_BO.get(bo, bo)} · plan {vigente.get('plan de arriendo') or '-'} · "
+               f"ciclo {dia(fecha(vigente.get('inicio')))} al {dia(expira)} · "
+               f"{len(rows)} ciclo(s) en BO"),
+        ("Suscripción BO (ciclo vigente)", vigente.get("id") or "-"),
+    ]
+    # En detalle: las autorizadas y pausadas, y las 2 ultimas del resto (canceladas y
+    # checkouts pendientes, que suelen ser muchas); de las demas, solo cuantas son.
+    orden = sorted(reales, key=lambda m: m.get("last_modified") or m.get("date_created", ""))
+    vivas = [m for m in orden if m.get("status") in ("authorized", "paused")]
+    resto = [m for m in orden if m.get("status") not in ("authorized", "paused")]
+    for m in vivas + resto[-2:]:
+        datos.append(("Mercado Pago", f"{ESTADO_MP.get(m.get('status'), m.get('status'))} · "
+                      f"{m.get('reason') or '-'} · {pesos(m.get('transaction_amount'))} · "
+                      f"creada {dia(fecha(m.get('date_created')))} · "
+                      f"últ. cambio {dia(fecha(m.get('last_modified')))} · {m.get('id')}"))
+    if len(resto) > 2:
+        otras = Counter(ESTADO_MP.get(m.get("status"), m.get("status")) for m in resto[:-2])
+        datos.append(("Otras en Mercado Pago", ", ".join(
+            f"{n} {estado}{'s' if n > 1 else ''}" for estado, n in otras.most_common())))
+    if not reales:
+        datos.append(("Mercado Pago", "sin suscripción vinculada (por ID de suscripción, "
+                                      "referencia de pago ni correo)"))
+    if calzada:
+        datos.append(("Vínculo con MP", "por monto y fecha del primer pago (sin referencia)"))
+    datos.append(("Último pago en BO", (
+        f"{dia(fecha(ultimo.get('fecha de pago')) or fecha(ultimo.get('fecha de alta')))} · "
+        f"{ultimo.get('metodo') or '-'} · {pesos(ultimo.get('monto (clp)'))}")
+        if ultimo else "ninguno registrado"))
+    return {"bo": bo, "vigente": vigente, "reales": reales, "mp": mp,
+            "autorizadas": autorizadas, "ultimo": ultimo, "expira": expira, "datos": datos}
+
+
+def chequear_suscripciones(subs, pagos, preaps, clientes, ahora):
+    filas, pagos_de, vinculadas, calzadas, _correos = vincular_clientas(subs, pagos, preaps,
+                                                                        clientes)
     alertas = []
     for cli, rows in filas.items():
         nombre = " ".join((rows[0].get("cliente") or "").split()) or "(sin nombre)"
         if es_prueba(nombre):
             continue
-        bo = estado_bo(rows)
-        vigente = max(rows, key=lambda r: (RANGO_BO.get(r.get("estado"), 0),
-                                           r.get("expiracion", ""), r.get("inicio", "")))
-        reales = [m for m in vinculadas[cli].values() if not es_prueba(m.get("reason"))]
-        mp = resumen_mp(reales)
-        autorizadas = [m for m in reales if m.get("status") == "authorized"]
-        pagados = sorted(
-            (p for p in pagos_de.get(cli, []) if p.get("estado") == "paid"),
-            key=lambda p: p.get("fecha de pago") or p.get("fecha de alta", ""))
-        ultimo = pagados[-1] if pagados else None
-        expira = fecha(vigente.get("expiracion"))
-
-        datos = [
-            ("BO", f"{ESTADO_BO.get(bo, bo)} · plan {vigente.get('plan de arriendo') or '-'} · "
-                   f"ciclo {dia(fecha(vigente.get('inicio')))} al {dia(expira)} · "
-                   f"{len(rows)} ciclo(s) en BO"),
-            ("Suscripción BO (ciclo vigente)", vigente.get("id") or "-"),
-        ]
-        # En detalle: las autorizadas y pausadas, y las 2 ultimas del resto (canceladas y
-        # checkouts pendientes, que suelen ser muchas); de las demas, solo cuantas son.
-        orden = sorted(reales, key=lambda m: m.get("last_modified") or m.get("date_created", ""))
-        vivas = [m for m in orden if m.get("status") in ("authorized", "paused")]
-        resto = [m for m in orden if m.get("status") not in ("authorized", "paused")]
-        for m in vivas + resto[-2:]:
-            datos.append(("Mercado Pago", f"{ESTADO_MP.get(m.get('status'), m.get('status'))} · "
-                          f"{m.get('reason') or '-'} · {pesos(m.get('transaction_amount'))} · "
-                          f"creada {dia(fecha(m.get('date_created')))} · "
-                          f"últ. cambio {dia(fecha(m.get('last_modified')))} · {m.get('id')}"))
-        if len(resto) > 2:
-            otras = Counter(ESTADO_MP.get(m.get("status"), m.get("status")) for m in resto[:-2])
-            datos.append(("Otras en Mercado Pago", ", ".join(
-                f"{n} {estado}{'s' if n > 1 else ''}" for estado, n in otras.most_common())))
-        if not reales:
-            datos.append(("Mercado Pago", "sin suscripción vinculada (por ID de suscripción, "
-                                          "referencia de pago ni correo)"))
-        if cli in calzadas:
-            datos.append(("Vínculo con MP", "por monto y fecha del primer pago (sin referencia)"))
-        datos.append(("Último pago en BO", (
-            f"{dia(fecha(ultimo.get('fecha de pago')) or fecha(ultimo.get('fecha de alta')))} · "
-            f"{ultimo.get('metodo') or '-'} · {pesos(ultimo.get('monto (clp)'))}")
-            if ultimo else "ninguno registrado"))
+        ficha = ficha_clienta(rows, vinculadas[cli], pagos_de.get(cli, []), cli in calzadas)
+        bo, mp, autorizadas = ficha["bo"], ficha["mp"], ficha["autorizadas"]
+        ultimo, expira, datos = ficha["ultimo"], ficha["expira"], ficha["datos"]
         base = f"{slug(nombre)}"
 
         if len(autorizadas) >= 2 and bo in ("active", "trial"):
@@ -387,6 +420,8 @@ def chequear_suscripciones(subs, pagos, preaps, clientes, ahora):
                 "reactivarla en BO para que tenga su ciclo.",
                 datos, prioridad="2"))
     return alertas
+
+
 
 
 # ------------------------------------------------------------------------------ cobros
@@ -517,10 +552,181 @@ def chequear_arriendos(arriendos, pedidos, devoluciones, clientes, ahora):
     return alertas
 
 
+# --------------------------------------------------------------------------- contratos
+
+def dia_odoo(valor):
+    """Fecha de Odoo ('2026-12-07') -> date, o None."""
+    try:
+        return datetime.strptime(valor, "%Y-%m-%d").date() if valor else None
+    except (TypeError, ValueError):
+        return None
+
+
+def texto_dia(d):
+    return d.strftime("%d-%m-%Y") if d else "sin fecha"
+
+
+def linea_contrato(c):
+    estado = c.get("subscription_state")
+    texto = (f"{c.get('name')} · {ESTADO_ODOO.get(estado, estado)} · próxima factura "
+             f"{texto_dia(dia_odoo(c.get('next_invoice_date')))}")
+    if c.get("end_date"):
+        texto += f" · término {texto_dia(dia_odoo(c.get('end_date')))}"
+    return texto
+
+
+def indexar_contratos(contratos):
+    """Contratos de Odoo por ID de suscripción de BO, por correo y por nombre de la clienta."""
+    por_sub, por_correo, por_nombre = defaultdict(list), defaultdict(list), defaultdict(list)
+    for c in contratos:
+        if c.get("x_bo_subscription_id"):
+            por_sub[c["x_bo_subscription_id"]].append(c)
+        if c.get("email"):
+            por_correo[c["email"]].append(c)
+        if c.get("cliente"):
+            por_nombre[norm(c["cliente"])].append(c)
+    return por_sub, por_correo, por_nombre
+
+
+def chequear_renovaciones(contratos, ahora):
+    """Contratos vigentes cuya próxima factura venció hace GRACIA_DIAS o más: Odoo renueva el
+    contrato al publicar la boleta del período, y su revisión semanal de suscripciones lo
+    cierra sola al cumplirse el «Cierre automático» del plan."""
+    alertas = []
+    hoy = ahora.astimezone(TZ).date()
+    for c in contratos:
+        nombre = " ".join((c.get("cliente") or "").split()) or "(sin nombre)"
+        if c.get("subscription_state") != "3_progress" or es_prueba(nombre):
+            continue
+        prox, fin = dia_odoo(c.get("next_invoice_date")), dia_odoo(c.get("end_date"))
+        if not prox or (hoy - prox).days < GRACIA_DIAS or (fin and fin <= prox):
+            continue  # al dia, o con fecha de término antes de la próxima factura
+        dias = c.get("cierre_dias") or 0
+        cierre = prox + timedelta(days=dias) if dias else None
+        aviso = (f" Con el «Cierre automático» de su plan ({dias} días), la revisión semanal de "
+                 f"suscripciones de Odoo puede cerrarlo sola desde el {texto_dia(cierre)}."
+                 if cierre else "")
+        alertas.append(Alerta(
+            "contrato-renovacion-atrasada", f"contrato-renovacion-atrasada:{slug(c.get('name'))}",
+            f"Renovación atrasada desde el {texto_dia(prox)}: {c.get('name')} · {nombre}",
+            f"El contrato sigue vigente, pero su próxima factura es del {texto_dia(prox)} (hace "
+            f"{(hoy - prox).days} días) y no se ha renovado: Odoo lo renueva al publicar la boleta "
+            f"del período.{aviso}",
+            "Si la clienta pagó, emitir y publicar la boleta del período (Boletas por emitir). Si no "
+            "pagó, gestionar el cobro; si se fue, cerrar el contrato en Odoo con su fecha de "
+            "término.",
+            [("Contrato en Odoo", linea_contrato(c))],
+            prioridad="2" if cierre and (cierre - hoy).days <= 7 else "1"))
+    return alertas
+
+
+def chequear_contratos(contratos, subs, pagos, preaps, clientes):
+    """Contratos de Odoo que no calzan con lo que informan BO y Mercado Pago. El sync no
+    cierra, no pausa ni reabre contratos: estos tickets avisan para que lo decida una persona."""
+    filas, pagos_de, vinculadas, calzadas, correos = vincular_clientas(subs, pagos, preaps,
+                                                                       clientes)
+    por_sub, por_correo, por_nombre = indexar_contratos(contratos)
+    alertas = []
+    for cli, rows in filas.items():
+        nombre = " ".join((rows[0].get("cliente") or "").split()) or "(sin nombre)"
+        if es_prueba(nombre):
+            continue
+        suyos = {}
+        for r in rows:
+            for c in por_sub.get(r.get("id"), []):
+                suyos[c["id"]] = c
+            for c in por_correo.get((r.get("email") or "").lower(), []):
+                suyos[c["id"]] = c
+        for correo in correos.get(cli, ()):
+            for c in por_correo.get(correo, []):
+                suyos[c["id"]] = c
+        for c in por_nombre.get(cli, []):
+            suyos[c["id"]] = c
+        if not suyos:
+            continue  # sin contrato en Odoo: no hay nada que cerrar ni reabrir
+        ficha = ficha_clienta(rows, vinculadas[cli], pagos_de.get(cli, []), cli in calzadas)
+        bo, mp, expira = ficha["bo"], ficha["mp"], ficha["expira"]
+        en_mp = f"está {ESTADO_MP[mp]}" if mp in ESTADO_MP else "no hay una suscripción vinculada"
+
+        if bo in ("cancelled", "paused"):
+            for c in suyos.values():
+                estado = c.get("subscription_state")
+                if not (estado == "3_progress" or (bo == "cancelled" and estado == "4_paused")):
+                    continue
+                if c.get("end_date"):
+                    continue  # ya tiene fecha de término: alguien decidió cuándo se cierra
+                if mp == "authorized":
+                    que_hacer = ("Mercado Pago sigue autorizado a cobrarle: confirmar con la clienta. "
+                                 "Si se va, cancelar la suscripción en Mercado Pago y cerrar el "
+                                 "contrato en Odoo con la fecha de término de su último período "
+                                 "pagado; si sigue, reactivarla en BO.")
+                elif bo == "paused" and mp == "paused":
+                    que_hacer = ("Si la pausa es real, pausar el contrato en Odoo (o cerrarlo con su "
+                                 "fecha de término). Si la clienta sigue, reactivarla en BO y en "
+                                 "Mercado Pago.")
+                else:
+                    que_hacer = ("Si la baja es real, cerrar el contrato en Odoo con su motivo y la "
+                                 "fecha de término de su último período pagado. Si la clienta sigue, "
+                                 "reactivarla en BO.")
+                alertas.append(Alerta(
+                    "contrato-baja-pendiente", f"contrato-baja-pendiente:{slug(c.get('name'))}",
+                    f"{ESTADO_BO[bo].capitalize()} en BO y el contrato sigue "
+                    f"{ESTADO_ODOO.get(estado, estado)} en Odoo: {c.get('name')} · {nombre}",
+                    f"En BO la suscripción está {ESTADO_BO[bo]} (último ciclo hasta el "
+                    f"{dia(expira)}) y en Mercado Pago {en_mp}. El sync no cierra ni pausa "
+                    f"contratos: {c.get('name')} sigue {ESTADO_ODOO.get(estado, estado)} en Odoo.",
+                    que_hacer,
+                    [("Contrato en Odoo", linea_contrato(c))] + ficha["datos"],
+                    prioridad="2"))
+        elif bo in ("active", "trial") and mp == "authorized" \
+                and not any(c.get("subscription_state") == "3_progress" for c in suyos.values()):
+            alertas.append(Alerta(
+                "contrato-sin-vigente", f"contrato-sin-vigente:{slug(nombre)}",
+                f"{ESTADO_BO[bo].capitalize()} en BO y con cobro autorizado en Mercado Pago, sin "
+                f"contrato vigente en Odoo: {nombre}",
+                f"En BO la suscripción está {ESTADO_BO[bo]} (ciclo hasta el {dia(expira)}) y "
+                "Mercado Pago sigue autorizado a cobrarle, pero ningún contrato suyo está vigente "
+                "en Odoo, así que Odoo no genera sus boletas. El sync no reabre contratos.",
+                "Si la clienta sigue, reactivar su contrato en Odoo (o aprobar su alta en la "
+                "revisión del sync) con la fecha de la próxima factura. Si se fue, cancelar la "
+                "suscripción en Mercado Pago y en BO.",
+                [("Contratos en Odoo", "; ".join(linea_contrato(c) for c in suyos.values()))]
+                + ficha["datos"],
+                prioridad="2"))
+    return alertas
+
+
+def leer_contratos(call):
+    """Contratos del plan (OULAPLAN-) en Odoo, con el nombre y correo de la clienta y el
+    «Cierre automático» de su plan. Solo lectura."""
+    contratos = call(
+        "sale.order", "search_read",
+        [("is_subscription", "=", True), ("state", "=", "sale"), ("name", "=like", "OULAPLAN-%"),
+         ("subscription_state", "in", list(ESTADO_ODOO))],
+        fields=["name", "partner_id", "subscription_state", "next_invoice_date", "end_date",
+                "x_bo_subscription_id", "plan_id"])
+    socios, planes = {}, {}
+    ids = sorted({c["partner_id"][0] for c in contratos if c.get("partner_id")})
+    if ids:
+        socios = {s["id"]: s for s in call("res.partner", "read", ids, fields=["name", "email"])}
+    ids = sorted({c["plan_id"][0] for c in contratos if c.get("plan_id")})
+    if ids:
+        planes = {p["id"]: p for p in call("sale.subscription.plan", "read", ids,
+                                            fields=["auto_close_limit"])}
+    for c in contratos:
+        socio = socios.get(c["partner_id"][0], {}) if c.get("partner_id") else {}
+        plan = planes.get(c["plan_id"][0], {}) if c.get("plan_id") else {}
+        c["cliente"] = socio.get("name") or ""
+        c["email"] = (socio.get("email") or "").strip().lower()
+        c["cierre_dias"] = plan.get("auto_close_limit") or 0
+    return contratos
+
+
 # ------------------------------------------------------------------------------ calculo
 
-def calcular(ahora=None):
-    """Devuelve (alertas, tipos evaluados, grupos sin datos completos)."""
+def calcular(ahora=None, contratos=None):
+    """Devuelve (alertas, tipos evaluados, grupos sin datos completos). contratos: los de
+    leer_contratos(); sin ellos (p. ej. en ALERTAS_DRY_RUN) no se revisan los contratos."""
     ahora = ahora or datetime.now(timezone.utc)
     subs, pagos = leer_csv("subscriptions"), leer_csv("payments")
     preaps, clientes = leer_csv("mp_preapproval"), leer_csv("customers")
@@ -543,6 +749,12 @@ def calcular(ahora=None):
         evaluados.update(GRUPOS["Arriendos"])
     else:
         sin_datos.append("Arriendos")
+    if contratos is not None:
+        alertas += chequear_renovaciones(contratos, ahora)
+        evaluados.add("contrato-renovacion-atrasada")
+        if completo(subs) and completo(pagos) and completo(preaps):
+            alertas += chequear_contratos(contratos, subs, pagos, preaps, clientes)
+            evaluados.update({"contrato-baja-pendiente", "contrato-sin-vigente"})
 
     unicas = {}
     for a in alertas:
@@ -735,25 +947,36 @@ def sincronizar(call, uid, alertas, evaluados, cuando):
 def main():
     ahora = datetime.now(timezone.utc)
     cuando = ahora.astimezone(TZ).strftime("%d-%m-%Y %H:%M")
-    alertas, evaluados, sin_datos = calcular(ahora)
+    variables = all(os.environ.get(v) for v in ("ODOO_URL", "ODOO_DB", "ODOO_LOGIN",
+                                                "ODOO_API_KEY"))
+    call, uid, contratos = None, None, None
+    if not DRY_RUN and variables:
+        call, uid = conectar()
+        if not call:
+            print(f"ERROR: no se pudo conectar a Odoo: {uid}.")
+            sys.exit(1)
+        try:
+            contratos = leer_contratos(call)
+        except xmlrpc.client.Fault as exc:
+            # Sin el texto del error: podria traer datos de clientas.
+            print(f"Aviso: no se pudieron leer los contratos de Odoo (Fault {exc.faultCode}); "
+                  "esta corrida no revisa contratos.")
+    alertas, evaluados, sin_datos = calcular(ahora, contratos)
     por_grupo = Counter(GRUPO_DE[a.tipo] for a in alertas)
+    grupos = [g for g in GRUPOS if g not in sin_datos and (g != "Contratos" or contratos is not None)]
     print(f"Alertas del sync ({cuando}): {len(alertas)} hallazgo(s) — " + ", ".join(
-        f"{g.lower()} {por_grupo.get(g, 0)}" for g in GRUPOS if g not in sin_datos) + ".")
+        f"{g.lower()} {por_grupo.get(g, 0)}" for g in grupos) + ".")
     for tipo, n in sorted(Counter(a.tipo for a in alertas).items()):
         print(f"  {tipo}: {n}")
     if sin_datos:
         print(f"Sin datos completos para: {', '.join(sin_datos)} (no se crea ni resuelve nada "
               "de eso en esta corrida).")
     if DRY_RUN:
-        print("ALERTAS_DRY_RUN: no se toca Odoo.")
+        print("ALERTAS_DRY_RUN: no se toca Odoo (tampoco se revisan los contratos).")
         return
-    if not all(os.environ.get(v) for v in ("ODOO_URL", "ODOO_DB", "ODOO_LOGIN", "ODOO_API_KEY")):
+    if not variables:
         print("Faltan las variables de Odoo: no se crean tickets.")
         return
-    call, uid = conectar()
-    if not call:
-        print(f"ERROR: no se pudo conectar a Odoo: {uid}.")
-        sys.exit(1)
     try:
         sincronizar(call, uid, alertas, evaluados, cuando)
     except xmlrpc.client.Fault as exc:
