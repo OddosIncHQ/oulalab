@@ -10,12 +10,14 @@ junta lo que falta emitir y deja cada dato en el formato del portal, listo para 
 * Órdenes confirmadas sin factura: Book The Look, venta directa, subasta y contratos del plan
   que todavía no tienen el borrador del período.
 
-Cada fila dice si el pago está confirmado, para no emitir una boleta que no se cobró:
+Cada fila dice si el pago está confirmado, para no emitir una boleta que no se cobró. Mandan
+los pagos registrados en Odoo, que se concilian con la cartola de Mercado Pago y el Banco de
+Chile; lo que informa el BO solo se muestra como aviso:
 
+* la boleta ya está conciliada con un pago de banco o caja;
 * pago en línea realizado en Odoo (subastas y ventas directas);
-* nota del pago BO en estado "paid" con la misma referencia de Mercado Pago que la factura
-  del período (la escribe el sync en el contrato);
-* liberación del pago en la cartola de Mercado Pago (cobros recurrentes).
+* un pago de la clienta todavía sin asociar, por el total, que le corresponde a esta boleta
+  según "un pago por período, en orden" (el panel lo asocia al publicar la boleta).
 
 También marca los borradores que ya tienen folio (falta publicarlos) y los que ya tienen una
 boleta publicada para el mismo período u orden (para no duplicar). Una fila sale de la lista
@@ -25,7 +27,7 @@ Las filas "Lista para emitir" con borrador se pueden aprobar para que el robot d
 emita (ver boleta_robot.py).
 """
 import logging
-from datetime import timedelta
+from datetime import date, timedelta
 
 from odoo import _, api, fields, models
 
@@ -39,6 +41,9 @@ PREFIJOS_ORDEN = ('OULAPLAN-', 'BTL-RO-', 'LIQVTA-', 'LIQSUB-')
 # Una boleta publicada del mismo cliente cuyo período parte a menos de estos días es del
 # mismo mes (el día de cobro se corre de un mes a otro).
 DIAS_MISMO_PERIODO = 10
+# Diarios donde quedan los pagos de las clientas: banco (cartola de Mercado Pago, Banco de
+# Chile) y caja.
+DIARIOS_PAGO = ('bank', 'cash')
 ESTADOS = [
     ('lista', 'Lista para emitir'),
     ('folio', 'Folio ingresado: falta publicar'),
@@ -434,8 +439,53 @@ class OulalabBoletaPendiente(models.Model):
     # Pago y duplicados
     # ------------------------------------------------------------------
     def _estado_pago(self, move, orden, tipo):
-        """(estado, texto). El contrato del plan guarda la referencia de su PRIMER pago, así que
-        para el plan solo vale la de la factura del período (el sync la estampa por período)."""
+        """(estado, texto). Mandan los pagos registrados en Odoo, que se concilian con la cartola
+        de Mercado Pago y el Banco de Chile; el BO solo informa (tuvo muchos errores). Lista
+        para emitir si:
+
+        1. la boleta ya está conciliada con un pago de banco o caja (Odoo 19 conserva la
+           conciliación al volver una factura a borrador);
+        2. hay un pago en línea realizado en Odoo: la transacción de la orden (en el plan, solo
+           una de esta factura, porque el contrato guarda la de su primer pago);
+        3. la clienta tiene un pago sin asociar, por el total, que le corresponde a esta boleta
+           según "un pago por período, en orden" (el panel lo asocia al publicarla).
+
+        Sin pago en Odoo, la fila dice lo que se sabe por la referencia del pago, pero nunca
+        queda lista para emitir."""
+        if move:
+            pagos = self._pagos_conciliados(move)
+            if pagos:
+                if move.payment_state in ('paid', 'in_payment'):
+                    return 'lista', f'Pago conciliado en Odoo: {self._describir_pagos(pagos)}.'
+                return 'revisar', (f'Pago parcial conciliado en Odoo '
+                                   f'({self._describir_pagos(pagos)}): falta '
+                                   f'{self._pesos(move.amount_residual)}.')
+
+        fuente = move if tipo == 'plan' else orden
+        if fuente and 'transaction_ids' in fuente._fields:
+            transaccion = fuente.transaction_ids.filtered(lambda t: t.state == 'done')[:1]
+            if transaccion:
+                return 'lista', f'Pagado en línea ({transaccion.reference}).'
+
+        if move:
+            pago = self._pago_para_boleta(move)
+        elif orden:
+            cliente = orden.partner_id.commercial_partner_id
+            cuenta = cliente.with_company(orden.company_id).property_account_receivable_id
+            pago = self._pagos_sin_asociar(cliente, orden.company_id, orden.amount_total,
+                                           cuenta)[:1]
+        else:
+            pago = None
+        if pago:
+            return 'lista', (f'Pago en Odoo sin asociar: {self._describir_pagos(pago)}. '
+                             'Se asocia al publicar la boleta.')
+        return self._pago_fuera_de_odoo(move, orden, tipo)
+
+    def _pago_fuera_de_odoo(self, move, orden, tipo):
+        """(estado, texto) cuando Odoo no tiene el pago: lo que se sabe por la referencia del pago
+        (la liberación en la cartola de Mercado Pago aún sin conciliar con la clienta, o lo que
+        informa el BO). El contrato del plan guarda la referencia de su PRIMER pago, así que para
+        el plan solo vale la de la factura del período."""
         refs = []
         if move and 'x_bo_mp_external_ref' in move._fields and move.x_bo_mp_external_ref:
             refs.append(move.x_bo_mp_external_ref.strip())
@@ -444,41 +494,123 @@ class OulalabBoletaPendiente(models.Model):
             refs.append(orden.x_bo_mp_external_ref.strip())
         refs = list(dict.fromkeys(ref for ref in refs if ref))
 
-        if orden and 'transaction_ids' in orden._fields:
-            transaccion = orden.transaction_ids.filtered(lambda t: t.state == 'done')[:1]
-            if transaccion:
-                return 'lista', f'Pagado en línea ({transaccion.reference}).'
+        cartola = self.env['account.bank.statement.line'].sudo()
+        for ref in refs:
+            mp_id = fmt.mp_payment_id(ref)
+            if not mp_id:
+                continue
+            liberacion = cartola.search([('payment_ref', 'ilike', f'#{mp_id}'),
+                                         ('amount', '>', 0), ('is_reconciled', '=', False)],
+                                        limit=1)
+            if liberacion:
+                return 'revisar', (f'El pago está en la cartola de Mercado Pago '
+                                   f'({liberacion.payment_ref}, {liberacion.date:%d-%m-%Y}) '
+                                   'pero sin conciliar: concílialo con la clienta en Odoo.')
 
         mensajes = self.env['mail.message'].sudo()
-        cartola = self.env['account.bank.statement.line'].sudo()
         donde = [('model', '=', 'sale.order')]
         if orden:
             donde.append(('res_id', '=', orden.id))
-        otros_estados = []
+        informados = []
         for ref in refs:
-            for mensaje in mensajes.search(donde + [('body', 'ilike', ref)],
-                                           order='date desc, id desc', limit=10):
-                hallado = fmt.estado_nota_pago(mensaje.body, ref)
-                if not hallado:
-                    continue
-                estado_bo, fecha_iso = hallado
-                if estado_bo == 'paid':
-                    dia = fmt.dia_chile(fecha_iso)
-                    cuando = f' el {dia:%d-%m-%Y}' if dia else ''
-                    return 'lista', f'Pagado según BO{cuando} (ref. {ref}).'
-                otros_estados.append(estado_bo)
-            mp_id = fmt.mp_payment_id(ref)
-            if mp_id:
-                liberacion = cartola.search([('payment_ref', 'ilike', f'#{mp_id}'),
-                                             ('amount', '>', 0)], limit=1)
-                if liberacion:
-                    return 'lista', (f'Liberado en Mercado Pago el {liberacion.date:%d-%m-%Y} '
-                                     f'(pago {mp_id}).')
-        if otros_estados:
-            return 'sin_pago', f"BO informa el pago como '{otros_estados[0]}' (ref. {refs[0]})."
+            hallados = [fmt.estado_nota_pago(mensaje.body, ref)
+                        for mensaje in mensajes.search(donde + [('body', 'ilike', ref)],
+                                                       order='date desc, id desc', limit=10)]
+            hallados = [hallado for hallado in hallados if hallado]
+            if hallados:
+                pagado = next((hallado for hallado in hallados if hallado[0] == 'paid'), None)
+                informados.append((ref, *(pagado or hallados[0])))
+        pagado = next((info for info in informados if info[1] == 'paid'), None)
+        if pagado:
+            ref, _estado_bo, fecha_iso = pagado
+            dia = fmt.dia_chile(fecha_iso)
+            cuando = f' del {dia:%d-%m-%Y}' if dia else ''
+            return 'sin_pago', (f'BO informa el pago{cuando} (ref. {ref}), pero no está en Odoo: '
+                                'revisa la cartola de Mercado Pago.')
+        if informados:
+            ref, estado_bo, _fecha = informados[0]
+            return 'sin_pago', f"BO informa el pago como '{estado_bo}' (ref. {ref})."
         if tipo == 'plan':
-            return 'sin_pago', 'Sin pago de Mercado Pago registrado para este período.'
-        return 'revisar', 'Sin referencia de pago en Odoo: revisa el cobro en Mercado Pago.'
+            return 'sin_pago', 'Sin pago registrado en Odoo para este período.'
+        return 'revisar', 'Sin pago registrado en Odoo: revisa el cobro en Mercado Pago.'
+
+    @api.model
+    def _pagos_conciliados(self, move):
+        """Pagos de banco o caja (cartola de Mercado Pago, Banco de Chile) conciliados con la
+        cuenta por cobrar de la boleta."""
+        por_cobrar = move.line_ids.filtered(lambda l: l.account_type == 'asset_receivable')
+        return por_cobrar.matched_credit_ids.credit_move_id.filtered(
+            lambda l: l.journal_id.type in DIARIOS_PAGO)
+
+    @api.model
+    def _pagos_sin_asociar(self, cliente, compania, total, cuentas):
+        """Pagos de la clienta registrados en Odoo (cartola de Mercado Pago, Banco de Chile, caja)
+        que todavía no están asociados a ninguna factura: saldo a favor en su cuenta por cobrar,
+        por el total de la boleta. Del más antiguo al más nuevo."""
+        Linea = self.env['account.move.line'].sudo()
+        if not cliente or not cuentas:
+            return Linea
+        lineas = Linea.search([
+            ('company_id', '=', compania.id),
+            ('account_id', 'in', cuentas.ids),
+            ('partner_id', 'child_of', cliente.id),
+            ('parent_state', '=', 'posted'),
+            ('reconciled', '=', False),
+            ('amount_residual', '<', 0),
+            ('journal_id.type', 'in', DIARIOS_PAGO),
+        ], order='date, id')
+        moneda = compania.currency_id
+        return lineas.filtered(lambda l: moneda.compare_amounts(-l.amount_residual, total) == 0)
+
+    @api.model
+    def _pago_para_boleta(self, move):
+        """El pago sin asociar que le corresponde a la boleta según "un pago por período, en
+        orden" (ver fmt.emparejar_en_orden): las boletas de la clienta todavía sin pago y del
+        mismo total, en borrador o publicadas, se ordenan por el inicio del período de la glosa,
+        y los pagos por fecha. Vacío si no le toca ninguno."""
+        cuentas = move.line_ids.filtered(lambda l: l.account_type == 'asset_receivable').account_id
+        pagos = self._pagos_sin_asociar(move.commercial_partner_id, move.company_id,
+                                        move.amount_total, cuentas)
+        if not pagos:
+            return pagos
+        moneda = move.company_id.currency_id
+        otras = self.env['account.move'].sudo().search([
+            ('id', '!=', move.id),
+            ('move_type', '=', 'out_invoice'),
+            ('state', 'in', ('draft', 'posted')),
+            ('company_id', '=', move.company_id.id),
+            ('commercial_partner_id', '=', move.commercial_partner_id.id),
+            ('l10n_latam_document_type_id', '=', move.l10n_latam_document_type_id.id),
+            ('payment_state', '=', 'not_paid'),
+        ]).filtered(lambda m: moneda.compare_amounts(m.amount_total, move.amount_total) == 0)
+        periodos = [(self._inicio_periodo(boleta), boleta.id) for boleta in otras | move]
+        pares = fmt.emparejar_en_orden(periodos, [(pago.date, pago.id) for pago in pagos])
+        return pagos.filtered(lambda pago: pago.id == pares.get(move.id))
+
+    @api.model
+    def _inicio_periodo(self, move):
+        """Inicio del período de la glosa ("1 mes … hasta …"); si no tiene, la fecha de la
+        factura."""
+        for linea in move.invoice_line_ids:
+            periodo = fmt.periodo_glosa(linea.name)
+            if periodo:
+                return periodo[1]
+        return move.invoice_date or move.date or date.max
+
+    @api.model
+    def _describir_pagos(self, lineas):
+        """'Liberación de dinero #123, 16-12-2026 (Banco Mercado Pago)' por cada pago."""
+        partes = []
+        for linea in lineas:
+            movimiento = linea.move_id.statement_line_id
+            texto = (movimiento.payment_ref if movimiento else '') or linea.move_id.ref \
+                or linea.name or linea.move_id.name
+            partes.append(f'{texto}, {linea.date:%d-%m-%Y} ({linea.journal_id.name})')
+        return '; '.join(partes)
+
+    @api.model
+    def _pesos(self, monto):
+        return '$' + f'{abs(monto or 0):,.0f}'.replace(',', '.')
 
     def _boleta_publicada(self, move, orden, tipo):
         """Boleta publicada (y no anulada) que ya cubre lo mismo que el borrador."""

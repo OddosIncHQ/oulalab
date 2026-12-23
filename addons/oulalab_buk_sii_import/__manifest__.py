@@ -1,6 +1,6 @@
 {
     'name': 'Oulalab - Importador BUK, SII (RCV/BHE/DTE XML) y Mercado Pago',
-    'version': '1.7.5',
+    'version': '1.8.0',
     'category': 'Accounting/Localizations',
     'summary': 'Importa remuneraciones BUK (.xlsx), SII RCV (.csv) / BHE (.xls) / DTE recibidos (.xml/.zip) y Mercado Pago (settlement_v2.csv y cartola: Reporte de Liberaciones)',
     'description': '''
@@ -15,10 +15,12 @@
         - Cartola de Mercado Pago desde el Reporte de Liberaciones: crea en el diario bancario MP solo los movimientos que faltan (cobros con su comisión, devoluciones, pagos, préstamos, retiros) y cuadra el saldo.
         - Integración opcional vía API (SimpleAPI-RCV) con sincronización manual y automática (cron).
         - Boletas por emitir: lista de borradores de boleta y órdenes pagadas sin boleta, con los datos en el formato
-          del portal de boletas de Mercado Pago listos para copiar, y el estado del pago de cada una.
+          del portal de boletas de Mercado Pago listos para copiar, y el estado del pago de cada una según los
+          pagos registrados en Odoo (cartola de Mercado Pago y banco), un pago por período y en orden.
         - Emisión de boletas en el portal de Mercado Pago: las boletas listas se aprueban en Odoo; en modo
           asistido, el asistente del iPad (scripts/boletas_mp_robot/ipad) llena el formulario del portal, la
-          persona emite y el folio vuelve a Odoo, que publica el borrador. (El robot de una VM queda para pruebas.)
+          persona emite y el folio vuelve a Odoo, que publica el borrador y le asocia el pago que le corresponde.
+          (El robot de una VM queda para pruebas.)
         - Compatible con localización chilena (l10n_cl, l10n_cl_edi) y campos de oulalab_bo_sync / Odoo Studio.
     ''',
     'author': 'Oulalab Chile SpA',
