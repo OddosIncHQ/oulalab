@@ -107,6 +107,22 @@ API Key de este navegador**. También puedes revocarla en Odoo.
 La API Key queda guardada en Tampermonkey, en ese navegador. Cada equipo (iPad o PC) tiene la
 suya: puedes crear una API Key por equipo y revocarlas por separado en Odoo.
 
+## Instalación en un PC (Chrome o Edge, una vez)
+
+1. **Extensión:** instala **Tampermonkey** desde la tienda de extensiones del navegador (Chrome
+   Web Store o Complementos de Edge).
+2. **Permiso:** haz clic derecho en el ícono de Tampermonkey › **Administrar extensión** (o
+   **Detalles**) y activa **Permitir scripts de usuario**. En versiones de Chrome o Edge anteriores
+   a la 138, activa en cambio el **Modo de desarrollador** en `chrome://extensions`.
+3. **Script:** abre la dirección del script (la misma del paso 3 del iPad). Tampermonkey muestra
+   su página de instalación: **Instalar**.
+4. **API Key y conexión:** igual que en el iPad (pasos 4 a 6). El script ya declara los sitios
+   `odoo.com`. Si Tampermonkey pregunta si puede conectarse a otro sitio (por ejemplo, el dominio
+   propio de tu Odoo), elige **Permitir siempre el dominio**.
+
+La API Key queda guardada en Tampermonkey, en ese navegador. Cada navegador (iPad o PC) tiene la
+suya: puedes crear una API Key por equipo y revocarlas por separado en Odoo.
+
 ## Problemas comunes
 
 | El panel dice | Qué hacer |

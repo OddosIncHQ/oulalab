@@ -446,3 +446,22 @@ test('funciona con extensiones que responden por onload (Tampermonkey en un PC)'
     await ctx.close();
   }
 });
+
+test('funciona con extensiones que responden por onload (Tampermonkey en un PC)', { skip: sinChrome }, async () => {
+  const { ctx, page, odoo } = await abrir({ estiloGM: 'avisos' });
+  try {
+    await esperarTexto(page, 'BTL-RO-20261209005');
+    await boton(page, 'llenar', '[data-id="1"]').click();
+    await esperarTexto(page, 'Formulario listo');
+    await page.locator('#previsualizar').click();
+    await page.locator('#emitir').click();
+    await page.locator('#si').click();
+    await esperarTexto(page, '17046');
+    await boton(page, 'registrar').click();
+    await esperarTexto(page, 'BEL 017046 quedó publicada en Odoo');
+    assert.deepEqual(odoo.llamadas.map((l) => l.metodo),
+      ['asistente_pendientes', 'asistente_tomar', 'asistente_folio']);
+  } finally {
+    await ctx.close();
+  }
+});
