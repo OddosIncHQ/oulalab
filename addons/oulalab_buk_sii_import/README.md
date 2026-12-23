@@ -34,16 +34,22 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
   directa, subasta y contratos del plan que todavía no tienen el borrador del período).
 - **Receptor:** RUT, nombre, dirección, comuna y correo del cliente. Si la boleta lleva RUT y
   el cliente no tiene dirección, la fila lo avisa (el portal la exige).
-- **Detalle:** código = código del producto (referencia interna): el plan ("202605PREMIUM") o
-  la prenda ("PV26SHN-…"). Plan: "1 mes 04112026 hasta 03122026", sacado de la glosa del
-  período. Book The Look: "1000342 Conjunto Tavira" y debajo "Arriendo conjunto Tavira" (venta
-  directa y subasta: "Venta …"). Montos con IVA. El descuento va también como porcentaje
+- **Detalle:** código = código de barras del producto o, si no tiene, su referencia interna:
+  el plan ("202605PREMIUM") o la prenda. El portal acepta hasta 15 caracteres: si no cabe, se
+  quitan los ceros a la izquierda del correlativo final, dejando al menos dos dígitos
+  (DRSALPMADMDM00002 → DRSALPMADMDM02; …MDM00123 → …MDM123). Si aun así no cabe, se corta el
+  texto antes del correlativo y la fila lo avisa. Plan: "1 mes 04112026 hasta 03122026",
+  sacado de la glosa del período. Book The Look: "1000342 Conjunto Tavira" y debajo "Arriendo
+  conjunto Tavira" (venta directa y subasta: "Venta …"). Montos con IVA. El descuento va también como porcentaje
   ("% Dcto.", que es lo que pide el portal); si el porcentaje no da el mismo monto, la fila lo
   avisa.
 - **Precio de Book The Look:** valor unitario = precio público de la prenda (su precio de
   arriendo en Odoo) y la diferencia con lo cobrado como descuento. Si la prenda no tiene precio
-  de arriendo y la clienta era suscriptora activa, el precio público se calcula como lo cobrado
-  más el 20 % de rebaja de suscriptora (solo si da un precio redondo), y la fila lo avisa.
+  de arriendo y la clienta tenía tarifa de suscriptora, el precio público se calcula como lo
+  cobrado más el 20 % de rebaja (solo si da un precio redondo), y la fila lo avisa. Un BTL es un
+  arriendo puntual y no exige ser suscriptora; tiene la tarifa quien tiene un contrato del plan
+  activo al reservar (la fecha de la orden BTL-RO), sin fecha de término o con término más de
+  15 días después de la reserva.
 - **Referencia:** CONTRATO / OULAPLAN202611 / 04087, o CONTRATO / BTLRO2026 / 1000342 (prefijo y
   número del pedido del arriendo).
 - **Estado** (mandan los pagos registrados en Odoo, que se concilian con la cartola de Mercado
