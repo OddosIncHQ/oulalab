@@ -57,6 +57,13 @@ emitir y deja cada dato en el formato del portal, con un botón para copiarlo:
 La fila sale de la lista cuando la factura se publica con su folio o la orden queda facturada.
 La lista se actualiza al abrir el menú, con el botón **Actualizar** y cada 2 horas.
 
+**Folio y fecha de la boleta:** los pone el portal al emitirla; Odoo nunca numera una boleta
+(39 o 41) por su cuenta. La facturación automática de suscripciones (acción programada, usuario
+del sistema) deja la boleta del período en borrador, sin folio ni fecha, con una nota en el
+chatter. Antes la publicaba con el número siguiente de la secuencia y la fecha de la
+renovación, folios que no existían en el portal. Una boleta que ya trae su folio (la registra
+el panel o una persona) se publica como siempre, y la fecha es la del día de emisión.
+
 ### Emisión en el portal (asistente del iPad)
 
 Las filas "Lista para emitir" que tienen borrador se pueden **Aprobar para emitir**. Al aprobar
@@ -73,6 +80,22 @@ de emisión. La columna **Robot** muestra el estado y el detalle queda en
   presionó Emitir y algo no calzó). Nunca se reintenta sola.
 - *Cancelada*: se quitó la aprobación, dejó de estar lista, cambiaron sus datos o se publicó
   a mano.
+
+**Folio y PDF, solos:** después de Emitir, el portal muestra la boleta en la ventana
+"Visualización del DTE" (un PDF, sin el folio en el texto de la página). El panel manda ese PDF
+a Odoo, que lee el folio, la fecha, el RUT del emisor y del receptor y el total. Si todo calza
+con la emisión y la fecha es de hoy (o de anoche, si se emitió antes de medianoche), registra
+el folio, publica la boleta con esa fecha y le adjunta el PDF (queda como adjunto principal,
+con una nota en el chatter). Si algo no calza, no registra nada: el panel muestra el motivo y
+el folio leído (o el siguiente al último publicado) para registrarlo a mano, y el PDF se
+adjunta igual si dice ese folio. Si la ventana del portal muestra una boleta que ya está
+publicada en Odoo sin su PDF (por ejemplo, abierta desde Reportes), el panel se lo adjunta.
+
+El PDF del portal usa fuentes Type0 (Identity-H) con un mapa /ToUnicode. Si la librería de PDF
+de Odoo no encuentra la boleta en su texto (PyPDF2 1.26, en Python 3.10, lo devuelve vacío),
+Odoo usa su lector propio (`models/pdf_texto.py`), que arma el texto con esos mapas. Con la
+vista previa ("N° 0") en la ventana, el panel pide `asistente_probar_pdf`, que solo dice qué
+leyó Odoo (sin registrar nada), y avisa antes de emitir si no puede leerla.
 
 Antes de llenar, Odoo revisa que la boleta siga lista y con los mismos datos; el panel compara
 el total del formulario con Odoo, y Odoo rechaza un folio que ya esté en otra boleta. En

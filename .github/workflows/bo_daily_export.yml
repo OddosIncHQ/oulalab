@@ -12,6 +12,14 @@ on:
         description: 'Importar a Odoo al terminar'
         type: boolean
         default: true
+      buk_mes:
+        description: 'BUK: mes a bajar (AAAA-MM). Vacío = el mes anterior'
+        type: string
+        default: ''
+      buk_forzar:
+        description: 'BUK: bajarlo aunque ya esté en Odoo (prueba; Odoo no lo duplica)'
+        type: boolean
+        default: false
   schedule:
     # Horas en UTC: en invierno (UTC-4) cada carga corre una hora antes en Chile.
     - cron: '0 11 * * *'  # completa: 08:00 Chile (verano)
@@ -46,7 +54,7 @@ jobs:
 
       - name: Instalar dependencias
         run: |
-          pip install playwright requests
+          pip install playwright requests openpyxl
           playwright install chromium
           playwright install-deps chromium
 
@@ -57,8 +65,11 @@ jobs:
           BO_EXPORT_MODE: ${{ env.MODO }}
         run: python scripts/export_bo_csvs.py
 
+      # Mercado Pago corre en todas las corridas (también las livianas): el sync carga el
+      # settlement y la cartola en Odoo cada vez, así el saldo de la cuenta queda al día.
       - name: Exportar settlement de Mercado Pago (API, sin Google Auth)
-        if: env.MODO == 'completa'
+        # En las livianas un fallo de MP no marca la corrida como fallida (BO sí se cargó).
+        continue-on-error: ${{ env.MODO != 'completa' }}
         env:
           MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
           MP_REPORT_DAYS: '45'
@@ -68,11 +79,13 @@ jobs:
         # Cartola de la cuenta MP (cobros liberados, devoluciones, comisiones y retiros).
         # continue-on-error: si falla, el resto del export sigue; la cartola se completa
         # con la corrida siguiente (el importador no duplica movimientos ya cargados).
-        if: env.MODO == 'completa'
         continue-on-error: true
         env:
           MP_ACCESS_TOKEN: ${{ secrets.MP_ACCESS_TOKEN }}
           MP_RELEASE_DAYS: '45'
+          # Completa: espera hasta 15 min el reporte nuevo. Liviana: 5 min; si no llega, usa el
+          # más reciente (el que pidió la corrida anterior y MP terminó después).
+          MP_RELEASE_POLL_MAX: ${{ env.MODO == 'completa' && '60' || '20' }}
         run: python scripts/export_mp_release.py
 
       - name: Exportar preapproval (estado de suscripciones) de Mercado Pago
@@ -93,8 +106,30 @@ jobs:
           SII_MONTHS: '2'
         run: python scripts/export_sii_rcv.py
 
-      # BUK no se exporta aquí: el plan de BUK no incluye API. La centralización es
-      # mensual y se descarga a mano; se sube directo en Carga Diaria Contable.
+      # BUK no tiene API en el plan de OulaLab: un robot entra con un usuario de BUK y baja la
+      # Centralización Contable del mes cerrado (solo si Odoo todavía no la tiene y si el
+      # proceso de OulaLab del mes está Pagado): Remuneraciones → Procesos → mes → Contabilidad
+      # (regenera si no dice Actualizado) → Descargar. Del ZIP de todas las empresas se queda
+      # con la de OulaLab. Queda en buk_privado/, fuera de los artefactos (el repo es público),
+      # y la carga en borrador el paso de Odoo. Si BUK pide código, captcha o Google, se detiene
+      # y deja el diagnóstico en Odoo, nunca en GitHub. Sin los secretos BUK_* no hace nada.
+      - name: Bajar Centralización Contable de BUK (robot)
+        if: env.MODO == 'completa'
+        continue-on-error: true
+        env:
+          BUK_URL: ${{ secrets.BUK_URL }}
+          BUK_USUARIO: ${{ secrets.BUK_USUARIO }}
+          BUK_CLAVE: ${{ secrets.BUK_CLAVE }}
+          BUK_RUT_EMPRESA: ${{ secrets.SII_RUT_EMPRESA }}
+          BUK_MES: ${{ inputs.buk_mes }}
+          BUK_FORZAR: ${{ inputs.buk_forzar }}
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          ODOO_UID: '2'
+        run: python scripts/export_buk_centralizacion.py
+
       - name: Preparar carpeta de Contabilidad (settlement y cartola MP + RCV SII)
         if: always() && env.MODO == 'completa'
         run: |
@@ -104,41 +139,9 @@ jobs:
           cp bo_exports/RCV_* contabilidad/ 2>/dev/null || true
           ls -la contabilidad
 
-      # ZIP 1: módulo sync (oulalab_bo_sync). Solo CSVs operativos de BO; se excluyen
-      # los contables (mismos tokens que SKIP_TOKENS de scripts/import_to_odoo.py).
-      # Las livianas no suben ZIPs: importan directo y no dejan más copias de los datos.
-      - name: Subir ZIP para Sincronización BO (módulo sync)
-        uses: actions/upload-artifact@v4
-        if: always() && env.MODO == 'completa'
-        with:
-          name: sync-bo-${{ github.run_id }}
-          path: |
-            bo_exports/*.csv
-            bo_exports/*.csv.gz
-            !bo_exports/settlement*
-            !bo_exports/release*
-            !bo_exports/RCV_*
-            !bo_exports/*sii_*
-            !bo_exports/*mp_tax*
-          retention-days: 7
-
-      # ZIP 2: módulo de Contabilidad (oulalab_buk_sii_import > Carga Diaria Contable).
-      - name: Subir ZIP para Contabilidad (settlement y cartola MP + RCV SII)
-        uses: actions/upload-artifact@v4
-        if: always() && env.MODO == 'completa'
-        with:
-          name: contabilidad-${{ github.run_id }}
-          path: contabilidad/
-          retention-days: 7
-
-      - name: Subir capturas de depuración (solo si hubo fallos)
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: debug-${{ github.run_id }}
-          path: bo_debug/*.png
-          if-no-files-found: ignore
-          retention-days: 7
+      # Sin artefactos de GitHub: el repo es público y cualquiera con cuenta podía bajar los ZIP.
+      # Las copias del día (CSV de BO, contabilidad y capturas de error) se guardan en Odoo, en la
+      # app Documentos, carpeta privada "Sync diario" (último paso).
 
       - name: Importar a Odoo (sincronización automática)
         if: always() && env.IMPORTAR == 'true'
@@ -154,4 +157,41 @@ jobs:
           # all = aplicar todos los lotes válidos | safe = aplicar solo bajo riesgo
           # y dejar los financieros en revisión | none = solo crear lotes a revisar
           ODOO_SYNC_APPLY: safe
+          # Carga también el settlement y la cartola de Mercado Pago (Carga Diaria Contable).
+          ODOO_CARGA_MP: '1'
+          # Y la centralización de BUK, si el robot bajó un mes nuevo (en borrador).
+          ODOO_CARGA_BUK: '1'
         run: python scripts/import_to_odoo.py
+
+      # Alertas del sync: cruza los CSV de esta corrida (BO + preapproval de Mercado Pago) y
+      # deja un ticket por hallazgo en el equipo privado de Helpdesk «Alertas sync» (suscripción
+      # activa en BO sin cobro en MP o al revés, cobros rechazados, arriendos sin pedido o
+      # vencidos). Solo lee los archivos que ya se bajaron: no toca el BO. Los tickets no tienen
+      # contacto ni alias (a las clientas no les llega nada) y se resuelven solos cuando el
+      # hallazgo deja de aparecer. El log público solo trae conteos. Archivar el equipo en Odoo
+      # apaga las alertas.
+      - name: Alertas del sync (tickets en Odoo)
+        if: always() && env.IMPORTAR == 'true'
+        continue-on-error: true
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          ODOO_UID: '2'
+        run: python scripts/alertas_sync.py
+
+      # Copias privadas en Odoo Documentos (carpeta "Sync diario", solo para el dueño de la API
+      # key): la completa guarda los CSV de BO y el ZIP de Contabilidad (el que se sube a mano en
+      # la Carga Diaria Contable); cualquier corrida, las capturas de error. Las de más de 7 días
+      # van a la papelera de Documentos.
+      - name: Guardar copias del día en Odoo (privado)
+        if: always()
+        continue-on-error: true
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          ODOO_UID: '2'
+        run: python scripts/guardar_en_odoo.py

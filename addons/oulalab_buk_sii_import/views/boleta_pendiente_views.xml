@@ -159,10 +159,13 @@
         </field>
     </record>
 
-    <!-- El menú actualiza la lista antes de abrirla. -->
+    <!-- El menú actualiza la lista antes de abrirla. La lista es de solo lectura para los
+         usuarios (la arma Odoo), y Odoo 19 exige permiso de escritura en el modelo para correr
+         una acción de servidor sin grupos: por eso la acción declara el grupo de Contabilidad. -->
     <record id="action_boleta_pendiente_abrir" model="ir.actions.server">
         <field name="name">Boletas por emitir (portal MP)</field>
         <field name="model_id" ref="model_oulalab_boleta_pendiente"/>
+        <field name="group_ids" eval="[(4, ref('account.group_account_invoice'))]"/>
         <field name="state">code</field>
         <field name="code">action = model.action_abrir()</field>
     </record>

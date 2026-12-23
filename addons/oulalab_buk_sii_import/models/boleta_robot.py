@@ -24,6 +24,8 @@ En ambos casos:
 """
 import base64
 import binascii
+import hashlib
+import io
 import json
 import logging
 import re
@@ -33,8 +35,10 @@ from markupsafe import Markup
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
+from odoo.tools.pdf import PdfReader
 
 from . import boleta_formato as fmt
+from . import pdf_texto
 
 _logger = logging.getLogger(__name__)
 
@@ -72,6 +76,14 @@ MAX_ADJUNTO = 6 * 1024 * 1024  # bytes en base64
 
 def _ahora():
     return fields.Datetime.now()
+
+
+def _miles(numero):
+    """149000 -> '149.000', como lo muestra el portal."""
+    try:
+        return f'{int(numero):,}'.replace(',', '.')
+    except (TypeError, ValueError):
+        return '?'
 
 
 class OulalabBoletaRobot(models.Model):
@@ -367,9 +379,12 @@ class OulalabBoletaRobot(models.Model):
         return True
 
     @api.model
-    def asistente_folio(self, emision_id, folio):
-        """La persona emitió en el portal: el folio se escribe en el borrador y este se publica
-        con la fecha de hoy en Chile. Devuelve {'ok', 'folio', 'publicada', 'boleta', 'mensaje'}."""
+    def asistente_folio(self, emision_id, folio, archivo=None):
+        """La persona emitió en el portal y registra el folio a mano: se escribe en el borrador y
+        este se publica con la fecha de emisión. Si el panel manda también la boleta de la
+        ventana del portal (archivo: {'nombre', 'mimetype', 'datos' en base64}) y en ella se lee
+        ese folio, la fecha sale de la boleta y su PDF queda adjunto; si dice otro folio, no se
+        registra. Devuelve {'ok', 'folio', 'publicada', 'boleta', 'mensaje', 'pdf'}."""
         self._asistente_robot()
         emision = self._emision_bloqueada(emision_id)
         if not emision:
@@ -377,12 +392,184 @@ class OulalabBoletaRobot(models.Model):
         digitos = re.sub(r'\D', '', str(folio or ''))
         if not digitos or int(digitos) <= 0:
             raise UserError(_('El folio "%s" no es válido.', folio))
-        nuevo = f'{int(digitos):06d}'
+        pdf, lectura, _problema = self._leer_archivo(archivo) if archivo else (None, {}, '')
+        fecha, nota = None, ''
+        if pdf and lectura.get('folio'):
+            if lectura['folio'] != int(digitos):
+                raise UserError(_('La boleta de la ventana del portal es la N° %(p)s, no la '
+                                  '%(f)s: revisa el número.', p=lectura['folio'],
+                                  f=int(digitos)))
+            fecha = lectura.get('fecha')
+            diferencia = emision._problema_dte(lectura, revisar_fecha=False)
+            if diferencia:
+                # Es la boleta que se emitió con ese folio: se registra igual, con un aviso.
+                nota = _('Ojo, la boleta del portal no calza con el borrador: %s', diferencia)
+        else:
+            pdf = None  # sin el folio a la vista no se sabe de qué boleta es: no se adjunta
+        return self._registrar_asistente(emision, int(digitos), fecha=fecha, pdf=pdf, nota=nota)
+
+    @api.model
+    def asistente_dte(self, emision_id, archivo=None, texto=''):
+        """Después de Emitir, el panel manda la boleta que el portal muestra en la ventana
+        "Visualización del DTE": su PDF o, si la muestra como página, su texto. Odoo lee el
+        folio, la fecha, los RUT y el total; si calzan con la emisión (y la fecha es de hoy o de
+        anoche), registra el folio, publica la boleta con esa fecha y le adjunta el PDF.
+        Devuelve lo mismo que asistente_folio o {'ok': False, 'motivo', 'folio', 'sugerido',
+        'vista_previa'}: la vista previa ("N° 0") no es la boleta emitida, el panel sigue
+        esperando; con otro motivo, la persona revisa y registra a mano."""
+        self._asistente_robot()
+        emision = self._emision_bloqueada(emision_id)
+        if not emision:
+            raise UserError(_('La emisión %s ya no existe en Odoo.', emision_id))
+        if archivo:
+            pdf, lectura, problema = self._leer_archivo(archivo)
+        else:
+            pdf, lectura, problema = None, fmt.leer_dte(texto), ''
+        folio = lectura.get('folio')
+
+        def no(motivo):
+            # Sin folio leído se sugiere el siguiente al último publicado (la persona lo compara).
+            ultimo = 0 if folio else emision._ultimo_folio()
+            sugerido = folio or (ultimo + 1 if ultimo else '')
+            return {'ok': False, 'motivo': motivo, 'vista_previa': folio == 0,
+                    'folio': str(folio or ''), 'sugerido': str(sugerido)}
+
+        if problema:
+            return no(problema)
+        if folio == 0:
+            return no(_('La ventana muestra la vista previa (N° 0).'))
+        problema = emision._problema_dte(lectura)
+        if problema:
+            return no(problema)
+        try:
+            return self._registrar_asistente(emision, folio, fecha=lectura.get('fecha'), pdf=pdf)
+        except UserError as error:
+            return no(error.args[0] if error.args else str(error))
+
+    @api.model
+    def asistente_adjuntar_pdf(self, archivo):
+        """La ventana del portal muestra una boleta ya publicada en Odoo (por ejemplo, abierta
+        desde Reportes): su PDF se adjunta a esa boleta si el folio, el emisor, el receptor, el
+        total y la fecha calzan y si no lo tenía. Devuelve {'ok', 'boleta', 'nuevo', 'motivo'}."""
+        self._asistente_robot()
+        pdf, lectura, problema = self._leer_archivo(archivo)
+        no = {'ok': False, 'boleta': '', 'nuevo': False}
+        if problema:
+            return dict(no, motivo=problema)
+        if not lectura.get('folio'):
+            return dict(no, motivo=_('No se pudo leer el folio de la boleta.'))
+        Emision = self.env['oulalab.boleta.emision']
+        move = Emision._boleta_publicada(lectura)
+        if not move:
+            return dict(no, motivo=_('Odoo no tiene publicada la boleta N° %s.', lectura['folio']))
+        receptor = fmt.formato_rut(move.partner_id.vat) if lectura.get('rut_receptor') else ''
+        problema = Emision._problema_lectura(
+            lectura, tipo=move.l10n_latam_document_type_id.code,
+            rut_emisor=fmt.formato_rut(move.company_id.vat), total=round(move.amount_total),
+            rut_receptor=receptor, fechas=(move.invoice_date,) if move.invoice_date else None,
+            nombre=move.name)
+        if problema:
+            return dict(no, boleta=move.name, motivo=problema)
+        adjunto = Emision._adjuntar_pdf_boleta(pdf, move, f'{lectura["folio"]:06d}')
+        if adjunto:
+            move.message_post(
+                body=_('Copia en PDF de la boleta, tomada del portal de Mercado Pago.'),
+                attachment_ids=adjunto.ids, message_type='comment', subtype_xmlid='mail.mt_note')
+        return {'ok': True, 'boleta': move.name, 'nuevo': bool(adjunto), 'motivo': ''}
+
+    @api.model
+    def _leer_archivo(self, archivo):
+        """(bytes del PDF, lectura de la boleta, problema) del archivo que manda el panel."""
+        vacio = fmt.leer_dte('')
+        datos = (archivo or {}).get('datos') or ''
+        if not datos:
+            return None, vacio, _('El panel no mandó la boleta.')
+        if len(datos) > MAX_ADJUNTO:
+            return None, vacio, _('La boleta del portal pesa demasiado para adjuntarla.')
+        try:
+            crudo = base64.b64decode(datos, validate=True)
+        except (binascii.Error, ValueError):
+            return None, vacio, _('La boleta del portal llegó dañada.')
+        if not crudo.startswith(b'%PDF-'):
+            return None, vacio, _('La ventana del portal no muestra un PDF.')
+        texto, lector = self._leer_texto_pdf(crudo)
+        lectura = fmt.leer_dte(texto)
+        lectura.update(lector=lector, letras=len(texto))
+        return crudo, lectura, ''
+
+    @api.model
+    def _texto_pdf(self, crudo):
+        """Texto de las primeras páginas de un PDF ('' si no se puede leer)."""
+        return self._leer_texto_pdf(crudo)[0]
+
+    @api.model
+    def _leer_texto_pdf(self, crudo):
+        """(texto, lector) de las primeras páginas de un PDF. Primero con la librería de PDF de
+        Odoo; si en ese texto no aparece la boleta, con el lector propio (pdf_texto), que lee las
+        fuentes Type0 del portal aunque Odoo tenga PyPDF2 1.26, que las devuelve vacías.
+        lector: 'libreria', 'propio' o '' si ninguno encontró la boleta."""
+        try:
+            paginas = list(PdfReader(io.BytesIO(crudo), strict=False).pages)[:3]
+        except Exception as error:  # noqa: BLE001 - si no se lee, la persona registra a mano
+            _logger.info('Robot de boletas: no se pudo abrir el PDF del portal: %s', error)
+            return '', ''
+        partes = []
+        for pagina in paginas:
+            extraer = getattr(pagina, 'extract_text', None) or getattr(pagina, 'extractText', None)
+            try:
+                partes.append((extraer() if extraer else '') or '')
+            except Exception as error:  # noqa: BLE001 - se intenta con el lector propio
+                _logger.info('Robot de boletas: la librería no leyó el PDF del portal: %s', error)
+        texto = '\n'.join(partes)
+        if fmt.DTE_DOCUMENTO_RE.search(texto):
+            return texto, 'libreria'
+        try:
+            propio = '\n'.join(pdf_texto.texto_pagina(pagina) for pagina in paginas)
+        except Exception as error:  # noqa: BLE001 - si no se lee, la persona registra a mano
+            _logger.info('Robot de boletas: el lector propio no leyó el PDF del portal: %s', error)
+            propio = ''
+        if fmt.DTE_DOCUMENTO_RE.search(propio):
+            return propio, 'propio'
+        return texto or propio, ''
+
+    @api.model
+    def asistente_probar_pdf(self, archivo):
+        """Prueba de lectura que no registra nada: qué lee Odoo en la boleta que muestra la
+        ventana del portal (la vista previa, antes de emitir). ok si lee el folio (0 en la vista
+        previa), el emisor y el total. Devuelve {'ok', 'motivo', 'folio', 'fecha', 'total',
+        'emisor', 'receptor', 'letras', 'lector'}, sin RUT ni nombres."""
+        self._asistente_robot()
+        pdf, lectura, problema = self._leer_archivo(archivo)
+        ok = bool(pdf) and lectura.get('folio') is not None and bool(lectura.get('rut_emisor')) \
+            and lectura.get('total') is not None
+        if not problema and not ok:
+            problema = _('Odoo no encontró el folio, el emisor o el total en el PDF.')
+        return {
+            'ok': ok, 'motivo': problema, 'folio': lectura.get('folio'),
+            'fecha': fields.Date.to_string(lectura['fecha']) if lectura.get('fecha') else '',
+            'total': lectura.get('total'), 'emisor': bool(lectura.get('rut_emisor')),
+            'receptor': bool(lectura.get('rut_receptor')), 'letras': lectura.get('letras', 0),
+            'lector': lectura.get('lector', ''),
+        }
+
+    @api.model
+    def _registrar_asistente(self, emision, folio, fecha=None, pdf=None, nota=''):
+        """Folio emitido desde el iPad: se escribe en el borrador y este se publica con la fecha
+        de emisión (la de la boleta del portal o, si no se leyó, la de hoy en Chile)."""
+        nuevo = f'{int(folio):06d}'
         if emision.estado == 'emitida':
-            if emision.folio == nuevo:
-                return emision._resultado_asistente()  # doble toque: ya quedó registrada
-            raise UserError(_('%(o)s ya quedó emitida con el folio %(f)s.', o=emision.origen,
-                              f=emision.folio))
+            if emision.folio != nuevo:
+                raise UserError(_('%(o)s ya quedó emitida con el folio %(f)s.', o=emision.origen,
+                                  f=emision.folio))
+            # Doble toque o doble envío: ya quedó registrada; a lo más falta el PDF.
+            adjunto = pdf and emision.move_id and emision._adjuntar_pdf_boleta(
+                pdf, emision.move_id, nuevo)
+            if adjunto:
+                emision.move_id.message_post(
+                    body=_('Copia en PDF de la boleta, tomada del portal de Mercado Pago.'),
+                    attachment_ids=adjunto.ids, message_type='comment',
+                    subtype_xmlid='mail.mt_note')
+            return dict(emision._resultado_asistente(), pdf=bool(pdf and emision.move_id))
         if emision.estado not in ('en_proceso', 'revisar'):
             raise UserError(_('%(o)s está "%(e)s": no se le registra un folio.', o=emision.origen,
                               e=dict(ESTADOS_EMISION)[emision.estado]))
@@ -394,17 +581,18 @@ class OulalabBoletaRobot(models.Model):
                 ('id', '!=', move.id), ('state', '=', 'posted'),
                 ('company_id', '=', move.company_id.id),
                 ('l10n_latam_document_type_id', '=', move.l10n_latam_document_type_id.id),
-                ('name', 'in', [f'{prefijo} {nuevo}', f'{prefijo} {int(digitos)}']),
+                ('name', 'in', [f'{prefijo} {nuevo}', f'{prefijo} {int(folio)}']),
             ], limit=1)
             if otra:
                 raise UserError(_('El folio %(f)s ya está en %(b)s: revisa el número.', f=nuevo,
                                   b=otra.name))
         hoy = fields.Date.context_today(self.with_context(tz='America/Santiago'))
+        mensaje = _('Emitida desde el iPad con folio %s.', nuevo)
         emision._aplicar_resultado({
-            'estado': 'emitida', 'folio': nuevo, 'fecha': fields.Date.to_string(hoy),
-            'mensaje': _('Emitida desde el iPad con folio %s.', nuevo),
-        })
-        return emision._resultado_asistente()
+            'estado': 'emitida', 'folio': nuevo, 'fecha': fields.Date.to_string(fecha or hoy),
+            'mensaje': f'{mensaje} {nota}' if nota else mensaje,
+        }, pdf=pdf, nota=nota)
+        return dict(emision._resultado_asistente(), pdf=bool(pdf and move))
 
     @api.model
     def _cron_vigilar(self):
@@ -594,6 +782,90 @@ class OulalabBoletaEmision(models.Model):
         }
 
     # ------------------------------------------------------------------
+    # La boleta que muestra el portal (PDF de "Visualización del DTE")
+    # ------------------------------------------------------------------
+    @api.model
+    def _problema_lectura(self, lectura, tipo, rut_emisor, total, rut_receptor='', fechas=None,
+                          nombre=''):
+        """Por qué la boleta leída del portal no es la esperada ('' si calza)."""
+        if not lectura.get('folio'):
+            return _('No se pudo leer el folio en la boleta del portal.')
+        if bool(lectura.get('exenta')) != (tipo == '41'):
+            return _('La ventana muestra otro tipo de boleta.')
+        if not rut_emisor or lectura.get('rut_emisor') != rut_emisor:
+            return _('La boleta del portal es de otro emisor.')
+        if lectura.get('total') != total:
+            return _('El total de la boleta del portal ($%(p)s) no es el de %(n)s ($%(o)s).',
+                     p=_miles(lectura.get('total')), n=nombre, o=_miles(total))
+        if rut_receptor and lectura.get('rut_receptor') != rut_receptor:
+            return _('El RUT del receptor de la boleta del portal no es el de %s.', nombre)
+        if fechas and lectura.get('fecha') and lectura['fecha'] not in fechas:
+            return _('La boleta del portal tiene fecha %s.', lectura['fecha'].strftime('%d-%m-%Y'))
+        return ''
+
+    def _problema_dte(self, lectura, revisar_fecha=True):
+        """¿La boleta que mostró el portal es la de esta emisión? Mismo emisor, receptor y total,
+        y emitida hoy o anoche (hora de Chile). '' si calza."""
+        self.ensure_one()
+        move = self.move_id
+        receptor = json.loads(self.datos or '{}').get('receptor') or {}
+        hoy = fields.Date.context_today(self.with_context(tz='America/Santiago'))
+        return self._problema_lectura(
+            lectura, tipo=move.l10n_latam_document_type_id.code if move else '39',
+            rut_emisor=fmt.formato_rut((move.company_id if move else self.env.company).vat),
+            total=self.total, rut_receptor=fmt.formato_rut(receptor.get('rut')),
+            fechas=(hoy, hoy - timedelta(days=1)) if revisar_fecha else None,
+            nombre=self.origen or '')
+
+    def _ultimo_folio(self):
+        """Mayor folio publicado del tipo de documento y compañía de la emisión (0 si no hay)."""
+        self.ensure_one()
+        move = self.move_id
+        prefijo = move.l10n_latam_document_type_id.doc_code_prefix if move else ''
+        if not prefijo:
+            return 0
+        publicadas = self.env['account.move'].sudo().search_read([
+            ('state', '=', 'posted'), ('company_id', '=', move.company_id.id),
+            ('l10n_latam_document_type_id', '=', move.l10n_latam_document_type_id.id),
+            ('name', '=like', f'{prefijo} %'),
+        ], ['name'], order='name desc', limit=20)
+        numeros = [int(d) for d in (re.sub(r'\D', '', p['name']) for p in publicadas) if d]
+        return max(numeros, default=0)
+
+    @api.model
+    def _boleta_publicada(self, lectura):
+        """La boleta publicada en Odoo con el folio, tipo y emisor de la lectura (o vacío)."""
+        Move = self.env['account.move']
+        codigo = '41' if lectura.get('exenta') else '39'
+        tipo = self.env['l10n_latam.document.type'].sudo().search(
+            [('code', '=', codigo), ('country_id.code', '=', 'CL')], limit=1)
+        folio = lectura.get('folio')
+        if not tipo.doc_code_prefix or not folio:
+            return Move
+        boletas = Move.sudo().search([
+            ('state', '=', 'posted'), ('move_type', '=', 'out_invoice'),
+            ('l10n_latam_document_type_id', '=', tipo.id),
+            ('company_id', 'in', self.env.user.company_ids.ids),
+            ('name', 'in', [f'{tipo.doc_code_prefix} {folio:06d}',
+                            f'{tipo.doc_code_prefix} {folio}']),
+        ])
+        return boletas.filtered(
+            lambda m: fmt.formato_rut(m.company_id.vat) == lectura.get('rut_emisor'))[:1]
+
+    @api.model
+    def _adjuntar_pdf_boleta(self, pdf, move, folio):
+        """Adjunta a la boleta la copia en PDF del portal, una sola vez (vacío si ya estaba)."""
+        Adjunto = self.env['ir.attachment'].sudo()
+        if Adjunto.search_count([('res_model', '=', 'account.move'), ('res_id', '=', move.id),
+                                 ('checksum', '=', hashlib.sha1(pdf).hexdigest())]):
+            return Adjunto.browse()
+        prefijo = move.l10n_latam_document_type_id.doc_code_prefix or 'BEL'
+        return Adjunto.create({
+            'name': f'{prefijo} {folio}.pdf', 'raw': pdf, 'mimetype': 'application/pdf',
+            'res_model': 'account.move', 'res_id': move.id,
+        })
+
+    # ------------------------------------------------------------------
     # Botones
     # ------------------------------------------------------------------
     def action_cancelar(self):
@@ -628,7 +900,9 @@ class OulalabBoletaEmision(models.Model):
     # ------------------------------------------------------------------
     # Resultado del robot
     # ------------------------------------------------------------------
-    def _aplicar_resultado(self, resultado):
+    def _aplicar_resultado(self, resultado, pdf=None, nota=''):
+        """Resultado del robot o del iPad. pdf: la copia de la boleta del portal (bytes), que
+        queda adjunta en la boleta; nota: aviso que se agrega en su chatter."""
         self.ensure_one()
         Robot = self.env['oulalab.boleta.robot']
         estado = resultado.get('estado')
@@ -657,7 +931,8 @@ class OulalabBoletaEmision(models.Model):
                 self.message_post(body=_('Emitida en el portal con folio %s.', folio),
                                   attachment_ids=adjuntos.ids,
                                   message_type='comment', subtype_xmlid='mail.mt_note')
-                self._registrar_folio(folio, resultado.get('fecha'), resultado.get('capturas'))
+                self._registrar_folio(folio, resultado.get('fecha'), resultado.get('capturas'),
+                                      pdf=pdf, nota=nota)
                 return True
 
         if estado not in ('error', 'revisar'):
@@ -678,10 +953,11 @@ class OulalabBoletaEmision(models.Model):
                           self.mensaje)
         return True
 
-    def _registrar_folio(self, folio, fecha, capturas=None):
+    def _registrar_folio(self, folio, fecha, capturas=None, pdf=None, nota=''):
         """Escribe el folio en el borrador y lo publica con la fecha de emisión (lo mismo que
         se hace a mano). Si Odoo no deja publicarlo, el folio queda en el borrador ("Folio
-        ingresado: falta publicar") y se explica en la emisión."""
+        ingresado: falta publicar") y se explica en la emisión. El PDF del portal queda adjunto
+        en la boleta en ambos casos."""
         self.ensure_one()
         move = self.move_id
         if not move:
@@ -695,6 +971,12 @@ class OulalabBoletaEmision(models.Model):
             self.message_post(body=_('El borrador ya tenía el folio %s: no se cambió. Revisa.',
                                      move.l10n_latam_document_number))
             return False
+        adjunto_pdf = self._adjuntar_pdf_boleta(pdf, move, folio) if pdf else \
+            self.env['ir.attachment']
+        con_pdf = ''
+        if adjunto_pdf:
+            con_pdf = ' ' + _('Se adjunta la copia en PDF que mostró el portal.')
+        con_nota = f' {nota}' if nota else ''
         vals = {'l10n_latam_document_number': folio}
         try:
             fecha_emision = fields.Date.to_date(fecha) if fecha else None
@@ -717,12 +999,17 @@ class OulalabBoletaEmision(models.Model):
                 detalle = _('Odoo no dejó escribir el folio %(f)s en el borrador (%(e)s): '
                             'ingrésalo a mano.', f=folio, e=error2)
             self.message_post(body=detalle, message_type='comment', subtype_xmlid='mail.mt_note')
+            if adjunto_pdf or nota:
+                move.message_post(body=f'{detalle}{con_pdf}{con_nota}',
+                                  attachment_ids=adjunto_pdf.ids, message_type='comment',
+                                  subtype_xmlid='mail.mt_note')
             self.env['oulalab.boleta.robot']._robot()._avisar(
                 _('Boleta %s emitida: falta registrarla en Odoo', self.origen), detalle)
             return False
-        adjuntos = self.env['oulalab.boleta.robot']._adjuntar(capturas, move)
+        adjuntos = self.env['oulalab.boleta.robot']._adjuntar(capturas, move) | adjunto_pdf
+        cuerpo = _('Boleta emitida en el portal de Mercado Pago: folio %s.', folio)
         move.message_post(
-            body=_('Boleta emitida por el robot en el portal de Mercado Pago: folio %s.', folio),
+            body=f'{cuerpo}{con_pdf}{con_nota}',
             attachment_ids=adjuntos.ids, message_type='comment', subtype_xmlid='mail.mt_note')
         return True
 

@@ -37,7 +37,9 @@ import base64
 import glob
 import os
 import re
+import socket
 import sys
+import time
 import xmlrpc.client
 
 # .strip() en todas: evita que un espacio o salto de linea pegado por error en
@@ -86,6 +88,144 @@ UPDATE_ONLY_ENTITIES = {
 }
 # CSVs que NO van por este sync (contabilidad: se importan en oulalab_buk_sii_import).
 SKIP_TOKENS = ("settlement", "release", "rcv_", "mp_tax", "sii_")
+# De esos, la cartola y el settlement de Mercado Pago SI se cargan en cada corrida con la
+# Carga Diaria Contable de Odoo (account.daily.import.wizard), igual que al subir el ZIP a
+# mano: el saldo de la cuenta de Mercado Pago queda al dia sin pasos manuales. El RCV del SII
+# sigue por la carga manual. ODOO_CARGA_MP=0 lo desactiva.
+MP_TOKENS = ("settlement", "release")
+CARGA_MP = os.environ.get("ODOO_CARGA_MP", "1").strip().lower() not in ("0", "false", "no")
+# Centralizacion Contable de BUK que bajo el robot (scripts/export_buk_centralizacion.py). Va
+# fuera de bo_exports/ para no entrar en ningun artefacto (el repo es publico) y se carga en
+# borrador. El log publico solo dice el mes y cuantos asientos: el detalle queda en Odoo, en
+# el diario de Remuneraciones. ODOO_CARGA_BUK=0 lo desactiva.
+BUK_DIR = os.environ.get("BUK_DIR", "buk_privado")
+CARGA_BUK = os.environ.get("ODOO_CARGA_BUK", "1").strip().lower() not in ("0", "false", "no")
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def sin_datos(texto):
+    """Quita correos, RUTs y telefonos de un texto que va al log de GitHub (es publico)."""
+    texto = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "[correo]", texto or "")
+    texto = re.sub(r"\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b", "[rut]", texto)
+    return re.sub(r"\+?56\s?9\s?\d{4}\s?\d{4}", "[telefono]", texto)
+
+
+# Odoo.sh se reinicia unos minutos con cada merge a main y responde 502/503/504. El sync
+# espera a que vuelva en vez de fallar (el 21-dic-2026 un reinicio hizo perder la carga
+# del dia y el error se informo como "API key no valida").
+ODOO_ESPERA_INTENTOS = int(os.environ.get("ODOO_ESPERA_INTENTOS", "12"))
+ODOO_ESPERA_SEGUNDOS = int(os.environ.get("ODOO_ESPERA_SEGUNDOS", "45"))
+NO_DISPONIBLE = (502, 503, 504)
+
+
+def odoo_no_disponible(exc):
+    """True si el error es de Odoo caido o reiniciandose (no de credenciales)."""
+    if isinstance(exc, xmlrpc.client.ProtocolError):
+        return exc.errcode in NO_DISPONIBLE
+    return isinstance(exc, (ConnectionError, socket.timeout, TimeoutError, OSError))
+
+
+def esperar_odoo(common):
+    """Espera a que Odoo responda (version() no pide credenciales). True si respondio."""
+    for intento in range(1, ODOO_ESPERA_INTENTOS + 1):
+        try:
+            common.version()
+            if intento > 1:
+                print(f"Odoo volvio a responder (intento {intento}).")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if not odoo_no_disponible(exc):
+                print(f"Odoo respondio con un error inesperado: {type(exc).__name__}: {str(exc)[:200]}")
+                return True  # que lo diga la autenticacion
+            print(f"Odoo no disponible ({type(exc).__name__}: {str(exc)[:120]}); "
+                  f"reintento {intento}/{ODOO_ESPERA_INTENTOS} en {ODOO_ESPERA_SEGUNDOS} s...")
+            time.sleep(ODOO_ESPERA_SEGUNDOS)
+    return False
+
+
+def cargar_mercado_pago(call):
+    """Sube el settlement y el Reporte de Liberaciones de Mercado Pago y corre la Carga
+    Diaria Contable con ellos (solo crea lo que falta: no duplica). Un error no frena el sync."""
+    archivos = sorted(
+        f for f in glob.glob(os.path.join(EXPORT_DIR, "*.csv"))
+        if any(tok in os.path.basename(f).lower() for tok in MP_TOKENS)
+    )
+    if not archivos:
+        print("Mercado Pago: esta corrida no trae settlement ni cartola (nada que cargar).")
+        return
+    try:
+        adjuntos = []
+        for f in archivos:
+            with open(f, "rb") as fh:
+                adjuntos.append(call("ir.attachment", "create", {
+                    "name": os.path.basename(f),
+                    "datas": base64.b64encode(fh.read()).decode(),
+                    "mimetype": "text/csv",
+                }))
+        wiz = call("account.daily.import.wizard", "create", {
+            "attachment_ids": [(6, 0, adjuntos)],
+            "auto_post": False,
+        })
+        call("account.daily.import.wizard", "action_run", [wiz])
+        log = call("account.daily.import.wizard", "read", [wiz], fields=["result_log"])
+        texto = (log[0].get("result_log") if log else "") or "(sin detalle)"
+        print(f"Mercado Pago cargado en Odoo ({', '.join(os.path.basename(f) for f in archivos)}):")
+        print(sin_datos(texto))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Aviso: no se pudo cargar Mercado Pago en Odoo: {type(exc).__name__}: {str(exc)[:300]}")
+
+
+def cargar_buk(call, uid):
+    """Carga en borrador la Centralizacion Contable de BUK que bajo el robot, por la Carga
+    Diaria Contable (que no duplica un mes ya cargado). El Excel queda adjunto al diario de
+    Remuneraciones y el resultado completo, como nota en ese diario: el log publico solo
+    dice el mes y cuantos asientos. Un error no frena el sync."""
+    archivos = sorted(glob.glob(os.path.join(BUK_DIR, "*.xlsx")))
+    if not archivos:
+        return
+    try:
+        compania = call("res.users", "read", [uid], fields=["company_id"])[0]["company_id"][0]
+        diario = call("res.company", "read", [compania],
+                      fields=["buk_salary_journal_id"])[0].get("buk_salary_journal_id")
+    except Exception:  # noqa: BLE001
+        diario = False
+    for f in archivos:
+        nombre = os.path.basename(f)
+        try:
+            with open(f, "rb") as fh:
+                vals = {"name": nombre, "datas": base64.b64encode(fh.read()).decode(),
+                        "mimetype": XLSX}
+            if diario:
+                vals.update(res_model="account.journal", res_id=diario[0])
+            adjunto = call("ir.attachment", "create", vals)
+            wiz = call("account.daily.import.wizard", "create", {
+                "attachment_ids": [(6, 0, [adjunto])],
+                "auto_post": False,
+            })
+            call("account.daily.import.wizard", "action_run", [wiz])
+            leido = call("account.daily.import.wizard", "read", [wiz], fields=["result_log"])
+            texto = (leido[0].get("result_log") if leido else "") or ""
+        except Exception as exc:  # noqa: BLE001
+            # Sin el texto del error: podria traer nombres o RUTs de trabajadores.
+            print(f"Aviso: no se pudo cargar la centralizacion de BUK en Odoo ({type(exc).__name__}).")
+            continue
+        cargado = re.search(r"BUK (Remuneracion \S+) \((\d+) asiento", texto)
+        if cargado and "IMPORTADOS" in texto:
+            print(f"BUK: {cargado.group(1)} cargada en borrador ({cargado.group(2)} asiento(s)). "
+                  "Revisala en Odoo antes de publicarla.")
+        elif "ya está importada" in texto:
+            print("BUK: ese mes ya estaba en Odoo; no se duplico.")
+        else:
+            print("BUK: Odoo no cargo la centralizacion; el detalle quedo en el diario de "
+                  "Remuneraciones.")
+        if diario:
+            try:
+                lineas = " · ".join(x.strip() for x in texto.splitlines() if x.strip())
+                call("account.journal", "message_post", [diario[0]],
+                     body=f"Carga automatica de BUK ({nombre}): {lineas or 'sin detalle'}",
+                     message_type="comment", subtype_xmlid="mail.mt_note")
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def resolve_uid(common, models):
@@ -113,6 +253,8 @@ def resolve_uid(common, models):
             DB, uid, API_KEY, "res.users", "read", [[uid]], {"fields": ["login"]}
         )
     except Exception as exc:  # noqa: BLE001
+        if odoo_no_disponible(exc):
+            return None, f"Odoo no esta disponible ({type(exc).__name__}: {str(exc)[:120]})"
         return None, f"la API key no es valida para el uid {uid} ({type(exc).__name__})"
     if not rec or (rec[0].get("login") or "").strip().lower() != LOGIN.lower():
         return None, f"el uid {uid} no corresponde a ODOO_LOGIN"
@@ -222,6 +364,10 @@ def descartar_lotes_reemplazados(call, nuevos):
 def main():
     common = xmlrpc.client.ServerProxy(f"{URL}/xmlrpc/2/common")
     models = xmlrpc.client.ServerProxy(f"{URL}/xmlrpc/2/object")
+    if not esperar_odoo(common):
+        minutos = ODOO_ESPERA_INTENTOS * ODOO_ESPERA_SEGUNDOS // 60
+        print(f"ERROR: Odoo no respondio en {minutos} min (reinicio o caida). Relanza el sync.")
+        sys.exit(1)
     uid, how = resolve_uid(common, models)
     if not uid:
         print(f"ERROR: autenticacion con Odoo fallida: {how}.")
@@ -231,101 +377,110 @@ def main():
     def call(model, method, *args, **kw):
         return models.execute_kw(DB, uid, API_KEY, model, method, list(args), kw)
 
-    # 1. Juntar los CSVs del dia (excluyendo los contables) y subirlos como adjuntos.
-    files = sorted(glob.glob(os.path.join(EXPORT_DIR, "*.csv")))
-    files = [
-        f for f in files
-        if not any(tok in os.path.basename(f).lower() for tok in SKIP_TOKENS)
-    ]
-    if not files:
-        print(f"No hay CSVs para importar en {EXPORT_DIR}/ (nada que hacer).")
-        return
-    att_ids = []
-    for f in files:
-        with open(f, "rb") as fh:
-            data = base64.b64encode(fh.read()).decode()
-        att_ids.append(call("ir.attachment", "create", {
-            "name": os.path.basename(f),
-            "datas": data,
-            "mimetype": "text/csv",
-        }))
-    print(f"Adjuntos subidos: {len(att_ids)} ({', '.join(os.path.basename(f) for f in files)})")
+    try:
+        # 1. Juntar los CSVs del dia (excluyendo los contables) y subirlos como adjuntos.
+        files = sorted(glob.glob(os.path.join(EXPORT_DIR, "*.csv")))
+        files = [
+            f for f in files
+            if not any(tok in os.path.basename(f).lower() for tok in SKIP_TOKENS)
+        ]
+        if not files:
+            print(f"No hay CSVs para importar en {EXPORT_DIR}/ (nada que hacer).")
+            return
+        att_ids = []
+        for f in files:
+            with open(f, "rb") as fh:
+                data = base64.b64encode(fh.read()).decode()
+            att_ids.append(call("ir.attachment", "create", {
+                "name": os.path.basename(f),
+                "datas": data,
+                "mimetype": "text/csv",
+            }))
+        print(f"Adjuntos subidos: {len(att_ids)} ({', '.join(os.path.basename(f) for f in files)})")
 
-    # 2. Correr el asistente de sincronizacion diaria (modo revision -> crea lotes).
-    wiz = call("oulalab.bo.daily.sync.wizard", "create", {
-        "attachment_ids": [(6, 0, att_ids)],
-        "execution_mode": "review",
-    })
-    action = call("oulalab.bo.daily.sync.wizard", "action_run_daily_sync", [wiz])
-    batch_ids = []
-    if isinstance(action, dict):
-        for clause in (action.get("domain") or []):
-            if isinstance(clause, (list, tuple)) and len(clause) == 3 \
-                    and clause[0] == "id" and clause[1] == "in":
-                batch_ids = list(clause[2])
-    print(f"Lotes creados: {batch_ids or '(ninguno)'}")
+        # 2. Correr el asistente de sincronizacion diaria (modo revision -> crea lotes).
+        wiz = call("oulalab.bo.daily.sync.wizard", "create", {
+            "attachment_ids": [(6, 0, att_ids)],
+            "execution_mode": "review",
+        })
+        action = call("oulalab.bo.daily.sync.wizard", "action_run_daily_sync", [wiz])
+        batch_ids = []
+        if isinstance(action, dict):
+            for clause in (action.get("domain") or []):
+                if isinstance(clause, (list, tuple)) and len(clause) == 3 \
+                        and clause[0] == "id" and clause[1] == "in":
+                    batch_ids = list(clause[2])
+        print(f"Lotes creados: {batch_ids or '(ninguno)'}")
 
-    if not batch_ids:
-        print("Sin lotes nuevos: nada que aplicar. Listo.")
-        return
+        if not batch_ids:
+            print("Sin lotes nuevos: nada que aplicar. Listo.")
+            return
 
-    # 3. Aprobar y aplicar en el MISMO orden de creacion (= orden de prioridad del
-    #    asistente: ... customers(9) ... mp_preapproval(12), subscriptions(13),
-    #    payments(14) ...). El id creciente preserva ese orden y respeta las
-    #    dependencias (partner antes que suscripcion; preapproval antes que subscripcion).
-    # 'fields' va como OPCION (kwarg), no como dato posicional: pasado como dict
-    # posicional, Odoo 19 lo toma como lista de campos -> "Invalid field 'fields'".
-    batches = call("oulalab.bo.staging.batch", "read", batch_ids,
-                   fields=["id", "entity_type"])
-    batches.sort(key=lambda b: b["id"])
-    if APPLY == "none":
-        print("Modo 'none': los lotes nuevos quedan en la bandeja de revision.")
-    else:
-        applied, partial, held, failed = [], [], [], []
-        for b in batches:
-            ent = b["entity_type"]
+        # 3. Aprobar y aplicar en el MISMO orden de creacion (= orden de prioridad del
+        #    asistente: ... customers(9) ... mp_preapproval(12), subscriptions(13),
+        #    payments(14) ...). El id creciente preserva ese orden y respeta las
+        #    dependencias (partner antes que suscripcion; preapproval antes que subscripcion).
+        # 'fields' va como OPCION (kwarg), no como dato posicional: pasado como dict
+        # posicional, Odoo 19 lo toma como lista de campos -> "Invalid field 'fields'".
+        batches = call("oulalab.bo.staging.batch", "read", batch_ids,
+                       fields=["id", "entity_type"])
+        batches.sort(key=lambda b: b["id"])
+        if APPLY == "none":
+            print("Modo 'none': los lotes nuevos quedan en la bandeja de revision.")
+        else:
+            applied, partial, held, failed = [], [], [], []
+            for b in batches:
+                ent = b["entity_type"]
+                try:
+                    if APPLY == "safe" and ent in UPDATE_ONLY_ENTITIES:
+                        n_ok, n_held = aplicar_solo_actualizaciones(call, b["id"], ent)
+                        partial.append(f"{ent}({b['id']}): {n_ok} actualizaciones aplicadas, "
+                                       f"{n_held} altas/cambios de plan en revision")
+                        continue
+                    if APPLY == "safe" and ent not in SAFE_ENTITIES:
+                        held.append(f"{ent}({b['id']})")
+                        continue
+                    # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
+                    call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
+                    aprobadas = call("oulalab.bo.staging.line", "search_count",
+                                     [["batch_id", "=", b["id"]], ["review_decision", "=", "approved"]])
+                    if aprobadas:
+                        call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
+                    applied.append(f"{ent}({b['id']})")
+                except Exception as exc:  # noqa: BLE001  (un lote con error no frena a los demas)
+                    failed.append(f"{ent}({b['id']}): {type(exc).__name__}: {str(exc)[:160]}")
+            print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
+            for linea in partial:
+                print(f"Solo actualizaciones: {linea}")
+            if held:
+                print(f"En revision manual: {', '.join(held)}")
+            for linea in failed:
+                print(f"ERROR al aplicar {linea}")
+
+            # 3b. Malla del plan por boletas (gaps y ciclos de las ordenes): corre segun el parametro
+            #     oulalab_bo_sync.plan_grid_mode de Odoo ("off" no hace nada). Un error no frena la carga.
             try:
-                if APPLY == "safe" and ent in UPDATE_ONLY_ENTITIES:
-                    n_ok, n_held = aplicar_solo_actualizaciones(call, b["id"], ent)
-                    partial.append(f"{ent}({b['id']}): {n_ok} actualizaciones aplicadas, "
-                                   f"{n_held} altas/cambios de plan en revision")
-                    continue
-                if APPLY == "safe" and ent not in SAFE_ENTITIES:
-                    held.append(f"{ent}({b['id']})")
-                    continue
-                # Solo las lineas limpias (sin alertas): lo que tiene alerta queda en revision.
-                call("oulalab.bo.staging.batch", "action_approve_only_clean_ok", [b["id"]])
-                aprobadas = call("oulalab.bo.staging.line", "search_count",
-                                 [["batch_id", "=", b["id"]], ["review_decision", "=", "approved"]])
-                if aprobadas:
-                    call("oulalab.bo.staging.batch", "action_apply_approved_lines", [b["id"]])
-                applied.append(f"{ent}({b['id']})")
-            except Exception as exc:  # noqa: BLE001  (un lote con error no frena a los demas)
-                failed.append(f"{ent}({b['id']}): {type(exc).__name__}: {str(exc)[:160]}")
-        print(f"Aplicados: {', '.join(applied) or '(ninguno)'}")
-        for linea in partial:
-            print(f"Solo actualizaciones: {linea}")
-        if held:
-            print(f"En revision manual: {', '.join(held)}")
-        for linea in failed:
-            print(f"ERROR al aplicar {linea}")
+                malla = call("oulalab.bo.plan.grid", "cron_plan_grid")
+                print(f"Malla del plan: {malla}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"Aviso: la malla del plan no corrio: {type(exc).__name__}: {str(exc)[:200]}")
 
-        # 3b. Malla del plan por boletas (gaps y ciclos de las ordenes): corre segun el parametro
-        #     oulalab_bo_sync.plan_grid_mode de Odoo ("off" no hace nada). Un error no frena la carga.
-        try:
-            malla = call("oulalab.bo.plan.grid", "cron_plan_grid")
-            print(f"Malla del plan: {malla}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"Aviso: la malla del plan no corrio: {type(exc).__name__}: {str(exc)[:200]}")
-
-    # 4. Los lotes abiertos de dias anteriores del mismo tipo quedan reemplazados.
-    if SUPERSEDE:
-        try:
-            reemplazados = descartar_lotes_reemplazados(call, batches)
-            print(f"Lotes anteriores descartados por reemplazo: {', '.join(reemplazados) or '(ninguno)'}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"Aviso: no se pudieron descartar los lotes anteriores: "
-                  f"{type(exc).__name__}: {str(exc)[:200]}")
+        # 4. Los lotes abiertos de dias anteriores del mismo tipo quedan reemplazados.
+        if SUPERSEDE:
+            try:
+                reemplazados = descartar_lotes_reemplazados(call, batches)
+                print(f"Lotes anteriores descartados por reemplazo: {', '.join(reemplazados) or '(ninguno)'}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"Aviso: no se pudieron descartar los lotes anteriores: "
+                      f"{type(exc).__name__}: {str(exc)[:200]}")
+    finally:
+        # 5. Cartola y settlement de Mercado Pago (despues de BO: el settlement reconoce los
+        #    cobros por la referencia de pago que el sync de BO estampa en las boletas).
+        if CARGA_MP:
+            cargar_mercado_pago(call)
+        # 6. Centralizacion de BUK, si el robot bajo un mes nuevo.
+        if CARGA_BUK:
+            cargar_buk(call, uid)
     print("Listo.")
 
 
