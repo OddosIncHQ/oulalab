@@ -956,7 +956,8 @@ class SaleOrder(models.Model):
         la reserva (Mercado Pago lo trae como referencia externa del cobro). No se busca un
         contrato del plan: una suscriptora puede arrendar un BTL aparte, y antes ese pago
         quedaba como "último pago" de su contrato. Solo informativo: el pago real llega por la
-        cartola de Mercado Pago.
+        cartola de Mercado Pago. Si su reserva no tiene orden en Odoo, no se hace nada: las
+        órdenes BTL de Odoo son los arriendos reales.
         """
         hold = ref_raw.split(':', 1)[1].strip()
         dominios = []
@@ -975,13 +976,12 @@ class SaleOrder(models.Model):
             f"{status_raw or 'sin estado'}, {amount_clp:,.0f} CLP)"
         )
         if not order:
-            if status_raw == 'paid':
-                return 'skipped', self.browse(), (
-                    f"{label}: ninguna orden BTL de Odoo tiene su reserva (hold {hold[:8] or 'sin dato'}). "
-                    "Si la orden existe, aplica la reserva en el lote de Book The Look para que quede "
-                    "vinculada; si no, revisa la reserva en BO."
-                )
-            return 'skipped', self.browse(), f"{BTL_NO_ACTION}: {label}, reserva sin orden BTL en Odoo."
+            # Las órdenes BTL de Odoo son los arriendos reales: un pago de una reserva que no
+            # llegó a Odoo es una prueba o un error del BO, y no se alerta.
+            return 'skipped', self.browse(), (
+                f"{BTL_NO_ACTION}: {label}, reserva sin orden BTL en Odoo (las órdenes BTL de Odoo "
+                "son los arriendos reales; en BO puede ser una prueba o un error)."
+            )
         if order._bo_payment_note_exists(pay_id, status_raw):
             return 'skipped', order, f"{BTL_NO_ACTION}: {label} ya registrado en {order.name}."
         if not dry_run:
@@ -2298,8 +2298,9 @@ class SaleOrder(models.Model):
     def upsert_from_bo_btl_booking(self, row, dry_run=False):
         """Reserva Book The Look de BO -> orden BTL-RO-* en Odoo (una orden por reserva).
 
-        - Hold sin pagar o vencido, o cancelada sin orden en Odoo: nada que hacer
-          (BTL_NO_ACTION: la línea del lote se descarta sola).
+        - Hold sin pagar o vencido, cancelada o devuelta sin orden en Odoo: nada que hacer
+          (BTL_NO_ACTION: la línea del lote se descarta sola). Las órdenes BTL de Odoo son los
+          arriendos reales; lo que en BO no llegó a Odoo puede ser una prueba o un error.
         - Confirmada, entregada o atrasada sin orden: primero se busca la orden BTL que el
           equipo creó a mano para esa reserva y se vincula; si no hay, se crea la orden
           confirmada con la unidad física del SKU, la ventana de BO y el monto BO sin IVA.
@@ -2353,8 +2354,11 @@ class SaleOrder(models.Model):
         if order:
             return self._bo_btl_update_order(order, info, how, label, dry_run=dry_run)
         if phase == 'returned':
+            # Las órdenes BTL de Odoo son los arriendos reales: una reserva ya devuelta que
+            # nunca llegó a Odoo es una prueba o un error del BO. No se crea ni se alerta.
             return 'skipped', self.browse(), (
-                f"{label}: devuelta en BO y sin orden en Odoo (arriendo no registrado); no se crea sola."
+                f"{BTL_NO_ACTION}: {label}, devuelta en BO y sin orden en Odoo (las órdenes BTL de "
+                "Odoo son los arriendos reales; en BO puede ser una prueba o un error)."
             )
         return self._bo_btl_create_order(info, partner, label, dry_run=dry_run)
 
