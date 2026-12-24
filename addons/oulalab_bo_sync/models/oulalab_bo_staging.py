@@ -119,7 +119,7 @@ class OulalabBoStagingBatch(models.Model):
             to_discard = batch.line_ids.filtered(
                 lambda l: l.review_decision in ('pending', 'approved') and l.validation_status in ('warning', 'error')
             )
-            to_discard.write({'review_decision': 'discarded'})
+            to_discard.write({'review_decision': 'discarded', 'discarded_by_user': True})
 
     def action_discard_batch(self):
         for batch in self:
@@ -331,6 +331,9 @@ class OulalabBoStagingLine(models.Model):
     applied_res_model = fields.Char(string='Modelo Aplicado', readonly=True)
     applied_res_id = fields.Integer(string='ID Aplicado', readonly=True)
     apply_result_message = fields.Char(string='Resultado Aplicación', readonly=True)
+    # Descartada por una persona (botón), no por el reemplazo diario de lotes: una reserva
+    # BTL que preguntaba si registrarse y se descartó así no se vuelve a proponer.
+    discarded_by_user = fields.Boolean(string='Descartada a mano', readonly=True, copy=False)
 
     def action_approve_line(self):
         for rec in self:
@@ -340,7 +343,7 @@ class OulalabBoStagingLine(models.Model):
     def action_discard_line(self):
         for rec in self:
             if rec.review_decision != 'applied':
-                rec.review_decision = 'discarded'
+                rec.write({'review_decision': 'discarded', 'discarded_by_user': True})
 
     def _execute_upsert_for_entity(self, resolved_type, row, auto_create_partner=False, dry_run=True):
         env = self.with_context(skip_bo_outbound=True).env

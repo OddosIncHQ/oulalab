@@ -5,6 +5,8 @@ No importan Odoo, así que se pueden probar con Python solo.
 
 import html
 import re
+from datetime import timedelta, timezone
+from zoneinfo import ZoneInfo
 
 # Estados de pago BO que son solo intentos (no hubo cobro ni movimiento de plata).
 # Un intento nunca reemplaza a un pago real como "último pago" del contrato.
@@ -127,11 +129,82 @@ def btl_booking_phase(status):
     sale), 'with_customer' (entregada), 'overdue' (atrasada: la prenda sigue con la
     clienta), 'returned' o 'unknown' si BO trae un estado nuevo.
     """
-    key = re.sub(r'[\s-]+', '_', (status or '').strip().lower())
+    key = btl_status_key(status)
     for phase, states in BTL_PHASES.items():
         if key in states:
             return phase
     return 'unknown'
+
+
+# --- Qué reservas BTL de BO se registran en Odoo -------------------------------------------
+# Hasta el 30-11-2026, la historia de BO trae pruebas y errores de implementación: solo
+# cuentan las órdenes BTL que ya están en Odoo. Desde el 01-12-2026 (hora de Chile), toda
+# reserva de BO se registra en Odoo con su pago, también las canceladas o sin pagar, salvo
+# las pruebas, simulaciones y ajustes de BO. Si no se sabe distinguir, se pregunta.
+BTL_DESDE = '2026-12-01'
+
+# Holds sin pagar que todavía se pueden pagar: su orden queda como presupuesto. El resto de
+# los estados sin confirmar (vencido, abandonado, fallido) es una reserva desistida.
+BTL_HOLDS_ABIERTOS = ('hold', 'held', 'pending', 'pending_payment', 'awaiting_payment', 'draft', 'pendiente')
+
+# Correos de cuentas internas o de proveedores que prueban el sistema.
+BTL_CORREOS_INTERNOS = ('@oulalab.com', '@aidadigital.', '@acidlabs.', '@acid-labs.')
+# Palabras que delatan una prueba, una simulación o un ajuste en el nombre o el correo.
+BTL_PRUEBA_RE = re.compile(
+    r'(?<![a-z0-9])(test\w*|prueba\w*|demo|simulaci\w*|sandbox|dummy|fake|ejemplo|sample'
+    r'|ajuste\w*|noreply)(?![a-z0-9])'
+)
+
+# Marca de las reservas que se registran solo si alguien aprueba la línea del lote. Si la
+# línea se descarta a mano, la reserva no se vuelve a proponer.
+BTL_PREGUNTA = 'Se registra solo si apruebas la línea'
+
+
+def btl_status_key(status):
+    """Estado BO normalizado ('Pending Payment' -> 'pending_payment')."""
+    return re.sub(r'[\s-]+', '_', (status or '').strip().lower())
+
+
+def btl_hold_abierto(status):
+    """True si el hold sin pagar todavía se puede pagar (no venció ni se abandonó)."""
+    return btl_status_key(status) in BTL_HOLDS_ABIERTOS
+
+
+def btl_es_historia(fecha_bo):
+    """True si la fecha BO (creación de la reserva o del pago) es anterior al 01-12-2026,
+    hora de Chile: historia de BO. Sin fecha reconocible no es historia."""
+    cuando = bo_parse_instant(fecha_bo)
+    return bool(cuando) and cuando < bo_parse_instant(BTL_DESDE)
+
+
+def btl_prueba(email, nombre):
+    """Motivo por el que una reserva BTL es una prueba, una simulación o un ajuste, o de una
+    cuenta interna ('' si no lo parece)."""
+    correo = (email or '').strip().lower()
+    if any(dominio in correo for dominio in BTL_CORREOS_INTERNOS):
+        return f'cuenta interna o de prueba ({correo})'
+    marca = BTL_PRUEBA_RE.search(f"{correo} {(nombre or '').strip().lower()}")
+    if marca:
+        return f'prueba o ajuste ("{marca.group(1)}" en el nombre o el correo)'
+    return ''
+
+
+def btl_dudas(email, monto, creada_bo, entrega_bo):
+    """Motivos para preguntar antes de registrar una reserva BTL en Odoo ([] si no hay).
+
+    Sin correo, BO no identifica a la clienta; un monto menor a $1.000 o una reserva creada
+    después de su día de entrega suelen ser ajustes de BO."""
+    dudas = []
+    if not (email or '').strip():
+        dudas.append('BO no identifica a la clienta (perfil sin correo)')
+    if monto < 1000:
+        dudas.append(f'monto de {monto:,.0f} CLP'.replace(',', '.'))
+    creada, entrega = bo_parse_instant(creada_bo), bo_parse_instant(entrega_bo)
+    if creada and entrega and creada >= entrega + timedelta(days=1):
+        dia = creada.replace(tzinfo=timezone.utc).astimezone(ZoneInfo('America/Santiago'))
+        dudas.append(f'BO la creó el {dia:%d-%m-%Y}, después de su entrega del '
+                     f'{entrega_bo[8:10]}-{entrega_bo[5:7]}-{entrega_bo[:4]}: puede ser un ajuste')
+    return dudas
 
 
 def btl_order_code(order_uuid):
