@@ -64,6 +64,26 @@ class BuildRows(unittest.TestCase):
         self.assertNotIn('115000', shape)
 
 
+class PriceLists(unittest.TestCase):
+    LISTS = [({'id': 'a', 'name': 'btl_subscriber', 'status': 'active'},
+              [{'variantId': 'v1', 'priceClp': 92000}, {'variantId': 'v2', 'amount': '$72.000'}]),
+             ({'id': 'b', 'name': 'btl_public', 'status': 'active'},
+              [{'variantId': 'v1', 'priceClp': 115000, 'compareAtPrice': 200000}]),
+             ({'id': 'c', 'name': 'btl_public2', 'status': 'draft'},
+              [{'variantId': 'v2', 'priceClp': 1}])]
+
+    def test_roles(self):
+        roles = [P.price_list_role(pl) for pl, _ in self.LISTS]
+        self.assertEqual(roles, ['Suscriptora', 'Público general', None])
+
+    def test_rows(self):
+        rows = {r['ID de variante']: r for r in P.rows_from_price_lists(
+            self.LISTS, {'v1': {'sku': 'A-M', 'garmentId': 'g1'}, 'v2': {'sku': 'B-S'}})}
+        self.assertEqual((rows['v1']['SKU'], rows['v1']['Suscriptora'], rows['v1']['Público general'],
+                          rows['v1']['Diferencia'], rows['v1']['ID prenda BO']), ('A-M', 92000, 115000, 23000, 'g1'))
+        self.assertEqual((rows['v2']['Suscriptora'], rows['v2']['Público general']), (72000, ''))
+
+
 class Plan(unittest.TestCase):
     def test_prices_taxes_and_pricings(self):
         templates = [tmpl(1, 'A-M', 'g1'), tmpl(2, 'A-M', 'g1'), tmpl(3, 'B-S'),

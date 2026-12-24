@@ -192,6 +192,73 @@ def rows_from_table(headers, body_rows):
     return rows
 
 
+# Listas de precios de BO (/price-lists): btl_subscriber (tarifa suscriptora) y btl_public
+# (público). Una lista en borrador (Activo = draft, p. ej. btl_public2) no se usa.
+PRICE_LISTS_PAGE = '/price-lists'
+
+
+def price_list_role(price_list):
+    """'Suscriptora', 'Público general' o None para una lista de precios de BO activa."""
+    if not isinstance(price_list, dict):
+        return None
+    status = _norm(price_list.get('status') or price_list.get('state') or price_list.get('active') or '')
+    if status in ('draft', 'false', 'inactive', 'archived', 'borrador'):
+        return None
+    name = _norm(price_list.get('name') or price_list.get('code') or '')
+    if 'btl' not in name:
+        return None
+    if _SUB_RE.search(name):
+        return 'Suscriptora'
+    if _PUB_RE.search(name):
+        return 'Público general'
+    return None
+
+
+def list_item_amount(item):
+    """Monto de un ítem de una lista de precios (sin mirar campos de comparación o costo)."""
+    for key, value in item.items():
+        k = _norm(key)
+        if _AMOUNT_RE.search(k) and not re.search(r'(compare|cost|original|before|old|min|max)', k):
+            amount = parse_amount(value)
+            if amount is not None:
+                return amount
+    return None
+
+
+def rows_from_price_lists(lists_with_items, variants_by_id=None):
+    """Filas desde las listas de BO: [(lista, [ítems])] -> una fila por variante/SKU.
+
+    La suscriptora sale de btl_subscriber y el público de btl_public. Si una variante no está
+    en la lista pública, su público queda vacío: no se calcula desde la suscriptora.
+    """
+    variants_by_id = variants_by_id or {}
+    merged = {}
+    for price_list, items in lists_with_items:
+        role = price_list_role(price_list)
+        if not role:
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            variant_id = _first(item, _VARIANT_KEYS) or ''
+            var = variants_by_id.get(variant_id) or {}
+            sku = str(_first(item, _SKU_KEYS) or var.get('sku') or '').strip()
+            key = variant_id or sku
+            amount = list_item_amount(item)
+            if not key or amount is None:
+                continue
+            row = merged.setdefault(key, {
+                'SKU': sku, 'ID prenda BO': str(_first(item, _GARMENT_KEYS) or var.get('garmentId') or ''),
+                'ID de variante': variant_id, 'Prenda': var.get('name', ''),
+                'Suscriptora': '', 'Público general': '', 'Diferencia': ''})
+            row['SKU'] = row['SKU'] or sku
+            row[role] = amount
+    for row in merged.values():
+        sub, pub = row['Suscriptora'], row['Público general']
+        row['Diferencia'] = (pub - sub) if (sub and pub) else ''
+    return list(merged.values())
+
+
 def priced(rows):
     """Filas con al menos un precio."""
     return [r for r in rows if r.get('Suscriptora') or r.get('Público general')]

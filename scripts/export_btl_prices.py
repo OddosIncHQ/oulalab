@@ -6,6 +6,7 @@ y toma los precios, en este orden:
   1. Las respuestas JSON que la propia pantalla pide a la API (se capturan al cargarla).
   2. Las rutas probables de la API (bo_btl_prices.CANDIDATE_PATHS), con el mismo token.
   3. La tabla que muestra la pantalla (todas sus páginas).
+  4. Las listas de precios de BO (/price-lists): btl_subscriber y btl_public activas.
 
 El botón "Exportar CSV" de esa pantalla no sirve: baja los precios vacíos (24-dic-2026).
 El log es público (repo público): muestra rutas, conteos y la forma de las respuestas, nunca
@@ -85,6 +86,69 @@ def _table_rows(page):
     return rows
 
 
+PRICE_LIST_API = [
+    '/api/v1/ms/catalog/admin/price-lists',
+    '/api/v1/ms/pricing/admin/price-lists',
+    '/api/v1/ms/rental/admin/price-lists',
+]
+
+
+def _price_list_rows(page, captured, get, variants):
+    """Filas desde /price-lists: abre la lista y el detalle de cada lista BTL activa, y toma
+    las respuestas de la API que esas pantallas piden (o las rutas probables con el token)."""
+    start = len(captured)
+    page.goto(f"{BO_URL}{P.PRICE_LISTS_PAGE}", wait_until="networkidle", timeout=60000)
+    page.wait_for_timeout(3000)
+    lists = []
+    for path, payload in captured[start:]:
+        lists += [x for x in P.list_items(payload) if isinstance(x, dict) and x.get('id') and x.get('name')]
+        print(f"    {path}: forma {P.describe_shape(payload)[:400]}")
+    if not lists and get:
+        for path in PRICE_LIST_API:
+            try:
+                payload = get(path)
+            except Exception as exc:  # noqa: BLE001
+                print(f"    {path}: {exc}")
+                continue
+            lists = [x for x in P.list_items(payload) if isinstance(x, dict) and x.get('id')]
+            print(f"    {path}: {len(lists)} listas; forma {P.describe_shape(payload)[:400]}")
+            if lists:
+                break
+    pairs = []
+    for pl in lists:
+        role = P.price_list_role(pl)
+        print(f"    Lista {pl.get('name')}: {role or 'no se usa'}")
+        if not role:
+            continue
+        items = [x for x in pl.get('items') or pl.get('prices') or pl.get('variants') or [] if isinstance(x, dict)]
+        if not items:
+            mark = len(captured)
+            page.goto(f"{BO_URL}{P.PRICE_LISTS_PAGE}/{pl['id']}", wait_until="networkidle", timeout=60000)
+            page.wait_for_timeout(3000)
+            for path, payload in captured[mark:]:
+                found = [x for x in P.list_items(payload) if isinstance(x, dict)]
+                if any(P.list_item_amount(x) for x in found):
+                    items = found
+                    print(f"      {path}: {len(found)} ítems; forma {P.describe_shape(payload)[:400]}")
+                    break
+        if not items and get:
+            for base in PRICE_LIST_API:
+                for suffix in ('', '/items', '/prices', '/variants'):
+                    try:
+                        payload = get(f"{base}/{pl['id']}{suffix}")
+                    except Exception:  # noqa: BLE001
+                        continue
+                    found = [x for x in P.list_items(payload) if isinstance(x, dict)]
+                    if any(P.list_item_amount(x) for x in found):
+                        items = found
+                        print(f"      {base}/<id>{suffix}: {len(found)} ítems")
+                        break
+                if items:
+                    break
+        pairs.append((pl, items))
+    return P.rows_from_price_lists(pairs, variants)
+
+
 def run():
     captured = []   # (ruta, payload) de las respuestas JSON de la pantalla
     auth = {}
@@ -102,7 +166,7 @@ def run():
             url = response.url
             if "/api/" not in url or response.request.method != "GET":
                 return
-            if "price" not in url.lower() and "book-the-look" not in url.lower():
+            if not any(w in url.lower() for w in ("price", "book-the-look", "pricing")):
                 return
             try:
                 captured.append((urlparse(url).path, response.json()))
@@ -159,6 +223,12 @@ def run():
             print(f"  Tabla de la pantalla: {len(found)} filas, {len(P.priced(found))} con precio")
             if P.priced(found):
                 rows, source = found, 'tabla'
+        # 4. Listas de precios (/price-lists y el detalle de cada lista BTL activa).
+        if not P.priced(rows):
+            found = _price_list_rows(page, captured, get if token else None, variants)
+            print(f"  Listas de precios: {len(found)} variantes, {len(P.priced(found))} con precio")
+            if P.priced(found):
+                rows, source = found, 'listas de precios'
         if not P.priced(rows):
             page.screenshot(path=str(DEBUG_DIR / "btl_prices.png"), full_page=True)
             (DEBUG_DIR / "btl_prices_rutas.json").write_text(
