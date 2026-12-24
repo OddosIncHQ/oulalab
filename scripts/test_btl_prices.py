@@ -1,0 +1,116 @@
+"""Pruebas de bo_btl_prices.py y sync_btl_prices_odoo.py con datos ficticios (sin BO, Odoo ni red).
+
+    python scripts/test_btl_prices.py
+"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bo_btl_prices as P  # noqa: E402
+import sync_btl_prices_odoo as S  # noqa: E402
+
+IDS = {'tax_sale': 9, 'tax_purchase': 8, 'recurrence': 14, 'sub_pricelist': 179, 'base_unit': 2}
+
+
+def tmpl(id_, sku, garment='', price=0, taxes=(3, 9), sup=(5, 8), base=False):
+    return {'id': id_, 'default_code': f'{sku}-0000{id_ % 10}', 'x_bo_sku': sku,
+            'bo_garment_id': garment, 'list_price': price, 'taxes_id': list(taxes),
+            'supplier_taxes_id': list(sup), 'base_unit_id': base, 'base_unit_count': 1}
+
+
+class ParseAmount(unittest.TestCase):
+    def test_formats(self):
+        for raw in (115000, '115000', '$115.000', '115.000,00', '$ 115,000', {'amountClp': 115000}):
+            self.assertEqual(P.parse_amount(raw), 115000, raw)
+        for raw in ('', None, 0, '-', True, 'abc'):
+            self.assertIsNone(P.parse_amount(raw), raw)
+
+
+class BuildRows(unittest.TestCase):
+    def test_flat_fields(self):
+        rows = P.build_rows([{'sku': 'A-M', 'garmentId': 'g1', 'subscriberPriceClp': 92000,
+                              'publicPriceClp': 115000}])
+        self.assertEqual((rows[0]['Suscriptora'], rows[0]['Público general'], rows[0]['Diferencia']),
+                         (92000, 115000, 23000))
+        self.assertEqual(rows[0]['ID prenda BO'], 'g1')
+
+    def test_nested_objects(self):
+        rows = P.build_rows([{'variantId': 'v1', 'prices': {'subscriber': {'amountClp': 72000},
+                                                           'public': {'amountClp': 90000}}}],
+                            {'v1': {'sku': 'B-S', 'name': 'Vestido', 'garmentId': 'g2'}})
+        r = rows[0]
+        self.assertEqual((r['SKU'], r['ID prenda BO'], r['Suscriptora'], r['Público general']),
+                         ('B-S', 'g2', 72000, 90000))
+
+    def test_tier_list(self):
+        rows = P.build_rows([{'sku': 'C-L', 'tiers': [{'tier': 'SUBSCRIBER', 'amountClp': 80000},
+                                                      {'tier': 'PUBLIC', 'amountClp': 100000}]}])
+        self.assertEqual((rows[0]['Suscriptora'], rows[0]['Público general']), (80000, 100000))
+
+    def test_unknown_shape_gives_no_prices(self):
+        rows = P.build_rows([{'sku': 'D-M', 'foo': 1, 'bar': 'x'}])
+        self.assertEqual(P.priced(rows), [])
+
+    def test_table(self):
+        rows = P.rows_from_table(['SKU', 'Suscriptora', 'Público general', 'Diferencia'],
+                                 [['E-M', '$92.000', '$115.000', '$23.000'], ['', '', '', '']])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['Suscriptora'], rows[0]['Público general']), (92000, 115000))
+
+    def test_shape_has_no_values(self):
+        shape = P.describe_shape({'items': [{'sku': 'SECRET', 'price': 115000}]})
+        self.assertNotIn('SECRET', shape)
+        self.assertNotIn('115000', shape)
+
+
+class Plan(unittest.TestCase):
+    def test_prices_taxes_and_pricings(self):
+        templates = [tmpl(1, 'A-M', 'g1'), tmpl(2, 'A-M', 'g1'), tmpl(3, 'B-S'),
+                     tmpl(4, 'Z-XS', price=10, taxes=(9,), sup=(8,), base=[2, 'x'])]
+        pricings = [{'id': 50, 'product_template_id': [1, ''], 'recurrence_id': [14, 'BTL'],
+                     'pricelist_id': False, 'price': 1}]
+        rows = [{'SKU': 'A-M', 'ID prenda BO': 'g1', 'Suscriptora': '92000', 'Público general': '115000'},
+                {'SKU': 'B-S', 'Suscriptora': '', 'Público general': '90000'},
+                {'SKU': 'NOPE', 'Suscriptora': '1', 'Público general': ''},
+                {'SKU': 'Q', 'Suscriptora': '200000', 'Público general': '100000'},
+                {'SKU': 'X-X', 'Suscriptora': '50000', 'Público general': '60000'}]
+        out = S.plan(rows, templates, pricings, IDS)
+        self.assertAlmostEqual(out['template_writes'][1]['list_price'], 96638.655462)
+        self.assertEqual(out['template_writes'][1]['taxes_id'], [(6, 0, [9])])
+        self.assertEqual(out['template_writes'][1]['base_unit_id'], 2)
+        self.assertIn(2, out['template_writes'])            # las dos unidades del mismo SKU
+        self.assertAlmostEqual(out['pricing_writes'][50], 96638.655462)
+        creates = {(c['product_template_id'], c.get('pricelist_id', False)) for c in out['pricing_creates']}
+        self.assertEqual(creates, {(1, 179), (2, False), (2, 179), (3, False)})
+        self.assertNotIn(4, out['template_writes'])          # sin precio y sin config_all
+        self.assertEqual(out['not_found'], ['X-X'])
+        self.assertEqual(dict(out['skipped']), {'NOPE': 'monto fuera de rango (1)',
+                                                'Q': 'suscriptora mayor que público'})
+
+    def test_idempotent_and_config_all(self):
+        templates = [tmpl(1, 'A-M', price=S.net(115000), taxes=(9,), sup=(8,), base=[2, 'x']),
+                     tmpl(5, 'OTHER')]
+        pricings = [{'id': 50, 'product_template_id': [1, ''], 'recurrence_id': [14, 'BTL'],
+                     'pricelist_id': False, 'price': S.net(115000)}]
+        rows = [{'SKU': 'A-M', 'Suscriptora': '', 'Público general': '115000'}]
+        out = S.plan(rows, templates, pricings, IDS, config_all=True)
+        self.assertNotIn(1, out['template_writes'])
+        self.assertEqual(out['pricing_writes'], {})
+        self.assertEqual(out['template_writes'][5], {'taxes_id': [(6, 0, [9])],
+                                                     'supplier_taxes_id': [(6, 0, [8])]})
+
+
+class PublicPricelist(unittest.TestCase):
+    def test_archived_base_pricelist_follows_public(self):
+        ids = dict(IDS, public_pricelists=[172])
+        pricings = [{'id': 60, 'product_template_id': [1, ''], 'recurrence_id': [14, 'BTL'],
+                     'pricelist_id': [172, 'Precio de Arriendo Base'], 'price': 75630.25}]
+        rows = [{'SKU': 'A-M', 'Suscriptora': '', 'Público general': '115000'}]
+        out = S.plan(rows, [tmpl(1, 'A-M')], pricings, ids)
+        self.assertAlmostEqual(out['pricing_writes'][60], 96638.655462)
+        self.assertEqual([c.get('pricelist_id', False) for c in out['pricing_creates']], [False])
+
+
+if __name__ == '__main__':
+    unittest.main()
