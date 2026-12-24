@@ -44,12 +44,24 @@ class OulalabBarcodeOperator(models.AbstractModel):
         return Location.browse()
 
     @api.model
-    def _find_picking_type_by_keywords(self, keywords):
+    def _find_picking_type_by_keywords(self, keywords, code=False, warehouse=False):
+        """Primer tipo de operación cuyo nombre contenga alguna de las palabras clave.
+
+        ``code`` limita a ese código (p. ej. 'internal'). Con ``warehouse`` busca primero
+        en los tipos de esa bodega y luego en los de su compañía, para no tomar el tipo de
+        otra compañía solo porque tiene menor secuencia.
+        """
         PT = self.env['stock.picking.type']
-        for kw in keywords:
-            pt = PT.search([('name', 'ilike', kw)], limit=1)
-            if pt:
-                return pt
+        domain = [('code', '=', code)] if code else []
+        if warehouse:
+            scopes = [[('warehouse_id', '=', warehouse.id)], [('company_id', '=', warehouse.company_id.id)]]
+        else:
+            scopes = [[]]
+        for scope in scopes:
+            for kw in keywords:
+                pt = PT.search(domain + scope + [('name', 'ilike', kw)], limit=1)
+                if pt:
+                    return pt
         return PT.browse()
 
     @api.model
@@ -600,19 +612,19 @@ class OulalabBarcodeOperator(models.AbstractModel):
 
         if flow_type == 'to_5asec':
             dest_loc = self._find_location_by_keywords(['5asec', 'lavado'])
-            pt = self._find_picking_type_by_keywords(['entrega a servicio lavado 5asec', 'traslados internos'])
+            pt_keywords = ['entrega a servicio lavado 5asec', 'traslados internos']
             label = 'Enviada a 5asec'
         elif flow_type == 'from_5asec':
             dest_loc = self.env['stock.location'].browse(int(target_location_id)).exists() if target_location_id else False
-            pt = self._find_picking_type_by_keywords(['recibo servicio lavado 5asec', 'traslados internos'])
+            pt_keywords = ['recibo servicio lavado 5asec', 'traslados internos']
             label = f"Retornada de 5asec a {dest_loc.name}" if dest_loc else 'Retorno 5asec'
         elif flow_type == 'to_repair':
             dest_loc = self._find_location_by_keywords(['reparaciones', 'reparacion'])
-            pt = self._find_picking_type_by_keywords(['reparaci', 'traslados internos'])
+            pt_keywords = ['reparaci', 'traslados internos']
             label = 'Enviada a Reparación'
         elif flow_type == 'internal_rack':
             dest_loc = self.env['stock.location'].browse(int(target_location_id)).exists() if target_location_id else False
-            pt = self._find_picking_type_by_keywords(['traslados internos stock la dehesa', 'traslados internos'])
+            pt_keywords = ['traslados internos stock la dehesa', 'traslados internos']
             label = f"Movida de {src_loc.name if src_loc else 'Origen'} → {dest_loc.name if dest_loc else 'Destino'}"
         else:
             return {'ok': False, 'message': f"Flujo no reconocido: {flow_type}"}
@@ -624,6 +636,11 @@ class OulalabBarcodeOperator(models.AbstractModel):
         self.enforce_single_unit_no_serial(prod, target_location=src_loc if src_loc and src_loc.usage == 'internal' else False)
         if not src_loc or src_loc.usage != 'internal':
             src_loc = self._find_location_by_keywords(['bod shw rm', 'racks'])
+        # Traslado interno de la bodega donde está la prenda. Sin filtrar por bodega y código,
+        # "traslados internos" calzaba con el tipo de otra compañía (menor secuencia) y
+        # "reparaci" con el tipo de órdenes de reparación, que no es un traslado.
+        pt = self._find_picking_type_by_keywords(
+            pt_keywords, code='internal', warehouse=src_loc.warehouse_id or dest_loc.warehouse_id)
         if not pt:
             pt = self.env['stock.picking.type'].search([('code', '=', 'internal')], limit=1)
 
@@ -634,8 +651,8 @@ class OulalabBarcodeOperator(models.AbstractModel):
             'origin': f"BARCODE-{flow_type.upper()}",
             'note': note or False,
         })
+        # Odoo 19 ya no tiene stock.move.name: la descripción sale del producto.
         move = self.env['stock.move'].create({
-            'name': prod.display_name,
             'picking_id': picking.id,
             'product_id': prod.id,
             'product_uom_qty': 1.0,
@@ -644,17 +661,28 @@ class OulalabBarcodeOperator(models.AbstractModel):
             'location_dest_id': dest_loc.id,
         })
         picking.action_confirm()
-        self.env['stock.move.line'].create({
-            'picking_id': picking.id,
-            'move_id': move.id,
-            'product_id': prod.id,
-            'product_uom_id': prod.uom_id.id,
-            'location_id': src_loc.id,
-            'location_dest_id': dest_loc.id,
-            'quantity': 1.0,
-            'lot_id': False,
-        })
+        if move.move_line_ids:
+            # El tipo reserva al confirmar y Odoo ya creó la línea de la prenda: se reutiliza,
+            # porque agregar otra movería dos unidades.
+            (move.move_line_ids - move.move_line_ids[0]).unlink()
+            move.move_line_ids.write({'quantity': 1.0, 'lot_id': False})
+        else:
+            self.env['stock.move.line'].create({
+                'picking_id': picking.id,
+                'move_id': move.id,
+                'product_id': prod.id,
+                'product_uom_id': prod.uom_id.id,
+                'location_id': src_loc.id,
+                'location_dest_id': dest_loc.id,
+                'quantity': 1.0,
+                'lot_id': False,
+            })
         picking.with_context(skip_backorder=True).button_validate()
+        if picking.state != 'done':
+            raise UserError(
+                f"Odoo no completó el traslado de {prod.default_code or prod.name}; la prenda no se movió. "
+                "Regístralo desde Inventario."
+            )
 
         if note:
             prod.product_tmpl_id.message_post(body=f"<b>{label}:</b> {note} ({picking.name})")
