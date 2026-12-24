@@ -5,16 +5,21 @@ from odoo import api, fields, models
 from . import bo_rental_matching as brm
 from .bo_sync_rules import (
     BTL_NO_ACTION,
+    BTL_PREGUNTA,
     PAYMENT_NOTE_TITLE,
     bo_manual_reservation_skip_reason,
     bo_payment_is_latest,
     bo_payment_note_matches,
     btl_booking_phase,
     btl_cycle_value,
+    btl_dudas,
+    btl_es_historia,
+    btl_hold_abierto,
     btl_link_reason,
     btl_net_price,
     btl_order_code,
     btl_parse_clock,
+    btl_prueba,
     btl_set_piece_count,
     btl_window_utc,
     local_day,
@@ -783,7 +788,7 @@ class SaleOrder(models.Model):
             return self._bo_btl_payment(
                 pay_id=pay_id, status_raw=status_raw, client_name=client_name,
                 amount_clp=amount_clp, method_raw=method_raw, ref_raw=ref_raw,
-                paid_at_str=paid_at_str, dry_run=dry_run,
+                paid_at_str=paid_at_str, created_at_str=_pick(row, ['Fecha de alta']), dry_run=dry_run,
             )
 
         sub_uuid = ''
@@ -948,7 +953,7 @@ class SaleOrder(models.Model):
 
     @api.model
     def _bo_btl_payment(self, pay_id, status_raw, client_name, amount_clp, method_raw, ref_raw,
-                        paid_at_str, dry_run=False):
+                        paid_at_str, created_at_str='', dry_run=False):
         """Pago BO de una reserva Book The Look (ref. 'btl:<hold>') -> la orden BTL de la reserva.
 
         La reserva de BO es el arriendo BTL, con su fecha de inicio y término, y su pago se
@@ -956,8 +961,9 @@ class SaleOrder(models.Model):
         la reserva (Mercado Pago lo trae como referencia externa del cobro). No se busca un
         contrato del plan: una suscriptora puede arrendar un BTL aparte, y antes ese pago
         quedaba como "último pago" de su contrato. Solo informativo: el pago real llega por la
-        cartola de Mercado Pago. Si su reserva no tiene orden en Odoo, no se hace nada: las
-        órdenes BTL de Odoo son los arriendos reales.
+        cartola de Mercado Pago. Si su reserva no tiene orden en Odoo, no se hace nada: hasta el
+        30-11-2026 solo cuentan las órdenes BTL de Odoo, y desde el 01-12-2026 el pago se
+        registra cuando su reserva llega a Odoo (el lote de reservas la crea).
         """
         hold = ref_raw.split(':', 1)[1].strip()
         dominios = []
@@ -976,11 +982,14 @@ class SaleOrder(models.Model):
             f"{status_raw or 'sin estado'}, {amount_clp:,.0f} CLP)"
         )
         if not order:
-            # Las órdenes BTL de Odoo son los arriendos reales: un pago de una reserva que no
-            # llegó a Odoo es una prueba o un error del BO, y no se alerta.
+            if btl_es_historia(paid_at_str or created_at_str):
+                return 'skipped', self.browse(), (
+                    f"{BTL_NO_ACTION}: {label}, anterior al 01-12-2026 y sin orden BTL en Odoo (hasta esa "
+                    "fecha solo cuentan las órdenes BTL de Odoo)."
+                )
             return 'skipped', self.browse(), (
-                f"{BTL_NO_ACTION}: {label}, reserva sin orden BTL en Odoo (las órdenes BTL de Odoo "
-                "son los arriendos reales; en BO puede ser una prueba o un error)."
+                f"{BTL_NO_ACTION}: {label}: su reserva aún no tiene orden BTL en Odoo; el pago se registra "
+                "cuando la reserva llegue a Odoo."
             )
         if order._bo_payment_note_exists(pay_id, status_raw):
             return 'skipped', order, f"{BTL_NO_ACTION}: {label} ya registrado en {order.name}."
@@ -2298,14 +2307,21 @@ class SaleOrder(models.Model):
     def upsert_from_bo_btl_booking(self, row, dry_run=False):
         """Reserva Book The Look de BO -> orden BTL-RO-* en Odoo (una orden por reserva).
 
-        - Hold sin pagar o vencido, cancelada o devuelta sin orden en Odoo: nada que hacer
-          (BTL_NO_ACTION: la línea del lote se descarta sola). Las órdenes BTL de Odoo son los
-          arriendos reales; lo que en BO no llegó a Odoo puede ser una prueba o un error.
-        - Confirmada, entregada o atrasada sin orden: primero se busca la orden BTL que el
-          equipo creó a mano para esa reserva y se vincula; si no hay, se crea la orden
-          confirmada con la unidad física del SKU, la ventana de BO y el monto BO sin IVA.
-        - Con orden: se actualiza el estado BO; si aún no sale la prenda, también la
-          ventana. Cancelada en BO: se cancela la orden si la prenda no salió.
+        - Sin orden en Odoo y creada en BO hasta el 30-11-2026: nada que hacer (BTL_NO_ACTION:
+          la línea del lote se descarta sola). Hasta esa fecha solo cuentan las órdenes BTL de
+          Odoo; lo demás de BO son pruebas o errores de implementación.
+        - Desde el 01-12-2026, toda reserva sin orden se registra, salvo pruebas, simulaciones,
+          ajustes o cuentas internas (btl_prueba) y las que alguien descartó a mano:
+          - confirmada, entregada, atrasada o devuelta: primero se busca la orden BTL que el
+            equipo creó a mano para esa reserva y se vincula; si no hay, se crea la orden
+            confirmada con la unidad física del SKU, la ventana de BO y el monto BO sin IVA;
+          - hold sin pagar: queda como presupuesto (se confirma sola si BO la confirma);
+          - cancelada, o hold vencido o abandonado (desistida): queda registrada y cancelada.
+          Si hay dudas (btl_dudas, o un contacto nuevo), la línea pregunta (BTL_PREGUNTA) y
+          solo se registra si alguien la aprueba.
+        - Con orden: se actualiza el estado BO; si aún no sale la prenda, también la ventana.
+          Cancelada en BO, o el hold de un presupuesto venció: se cancela la orden si la prenda
+          no salió. Si BO confirma una reserva que el sync registró cancelada, se reactiva.
         - Nunca registra salidas ni devoluciones de stock: eso lo hace el equipo en Odoo.
         """
         info = self._bo_btl_parse_row(row)
@@ -2327,14 +2343,44 @@ class SaleOrder(models.Model):
             info, partner, allow_link=phase in ('reserved', 'with_customer', 'overdue', 'returned')
         )
 
+        if not order:
+            if btl_es_historia(info['created_at']):
+                return 'skipped', self.browse(), (
+                    f"{BTL_NO_ACTION}: {label}, creada en BO antes del 01-12-2026 y sin orden en Odoo "
+                    "(hasta esa fecha solo cuentan las órdenes BTL de Odoo)."
+                )
+            prueba = btl_prueba(info['email'], info['name'])
+            if prueba:
+                return 'skipped', self.browse(), f"{BTL_NO_ACTION}: {label}, {prueba}: no se registra en Odoo."
+            if self._bo_btl_descartada(info['booking_id']):
+                return 'skipped', self.browse(), (
+                    f"{BTL_NO_ACTION}: {label}: alguien descartó su registro en un lote anterior."
+                )
+
         if phase == 'unconfirmed':
-            if order:
-                return 'skipped', order, f"{label}: BO la tiene sin confirmar pero ya existe {order.name}; revisar."
-            return 'skipped', self.browse(), f"{BTL_NO_ACTION}: {label} es un hold sin pagar o vencido."
+            abierto = btl_hold_abierto(info['status'])
+            if not order:
+                return self._bo_btl_create_order(
+                    info, partner, label, dry_run=dry_run, modo='presupuesto' if abierto else 'cancelada')
+            if order.state == 'cancel':
+                return 'skipped', order, f"{BTL_NO_ACTION}: {label}; {order.name} ya está cancelada."
+            if order.state in ('draft', 'sent'):
+                if abierto:
+                    return self._bo_btl_update_order(order, info, how, label, dry_run=dry_run)
+                if not dry_run:
+                    order.write(self._filter_existing_fields(self._bo_btl_status_vals(order, info)))
+                    order.with_context(disable_cancel_warning=True).action_cancel()
+                    order.message_post(body=Markup(
+                        "<b>Reserva Book The Look {}</b>: la clienta no la pagó (BO '{}'); se cancela el presupuesto."
+                    ).format(info['booking_id'], info['status']))
+                return 'updated', order, (
+                    f"{label}: no se pagó (BO '{info['status']}'); se cancela el presupuesto {order.name}."
+                )
+            return 'skipped', order, f"{label}: BO la tiene sin confirmar pero ya existe {order.name}; revisar."
 
         if phase == 'cancelled':
             if not order:
-                return 'skipped', self.browse(), f"{BTL_NO_ACTION}: {label} cancelada y sin orden en Odoo."
+                return self._bo_btl_create_order(info, partner, label, dry_run=dry_run, modo='cancelada')
             if order.state == 'cancel':
                 return 'skipped', order, f"{BTL_NO_ACTION}: {label} cancelada; {order.name} ya está cancelada."
             if self._bo_btl_departed(order):
@@ -2353,14 +2399,21 @@ class SaleOrder(models.Model):
             )
         if order:
             return self._bo_btl_update_order(order, info, how, label, dry_run=dry_run)
-        if phase == 'returned':
-            # Las órdenes BTL de Odoo son los arriendos reales: una reserva ya devuelta que
-            # nunca llegó a Odoo es una prueba o un error del BO. No se crea ni se alerta.
-            return 'skipped', self.browse(), (
-                f"{BTL_NO_ACTION}: {label}, devuelta en BO y sin orden en Odoo (las órdenes BTL de "
-                "Odoo son los arriendos reales; en BO puede ser una prueba o un error)."
-            )
         return self._bo_btl_create_order(info, partner, label, dry_run=dry_run)
+
+    @api.model
+    def _bo_btl_descartada(self, booking_id):
+        """True si alguien descartó a mano, en un lote anterior, la pregunta de registrar esta
+        reserva en Odoo (BTL_PREGUNTA): no se vuelve a proponer."""
+        Linea = self.env['oulalab.bo.staging.line'].sudo()
+        if not booking_id or 'discarded_by_user' not in Linea._fields:
+            return False
+        return bool(Linea.search_count([
+            ('effective_entity_type', '=', 'btl_bookings'),
+            ('external_key', '=', booking_id),
+            ('discarded_by_user', '=', True),
+            ('changes_summary', 'ilike', BTL_PREGUNTA),
+        ], limit=1))
 
     @api.model
     def _bo_btl_update_order(self, order, info, how, label, dry_run=False):
@@ -2379,13 +2432,24 @@ class SaleOrder(models.Model):
             ):
                 new_vals = {'rental_start_date': start, 'rental_return_date': ret}
                 changes.append(f"ventana BO {info['delivery_on']} → {info['return_on']}")
-        confirm = order.state in ('draft', 'sent') and info['phase'] in ('reserved', 'with_customer', 'overdue')
+        # Una reserva que el sync registró cancelada (hold vencido o cancelada en BO) y que BO
+        # ahora confirma se reactiva; una orden cancelada a mano no se toca.
+        previo = order.x_bo_sync_status or ''
+        reactivar = (
+            order.state == 'cancel' and info['phase'] in ('reserved', 'with_customer', 'overdue')
+            and previo.startswith('btl:') and btl_booking_phase(previo[4:]) in ('unconfirmed', 'cancelled')
+        )
+        if reactivar:
+            changes.append('se reactiva la orden (BO confirmó la reserva)')
+        confirm = (order.state in ('draft', 'sent') or reactivar) and info['phase'] in ('reserved', 'with_customer', 'overdue')
         if confirm:
             changes.append('se confirma la orden')
         status_tag = f"btl:{info['status']}"
         if (order.x_bo_sync_status or '') != status_tag:
             changes.append(f"estado BO {(order.x_bo_sync_status or 'sin estado').replace('btl:', '')} → {info['status']}")
         if not dry_run:
+            if reactivar:
+                order.action_draft()
             vals = self._bo_btl_status_vals(order, info, link=link)
             vals.update(new_vals)
             order.write(self._filter_existing_fields(vals))
@@ -2398,7 +2462,14 @@ class SaleOrder(models.Model):
         return 'updated', order, f"{label} -> {order.name}: {'; '.join(changes) if changes else 'sin cambios'}."
 
     @api.model
-    def _bo_btl_create_order(self, info, partner, label, dry_run=False):
+    def _bo_btl_create_order(self, info, partner, label, dry_run=False, modo='confirmar'):
+        """Crea la orden BTL de una reserva de BO.
+
+        modo 'confirmar' (confirmada, entregada, atrasada o devuelta): orden confirmada; salvo
+        si ya se devolvió, reserva la unidad en Racks. 'presupuesto' (hold sin pagar): queda en
+        borrador. 'cancelada' (cancelada o desistida): queda registrada y cancelada. Ninguna
+        mueve stock. Si hay dudas, el mensaje lleva BTL_PREGUNTA y la línea queda en revisión.
+        """
         Tmpl = self.env['product.template']
         units, is_avail, sel_msg = self._bo_btl_units(info['sku'], info['variant_id'], info['bo_stock'])
         if not units:
@@ -2408,17 +2479,36 @@ class SaleOrder(models.Model):
         if not (start and ret):
             return 'skipped', self.browse(), f"{label}: BO no trae fecha de entrega y devolución; no se crea."
         if not partner and not info['email']:
+            if modo != 'confirmar':
+                return 'skipped', self.browse(), (
+                    f"{BTL_NO_ACTION}: {label}, sin pagar o cancelada y BO no identifica a la clienta: "
+                    "no hay a quién registrarla."
+                )
             return 'skipped', self.browse(), (
-                f"{label}: BO no identifica a la clienta (perfil sin email); crear la orden BTL a mano "
-                "con la prenda y las fechas: la próxima carga la vincula sola."
+                f"{label}: BO no identifica a la clienta (perfil sin correo). {BTL_PREGUNTA}: si es un "
+                "arriendo real, crea la orden BTL a mano con la prenda y las fechas (la próxima carga la "
+                "vincula sola); si es una prueba o un ajuste de BO, descarta la línea."
             )
+        dudas = btl_dudas(info['email'], info['amount'], info['created_at'], info['delivery_on'])
+        if not partner:
+            dudas.append(f"contacto nuevo {info['name'] or info['email']}: revisa si ya existe con otro correo")
         net = btl_net_price(info['amount'], self._bo_btl_tax_percent(prod))
         who = partner.display_name if partner else f"contacto nuevo {info['name'] or info['email']}"
+        if modo == 'confirmar' and info['phase'] != 'returned':
+            stock = f" ({'libre en Racks' if is_avail else 'SIN unidad libre ahora'})"
+        else:
+            stock = ''
+        queda = {
+            'confirmar': '',
+            'presupuesto': ' Queda como presupuesto hasta que BO la confirme (hold sin pagar).',
+            'cancelada': f" Queda registrada y cancelada (BO '{info['status']}').",
+        }[modo]
         msg = (
-            f"{label}: se crea orden BTL para {who} con {', '.join(units.mapped('default_code'))} "
-            f"({'libre en Racks' if is_avail else 'SIN unidad libre ahora'}), "
-            f"{info['amount']:,.0f} CLP IVA incluido, tarifa {info['tier'] or 'sin dato'}."
+            f"{label}: se crea orden BTL para {who} con {', '.join(units.mapped('default_code'))}{stock}, "
+            f"{info['amount']:,.0f} CLP IVA incluido, tarifa {info['tier'] or 'sin dato'}.{queda}"
         )
+        if dudas:
+            msg += f" {BTL_PREGUNTA}: {'; '.join(dudas)}."
         if dry_run:
             return 'created', self.browse(), msg
 
@@ -2465,13 +2555,17 @@ class SaleOrder(models.Model):
         order = self.with_context(default_plan_id=False).create(self._filter_existing_fields(vals))
         if 'plan_id' in order._fields and order.plan_id:
             order.sudo().write({'plan_id': False})
-        order.with_context(default_plan_id=False).action_confirm()
-        order._trigger_physical_stock_reservation()
+        if modo == 'confirmar':
+            order.with_context(default_plan_id=False).action_confirm()
+            if info['phase'] != 'returned':
+                order._trigger_physical_stock_reservation()
         # Los precios son los de BO (sin IVA); si un recálculo de Odoo los cambió, se reponen.
         for line in order.order_line:
             target = prices.get(line.product_id.id)
             if target is not None and abs(line.price_unit - target) > 0.01:
                 line.price_unit = target
+        if modo == 'cancelada':
+            order.with_context(disable_cancel_warning=True).action_cancel()
         note = Markup(
             "<b>Orden creada desde la reserva Book The Look {}</b> de BO: estado {}, entrega {}, "
             "devolución {}, tarifa {}, monto {} CLP (IVA incluido){}."
@@ -2482,6 +2576,12 @@ class SaleOrder(models.Model):
         )
         if info['phase'] in ('with_customer', 'overdue'):
             note += Markup("<br/>BO la informa con la clienta: registrar la salida de la prenda en Odoo.")
+        elif info['phase'] == 'returned':
+            note += Markup("<br/>BO la informa devuelta: registrar en Odoo la salida y la devolución de la prenda.")
+        elif modo == 'presupuesto':
+            note += Markup("<br/>Hold sin pagar en BO: queda como presupuesto y se confirma sola si BO la confirma.")
+        elif modo == 'cancelada':
+            note += Markup("<br/>Se registra cancelada: BO la tiene '{}'.").format(info['status'])
         order.message_post(body=note)
         return 'created', order, msg
 
@@ -2503,20 +2603,26 @@ class SaleOrder(models.Model):
                 warnings.append(message)
             return warnings, diffs
         if action == 'created':
+            # Dudas (prueba o ajuste posible, contacto nuevo, sin clienta): se registra solo si
+            # alguien aprueba la línea. Las demás altas limpias se aplican solas.
+            if BTL_PREGUNTA in (message or ''):
+                warnings.append(message[message.index(BTL_PREGUNTA):])
+            if phase in ('cancelled', 'unconfirmed'):
+                return warnings, diffs  # queda cancelada o como presupuesto: no mueve stock
             if 'SIN unidad libre' in (message or ''):
                 warnings.append(
                     f"La prenda {info['sku']} no tiene unidad libre en Racks ahora: revisar que esté disponible "
                     f"para la entrega del {info['delivery_on']}."
                 )
-            if info['tier'] == 'subscriber' and not self.env['res.partner']._find_bo_partner(email=info['email']):
-                warnings.append(
-                    "Tarifa de suscriptora pero su email no está en Odoo: se creará un contacto nuevo; "
-                    "revisar si ya existe con otro email."
-                )
             if phase in ('with_customer', 'overdue'):
                 warnings.append(
                     f"BO la informa {'atrasada' if phase == 'overdue' else 'entregada'}: después de crearla hay que "
                     "registrar la salida de la prenda en Odoo."
+                )
+            elif phase == 'returned':
+                warnings.append(
+                    "BO la informa devuelta: después de crearla hay que registrar en Odoo la salida y la "
+                    "devolución de la prenda."
                 )
             elif delivery_passed:
                 warnings.append(

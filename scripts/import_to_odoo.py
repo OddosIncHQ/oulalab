@@ -77,8 +77,10 @@ SAFE_ENTITIES = {
 # en suscripciones, los cambios de plan (cambian el precio del contrato).
 # Requiere oulalab_bo_sync >= 19.0.16.16.18: pagos y suscripciones ya no repiten notas
 # ni dejan en "Ultimo pago" el pago mas antiguo al aplicarse todos los dias (15-dic-2026).
-# btl_bookings (16-dic-2026): reservas Book The Look; una reserva nueva crea su orden
-# BTL-RO-* solo cuando alguien aprueba la linea en el lote.
+# btl_bookings (16-dic-2026): reservas Book The Look. Desde el 24-dic-2026, las reservas
+# creadas en BO desde el 01-12-2026 se registran solas en Odoo (ALTAS_SOLAS): la validacion
+# solo aprueba las altas limpias; las que traen alertas (dudas de prueba o ajuste, contacto
+# nuevo, prenda sin unidad libre, salida o devolucion por registrar) esperan aprobacion.
 UPDATE_ONLY_ENTITIES = {
     "subscriptions",
     "payments",
@@ -86,6 +88,8 @@ UPDATE_ONLY_ENTITIES = {
     "rentals",
     "btl_bookings",
 }
+# Entidades de UPDATE_ONLY_ENTITIES cuyas altas limpias tambien se aplican solas.
+ALTAS_SOLAS = {"btl_bookings"}
 # CSVs que NO van por este sync (contabilidad: se importan en oulalab_buk_sii_import).
 SKIP_TOKENS = ("settlement", "release", "rcv_", "mp_tax", "sii_")
 # De esos, la cartola y el settlement de Mercado Pago SI se cargan en cada corrida con la
@@ -297,10 +301,10 @@ def aplicar_solo_actualizaciones(call, batch_id, entidad):
     """Aplica las actualizaciones limpias del lote; deja en revision las altas.
 
     La validacion del lote ya aprueba las lineas limpias (sin alertas). Aqui se
-    devuelven a 'pendiente' las que crearian registros nuevos y, en suscripciones, las
-    que cambian el plan; el resto (actualizaciones y omisiones sin alerta) se aplica.
-    En pedidos, las referencias (codigo y prendas del pedido BO) se aplican siempre.
-    Devuelve (aplicadas, retenidas).
+    devuelven a 'pendiente' las que crearian registros nuevos (salvo en ALTAS_SOLAS) y, en
+    suscripciones, las que cambian el plan; el resto (actualizaciones y omisiones sin
+    alerta) se aplica. En pedidos, las referencias (codigo y prendas del pedido BO) se
+    aplican siempre. Devuelve (aplicadas, retenidas).
     """
     if entidad == "orders":
         aprobar_referencias_pedidos(call, batch_id)
@@ -309,7 +313,8 @@ def aplicar_solo_actualizaciones(call, batch_id, entidad):
                   fields=["id", "projected_action", "changes_summary"])
     retener = [
         l["id"] for l in lineas
-        if (l["projected_action"] == "created" and not es_referencia_pedido(entidad, l))
+        if (l["projected_action"] == "created" and entidad not in ALTAS_SOLAS
+            and not es_referencia_pedido(entidad, l))
         or (entidad == "subscriptions" and cambia_plan(l.get("changes_summary")))
     ]
     if retener:
@@ -434,7 +439,8 @@ def main():
                 try:
                     if APPLY == "safe" and ent in UPDATE_ONLY_ENTITIES:
                         n_ok, n_held = aplicar_solo_actualizaciones(call, b["id"], ent)
-                        partial.append(f"{ent}({b['id']}): {n_ok} actualizaciones aplicadas, "
+                        partial.append(f"{ent}({b['id']}): {n_ok} "
+                                       f"{'lineas' if ent in ALTAS_SOLAS else 'actualizaciones'} aplicadas, "
                                        f"{n_held} altas/cambios de plan en revision")
                         continue
                     if APPLY == "safe" and ent not in SAFE_ENTITIES:
