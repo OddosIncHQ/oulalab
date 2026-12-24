@@ -12,7 +12,8 @@ y deja cada prenda de alquiler como la ficha modelo (PV26-ALL-JKT-ALBA-S-00001):
 
 Los montos de BO traen IVA incluido: sin IVA = monto / 1,19 (igual que btl_net_price del sync,
 que usan las órdenes BTL-RO-*). Una prenda se busca por ID Prenda BO (bo_garment_id) cuando el
-CSV lo trae, y si no por SKU (x_bo_sku); se actualizan todas las unidades con ese SKU.
+CSV lo trae (antes, por ID de variante BO: x_studio_id_bo_variante), y si no por SKU (x_bo_sku o la
+referencia interna); se actualizan todas las unidades que calzan.
 
 Variables de entorno:
   ODOO_URL, ODOO_DB, ODOO_LOGIN, ODOO_API_KEY, ODOO_UID  (como import_to_odoo.py)
@@ -79,8 +80,11 @@ def code_sku(default_code):
     return re.sub(r'-\d{5}$', '', (default_code or '').strip())
 
 
-def match_templates(row, by_garment, by_sku):
-    """(plantillas, método) para una fila de precios."""
+def match_templates(row, by_garment, by_sku, by_variant=None):
+    """(plantillas, método) para una fila de precios: variante BO, prenda BO o SKU."""
+    variant = (row.get('ID de variante') or '').strip()
+    if variant and by_variant and variant in by_variant:
+        return by_variant[variant], 'ID variante BO'
     garment = (row.get('ID prenda BO') or '').strip()
     sku = (row.get('SKU') or '').strip()
     if garment and garment in by_garment:
@@ -105,8 +109,10 @@ def plan(price_rows, templates, pricings, ids, config_all=False):
     Devuelve {'template_writes': {id: vals}, 'pricing_writes': {id: price},
               'pricing_creates': [vals], 'report': [filas], 'not_found': [SKU], 'skipped': [...]}
     """
-    by_garment, by_sku = {}, {}
+    by_garment, by_sku, by_variant = {}, {}, {}
     for t in templates:
+        if t.get('x_studio_id_bo_variante'):
+            by_variant.setdefault(t['x_studio_id_bo_variante'], []).append(t)
         if t.get('bo_garment_id'):
             by_garment.setdefault(t['bo_garment_id'], []).append(t)
         # SKU de BO (x_bo_sku) y, si falta o difiere, el que sale de la referencia interna.
@@ -153,7 +159,7 @@ def plan(price_rows, templates, pricings, ids, config_all=False):
 
     touched = set()
     for row, pub, sub in valid:
-        found, method = match_templates(row, by_garment, by_sku)
+        found, method = match_templates(row, by_garment, by_sku, by_variant)
         if not found:
             out['not_found'].append(row.get('SKU') or row.get('ID prenda BO'))
             continue
@@ -257,7 +263,7 @@ def main():
         sys.exit("ERROR: sin período BTL de 3 días en Odoo")
     templates = call('product.template', 'search_read',
                      [('rent_ok', '=', True), ('company_id', 'in', [company, False])],
-                     fields=['id', 'default_code', 'x_bo_sku', 'bo_garment_id', 'list_price', 'taxes_id',
+                     fields=['id', 'default_code', 'x_bo_sku', 'bo_garment_id', 'x_studio_id_bo_variante', 'list_price', 'taxes_id',
                              'supplier_taxes_id', 'base_unit_id', 'base_unit_count'])
     pricings = call('product.pricing', 'search_read',
                     [('product_template_id', 'in', [t['id'] for t in templates]),

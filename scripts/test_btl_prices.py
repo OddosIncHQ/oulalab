@@ -121,6 +121,15 @@ class Plan(unittest.TestCase):
                                                      'supplier_taxes_id': [(6, 0, [8])]})
 
 
+class VariantMatch(unittest.TestCase):
+    def test_variant_wins(self):
+        a, b = tmpl(1, 'A-M', 'g1'), tmpl(2, 'A-M', 'g1')
+        b['x_studio_id_bo_variante'] = 'v9'
+        out = S.plan([{'SKU': 'A-M', 'ID de variante': 'v9', 'ID prenda BO': 'g1',
+                       'Suscriptora': '', 'Público general': '90000'}], [a, b], [], IDS)
+        self.assertEqual(set(out['template_writes']), {2})
+
+
 class PublicPricelist(unittest.TestCase):
     def test_archived_base_pricelist_follows_public(self):
         ids = dict(IDS, public_pricelists=[172])
