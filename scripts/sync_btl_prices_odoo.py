@@ -10,6 +10,9 @@ y deja cada prenda de alquiler como la ficha modelo (PV26-ALL-JKT-ALBA-S-00001):
   * Impuestos de venta = IVA Debito 19 %; de compra = IVA Credito 19 % (Oulalab Chile Spa).
   * Unidad base: 1 x "3 dias (desde entrega)".
 
+Nunca crea productos: solo actualiza los que ya existen. BO genera todas las tallas posibles de
+una prenda aunque exista una sola; el precio de una talla que no está en Odoo no se aplica a otra.
+
 Los montos de BO traen IVA incluido: sin IVA = monto / 1,19 (igual que btl_net_price del sync,
 que usan las órdenes BTL-RO-*). Una prenda se busca por ID Prenda BO (bo_garment_id) cuando el
 CSV lo trae (antes, por ID de variante BO: x_studio_id_bo_variante), y si no por SKU (x_bo_sku o la
@@ -90,9 +93,13 @@ def match_templates(row, by_garment, by_sku, by_variant=None):
     if garment and garment in by_garment:
         found = by_garment[garment]
         if sku:
-            same_sku = [t for t in found if (t.get('x_bo_sku') or '') == sku]
-            found = same_sku or found
-        return found, 'ID prenda BO'
+            # BO crea todas las tallas de una prenda aunque exista una sola. Una fila de otra talla
+            # no se aplica a la que sí existe: queda como "sin producto en Odoo" (nunca se crea).
+            found = [t for t in found
+                     if sku in {(t.get('x_bo_sku') or '').strip(), code_sku(t.get('default_code'))}]
+        if found:
+            return found, 'ID prenda BO'
+        return [], ''
     if sku and sku in by_sku:
         return by_sku[sku], 'SKU'
     return [], ''

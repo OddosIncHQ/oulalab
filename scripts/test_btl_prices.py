@@ -130,6 +130,17 @@ class VariantMatch(unittest.TestCase):
         self.assertEqual(set(out['template_writes']), {2})
 
 
+class SizesNotInOdoo(unittest.TestCase):
+    def test_other_size_of_same_garment_is_not_touched(self):
+        only_s = tmpl(1, 'A-S', 'g1')
+        rows = [{'SKU': 'A-M', 'ID prenda BO': 'g1', 'Suscriptora': '92000', 'Público general': '115000'},
+                {'SKU': 'A-L', 'ID prenda BO': 'g1', 'Suscriptora': '92000', 'Público general': '115000'}]
+        out = S.plan(rows, [only_s], [], IDS)
+        self.assertEqual(out['template_writes'], {})
+        self.assertEqual(out['pricing_creates'], [])
+        self.assertEqual(sorted(out['not_found']), ['A-L', 'A-M'])
+
+
 class PublicPricelist(unittest.TestCase):
     def test_archived_base_pricelist_follows_public(self):
         ids = dict(IDS, public_pricelists=[172])
