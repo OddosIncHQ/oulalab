@@ -10,6 +10,9 @@ y deja cada prenda de alquiler como la ficha modelo (PV26-ALL-JKT-ALBA-S-00001):
   * Impuestos de venta = IVA Debito 19 %; de compra = IVA Credito 19 % (Oulalab Chile Spa).
   * Unidad base: 1 x "3 dias (desde entrega)".
 
+Conjuntos (SKU con -CJT-): BO tiene un precio por conjunto y Odoo un producto por pieza; el precio
+se reparte en partes iguales entre las piezas (la suma de las piezas = precio del conjunto).
+
 Nunca crea productos: solo actualiza los que ya existen. BO genera todas las tallas posibles de
 una prenda aunque exista una sola; el precio de una talla que no está en Odoo no se aplica a otra.
 
@@ -81,6 +84,35 @@ def clean_prices(rows):
 def code_sku(default_code):
     """SKU de BO desde la referencia interna (PV26-ALL-JKT-ALBA-S-00001 -> PV26-ALL-JKT-ALBA-S)."""
     return re.sub(r'-\d{5}$', '', (default_code or '').strip())
+
+
+# Conjuntos que se compraron como unidades completas (2 conjuntos independientes del mismo SKU,
+# confirmado el 25-dic-2026): cada unidad de Odoo es un conjunto entero, no una pieza.
+COMPLETE_SET_SKUS = {'PV26SHN-IQC-CJT-TAVIRA-L', 'PV26SHN-IQC-CJT-MAREA-M'}
+
+
+def set_pieces(row, found):
+    """Piezas por conjunto (como btl_set_piece_count del sync): 1 si no es conjunto o si cada
+    unidad es un conjunto completo; si BO informa stock > 1, unidades / stock."""
+    if not is_set(row, found):
+        return 1
+    skus = {(row.get('SKU') or '').strip().upper()} | {(t.get('x_bo_sku') or '').upper() for t in found}
+    if skus & COMPLETE_SET_SKUS:
+        return 1
+    try:
+        stock = int(float(str(row.get('Stock BO') or '').strip() or 0))
+    except ValueError:
+        stock = 0
+    if stock > 1:
+        return len(found) // stock if len(found) % stock == 0 else 1
+    return len(found)
+
+
+def is_set(row, found):
+    """Fila de un conjunto con 2 o más piezas en Odoo (SKU de BO con -CJT-)."""
+    sku = (row.get('SKU') or '').upper()
+    codes = {(t.get('x_bo_sku') or '').upper() for t in found}
+    return len(found) > 1 and ('-CJT-' in sku or any('-CJT-' in c for c in codes))
 
 
 def match_templates(row, by_garment, by_sku, by_variant=None):
@@ -170,6 +202,14 @@ def plan(price_rows, templates, pricings, ids, config_all=False):
         if not found:
             out['not_found'].append(row.get('SKU') or row.get('ID prenda BO'))
             continue
+        # Conjunto (SKU con -CJT-): BO tiene un solo precio para el conjunto y en Odoo cada pieza
+        # es un producto. El precio se reparte en partes iguales entre las piezas, para que el
+        # arriendo de una pieza suelta no cobre el conjunto completo (decisión 25-dic-2026).
+        pieces = set_pieces(row, found)
+        if pieces > 1:
+            pub = round(pub / pieces) if pub else pub
+            sub = round(sub / pieces) if sub else sub
+            method = f'{method}, conjunto de {pieces} piezas'
         for t in found:
             touched.add(t['id'])
             vals = tax_vals(t)
