@@ -141,6 +141,38 @@ class SizesNotInOdoo(unittest.TestCase):
         self.assertEqual(sorted(out['not_found']), ['A-L', 'A-M'])
 
 
+class SetPriceSplit(unittest.TestCase):
+    def test_set_price_is_split_between_pieces(self):
+        top, skirt = tmpl(1, 'X-CJT-AKA-L', 'g1'), tmpl(2, 'X-CJT-AKA-L', 'g1')
+        rows = [{'SKU': 'X-CJT-AKA-L', 'ID prenda BO': 'g1', 'Suscriptora': '92000', 'Público general': '115000'}]
+        out = S.plan(rows, [top, skirt], [], IDS)
+        self.assertAlmostEqual(out['template_writes'][1]['list_price'], S.net(57500))
+        self.assertAlmostEqual(out['template_writes'][2]['list_price'], S.net(57500))
+        subs = [c['price'] for c in out['pricing_creates'] if c.get('pricelist_id') == 179]
+        self.assertEqual([round(x, 2) for x in subs], [round(S.net(46000), 2)] * 2)
+
+    def test_single_piece_set_keeps_full_price(self):
+        out = S.plan([{'SKU': 'X-CJT-LUNGA-S', 'Suscriptora': '', 'Público general': '115000'}],
+                     [tmpl(1, 'X-CJT-LUNGA-S')], [], IDS)
+        self.assertAlmostEqual(out['template_writes'][1]['list_price'], S.net(115000))
+
+    def test_complete_sets_are_not_split(self):
+        rows = [{'SKU': 'PV26SHN-IQC-CJT-TAVIRA-L', 'Suscriptora': '', 'Público general': '115000'}]
+        out = S.plan(rows, [tmpl(1, 'PV26SHN-IQC-CJT-TAVIRA-L'), tmpl(2, 'PV26SHN-IQC-CJT-TAVIRA-L')], [], IDS)
+        self.assertAlmostEqual(out['template_writes'][1]['list_price'], S.net(115000))
+
+    def test_bo_stock_two_sets_of_two_pieces(self):
+        rows = [{'SKU': 'X-CJT-AKA-L', 'Stock BO': '2', 'Suscriptora': '', 'Público general': '100000'}]
+        units = [tmpl(i, 'X-CJT-AKA-L') for i in (1, 2, 3, 4)]
+        out = S.plan(rows, units, [], IDS)
+        self.assertAlmostEqual(out['template_writes'][3]['list_price'], S.net(50000))
+
+    def test_two_units_of_normal_garment_are_not_split(self):
+        out = S.plan([{'SKU': 'A-M', 'Suscriptora': '', 'Público general': '90000'}],
+                     [tmpl(1, 'A-M'), tmpl(2, 'A-M')], [], IDS)
+        self.assertAlmostEqual(out['template_writes'][2]['list_price'], S.net(90000))
+
+
 class PublicPricelist(unittest.TestCase):
     def test_archived_base_pricelist_follows_public(self):
         ids = dict(IDS, public_pricelists=[172])

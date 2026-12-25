@@ -30,7 +30,7 @@ CANDIDATE_PATHS = [
 ]
 
 COLUMNS = ['SKU', 'ID prenda BO', 'ID de variante', 'Prenda', 'Suscriptora', 'Público general',
-           'Diferencia']
+           'Diferencia', 'Stock BO']
 
 _SKU_KEYS = ('sku', 'variantsku', 'skucode', 'code')
 _VARIANT_KEYS = ('variantid', 'productvariantid')
@@ -159,6 +159,7 @@ def build_rows(items, variants_by_id=None):
             'Suscriptora': sub or '',
             'Público general': pub or '',
             'Diferencia': (pub - sub) if (sub and pub) else '',
+            'Stock BO': var.get('stock', ''),
         })
     return rows
 
@@ -250,7 +251,8 @@ def rows_from_price_lists(lists_with_items, variants_by_id=None):
             row = merged.setdefault(key, {
                 'SKU': sku, 'ID prenda BO': str(_first(item, _GARMENT_KEYS) or var.get('garmentId') or ''),
                 'ID de variante': variant_id, 'Prenda': var.get('name', ''),
-                'Suscriptora': '', 'Público general': '', 'Diferencia': ''})
+                'Suscriptora': '', 'Público general': '', 'Diferencia': '',
+                'Stock BO': var.get('stock', '')})
             row['SKU'] = row['SKU'] or sku
             row[role] = amount
     for row in merged.values():

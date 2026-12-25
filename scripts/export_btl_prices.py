@@ -56,6 +56,8 @@ def _variants_index(payload):
                 'sku': (item.get('sku') or '').strip(),
                 'name': (item.get('garmentName') or item.get('title') or '').strip(),
                 'garmentId': item.get('garmentId') or item.get('productId') or '',
+                'stock': next((item[k] for k in ('stocked', 'stock', 'Stock', 'totalStock')
+                               if item.get(k) not in (None, '')), ''),
             }
     return out
 
