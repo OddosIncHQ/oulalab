@@ -181,6 +181,20 @@ jobs:
           ODOO_UID: '2'
         run: python scripts/alertas_sync.py
 
+      # Plataforma interna: reenvía a su ingesta los CSV que esta corrida ya dejó en bo_exports/
+      # (BackOffice, Mercado Pago y RCV del SII). Solo lee esos archivos: no entra a ningún
+      # sistema. Lo que no reconoce por su nombre no se envía. Sin los secretos INGEST_URL e
+      # INGEST_API_KEY no hace nada, y si la plataforma no responde el sync sigue igual. El log
+      # público solo trae conteos.
+      - name: Enviar CSV a la plataforma interna
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          INGEST_URL: ${{ secrets.INGEST_URL }}
+          INGEST_API_KEY: ${{ secrets.INGEST_API_KEY }}
+        run: python scripts/push_ingest.py
+
       # Copias privadas en Odoo Documentos (carpeta "Sync diario", solo para el dueño de la API
       # key): la completa guarda los CSV de BO y el ZIP de Contabilidad (el que se sube a mano en
       # la Carga Diaria Contable); cualquier corrida, las capturas de error. Las de más de 7 días
