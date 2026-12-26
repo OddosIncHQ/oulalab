@@ -11,9 +11,14 @@
 | BUK_URL           | Dirección de BUK de la empresa (robot BUK) | https://empresa.buk.cl                 |
 | BUK_USUARIO       | Correo del usuario de BUK del robot        | ideal: usuario aparte, solo Contabilidad |
 | BUK_CLAVE         | Clave de ese usuario                       | sin doble factor ni Google/Microsoft   |
+| INGEST_URL        | Ingesta de la plataforma interna (push_ingest.py) | dirección completa, https://…/api/ingest |
+| INGEST_API_KEY    | Clave de esa ingesta                       | la misma de la plataforma; ROTAR si pasó por un chat |
 
 - No commitear credenciales. Todo va como secret.
 - export_bo_csvs.py NO se incluye en este paquete: ya está en el repo.
 - Robot de BUK (export_buk_centralizacion.py): si BUK pide código, captcha o Google/Microsoft,
   se detiene y deja el diagnóstico en Odoo (diario de Remuneraciones). Nunca los salta.
   El Excel no se sube a GitHub: lo carga en borrador el paso de Odoo.
+- Plataforma interna (push_ingest.py): reenvía los CSV de bo_exports/ que reconoce por su nombre
+  (BackOffice, Mercado Pago, RCV del SII). Sin INGEST_URL e INGEST_API_KEY no hace nada. No envía
+  el Excel de BUK ni nada del banco: esos datos llegan a Odoo por el robot y por el panel.
