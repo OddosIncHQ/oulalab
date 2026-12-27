@@ -228,7 +228,8 @@
                         </group>
                     </group>
                     <group string="Política del Plan (JSON v1 desde BackOffice)">
-                        <field name="policy_json" widget="ace" options="{'mode': 'json'}" nolabel="1" colspan="2"/>
+                        <!-- El editor de Odoo 19 no acepta el modo "json": "javascript" resalta igual el JSON. -->
+                        <field name="policy_json" widget="ace" options="{'mode': 'javascript'}" nolabel="1" colspan="2"/>
                     </group>
                 </sheet>
             </form>
