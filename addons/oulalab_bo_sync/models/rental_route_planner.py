@@ -165,7 +165,8 @@ class SaleOrderRoutePlanner(models.Model):
                 addr = ', '.join(filter(None, [partner.street, partner.street2, partner.city]))
                 clients_map[p_key] = {
                     'partner_id': partner.id,
-                    'name': partner.name,
+                    # Una dirección de despacho suele no tener nombre propio: va el de la clienta.
+                    'name': partner.name or order.partner_id.name or partner.display_name or '',
                     'address': addr or 'Sin dirección registrada',
                     'city': partner.city or '',
                     'phone': partner.phone or '',
@@ -205,7 +206,7 @@ class SaleOrderRoutePlanner(models.Model):
                 or any(q in o['name'].lower() for o in (c['deliveries'] + c['pickups'] + c['other_active']))
             ]
 
-        clients.sort(key=lambda c: c['name'].lower())
+        clients.sort(key=lambda c: (c['name'] or '').lower())
         return {
             'mapbox_token': mapbox_token,
             'hub': hub,
