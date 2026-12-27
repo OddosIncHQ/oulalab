@@ -19,7 +19,7 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
 
 import bo_btl_prices as P
 
@@ -45,6 +45,28 @@ def _login(page):
     page.click('button[type="submit"]')
     page.wait_for_url("**/dashboard**", timeout=25000)
     print("  Login OK")
+
+
+def _open_screen(page, path, label, wait_for=None, settle_ms=4000):
+    """Abre una pantalla de BO sin exigir que la red quede en silencio.
+
+    BO mantiene pedidos abiertos y el estado "networkidle" puede no llegar nunca: con
+    wait_until="networkidle" las corridas del 25 al 27-dic-2026 terminaron en TimeoutError a
+    los 60 s, antes de leer nada. Igual que export_bo_csvs.py, se entra con "domcontentloaded".
+    Después la pantalla tiene un plazo para mostrar su tabla y para dejar de pedir datos; si
+    no alcanza, se sigue con lo que la API ya respondió (on_response lo captura igual) y con
+    las demás fuentes de run()."""
+    page.goto(f"{BO_URL}{path}", wait_until="domcontentloaded", timeout=60000)
+    if wait_for:
+        try:
+            page.locator(wait_for).first.wait_for(state="visible", timeout=30000)
+        except PlaywrightTimeout:
+            print(f"  {label}: la tabla no apareció en 30 s; se sigue con la API.")
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except PlaywrightTimeout:
+        print(f"  {label}: la pantalla sigue pidiendo datos; se continúa con lo ya recibido.")
+    page.wait_for_timeout(settle_ms)
 
 
 def _variants_index(payload):
@@ -99,8 +121,7 @@ def _price_list_rows(page, captured, get, variants):
     """Filas desde /price-lists: abre la lista y el detalle de cada lista BTL activa, y toma
     las respuestas de la API que esas pantallas piden (o las rutas probables con el token)."""
     start = len(captured)
-    page.goto(f"{BO_URL}{P.PRICE_LISTS_PAGE}", wait_until="networkidle", timeout=60000)
-    page.wait_for_timeout(3000)
+    _open_screen(page, P.PRICE_LISTS_PAGE, P.PRICE_LISTS_PAGE, settle_ms=3000)
     lists = []
     for path, payload in captured[start:]:
         lists += [x for x in P.list_items(payload) if isinstance(x, dict) and x.get('id') and x.get('name')]
@@ -125,8 +146,7 @@ def _price_list_rows(page, captured, get, variants):
         items = [x for x in pl.get('items') or pl.get('prices') or pl.get('variants') or [] if isinstance(x, dict)]
         if not items:
             mark = len(captured)
-            page.goto(f"{BO_URL}{P.PRICE_LISTS_PAGE}/{pl['id']}", wait_until="networkidle", timeout=60000)
-            page.wait_for_timeout(3000)
+            _open_screen(page, f"{P.PRICE_LISTS_PAGE}/{pl['id']}", f"{P.PRICE_LISTS_PAGE}/<id>", settle_ms=3000)
             for path, payload in captured[mark:]:
                 found = [x for x in P.list_items(payload) if isinstance(x, dict)]
                 if any(P.list_item_amount(x) for x in found):
@@ -180,8 +200,7 @@ def run():
         _login(page)
 
         print(f"Abriendo {P.PRICES_PAGE}...")
-        page.goto(f"{BO_URL}{P.PRICES_PAGE}", wait_until="networkidle", timeout=60000)
-        page.wait_for_timeout(4000)
+        _open_screen(page, P.PRICES_PAGE, P.PRICES_PAGE, wait_for="table tbody tr")
         token = auth.get("value")
 
         def get(path):
