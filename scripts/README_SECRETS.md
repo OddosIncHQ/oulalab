@@ -22,3 +22,8 @@
 - Plataforma interna (push_ingest.py): reenvía los CSV de bo_exports/ que reconoce por su nombre
   (BackOffice, Mercado Pago, RCV del SII). Sin INGEST_URL e INGEST_API_KEY no hace nada. No envía
   el Excel de BUK ni nada del banco: esos datos llegan a Odoo por el robot y por el panel.
+  De las reservas de inventario, las devoluciones, las reservas Book The Look y el catálogo solo
+  envía las columnas de SOLO_COLUMNAS: sin nombre ni correo de la clienta, sin notas, sin montos
+  y sin fotos, logos ni enlaces.
+- Catálogo de BO: la corrida completa lo exporta (INCLUDE_CATALOG=true) solo para la plataforma
+  interna. La carga diaria a Odoo no lo toma: en Odoo el catálogo se sigue cargando a mano.
