@@ -135,14 +135,20 @@ env["account.bank.statement.line"].import_bch_movements(movimientos, journal_cod
 
 ## Panel del navegador (userscript)
 
-`static/panel/oulalab_bch_panel.user.js` es un userscript (Tampermonkey/
-Violentmonkey) que corre en el portal de Banco de Chile, lee la tabla de
-movimientos **por el nombre de sus columnas** (robusto a cambios de clases CSS)
-y la envía a Odoo. No descarga archivo.
+`static/panel/oulalab_bch_panel.user.js` es un userscript que corre en el portal
+de Banco de Chile, lee la tabla de movimientos **por el nombre de sus columnas**
+(robusto a cambios de clases CSS) y la envía a Odoo. No descarga archivo.
+
+Gestores compatibles:
+- **Chrome / Edge:** Tampermonkey.
+- **Safari (macOS y iPad/iOS 15.1+):** extensión *Userscripts* (de Quoid).
 
 Como la página del banco es **otro origen** que Odoo y la cookie de sesión no
 viaja en un POST cross-site (SameSite), el userscript usa el endpoint público
-`POST /oulalab/bch/push` autenticado por **token**.
+`POST /oulalab/bch/push` autenticado por **token**. Además, usa `GM.xmlHttpRequest`
+(con `@connect we.oulalab.com`), que corre en el contexto de la extensión y por
+eso **evade el CSP del portal** (un `fetch` normal desde la página sería bloqueado
+por `connect-src`).
 
 ### Configuración del token (una vez)
 
@@ -150,7 +156,10 @@ viaja en un POST cross-site (SameSite), el userscript usa el endpoint público
    - Clave: `oulalab_bch.import_token`
    - Valor: un token aleatorio (p. ej. `openssl rand -hex 24`).
 2. En el userscript, pon ese mismo valor en `CONFIG.TOKEN`.
-3. Instala el userscript en Tampermonkey (debe quedar con `@connect we.oulalab.com`).
+3. Instala el userscript en tu gestor (Tampermonkey en Chrome, *Userscripts* en
+   Safari/iPad). Debe conservar el `@connect we.oulalab.com`.
+   En iPad: instala la app *Userscripts*, define una carpeta, activa la extensión
+   en Ajustes → Safari → Extensiones y concédele permiso en el portal del banco.
 
 ### Uso
 

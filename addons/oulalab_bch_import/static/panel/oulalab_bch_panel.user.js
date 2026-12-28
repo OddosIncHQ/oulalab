@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         OulaLab · Cartola Banco de Chile → Odoo
 // @namespace    oulalab
-// @version      1.0.0
-// @description  Lee la tabla de movimientos de Banconexión 2.0 y los envía a Odoo (módulo oulalab_bch_import), sin descargar archivo.
+// @version      1.1.0
+// @description  Lee la tabla de movimientos de Banconexión 2.0 y los envía a Odoo (módulo oulalab_bch_import), sin descargar archivo. Compatible con Tampermonkey (Chrome) y Userscripts (Safari/iPad).
 // @match        https://*.portalempresas.bancochile.cl/*
 // @run-at       document-idle
+// @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
 // @connect      we.oulalab.com
 // ==/UserScript==
@@ -104,9 +105,21 @@
     return movs;
   }
 
+  // Elige la API GM disponible: GM.xmlHttpRequest (Userscripts/Safari/iPad,
+  // Tampermonkey moderno) o GM_xmlhttpRequest (clásico). Usa el contexto de la
+  // extensión, por lo que evade el CSP de la página del banco.
+  function gmRequest(opts) {
+    const fn =
+      (typeof GM !== "undefined" && GM && GM.xmlHttpRequest) ||
+      (typeof GM_xmlhttpRequest !== "undefined" && GM_xmlhttpRequest) ||
+      null;
+    if (!fn) throw new Error("Falta permiso GM.xmlHttpRequest / GM_xmlhttpRequest en el gestor de userscripts.");
+    return fn(opts);
+  }
+
   function send(movs) {
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
+      gmRequest({
         method: "POST",
         url: CONFIG.ODOO_URL,
         headers: { "Content-Type": "application/json" },
