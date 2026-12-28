@@ -5,6 +5,8 @@ import re
 from odoo import fields, models
 from odoo.exceptions import UserError
 
+from ..models.bo_sync_rules import is_btl_sku
+
 UNIT_SUFFIX_RE = re.compile(r'-\d{4,6}$')
 
 
@@ -182,12 +184,12 @@ class OulalabBoExportWizard(models.TransientModel):
             size_guide = f"{_slugify(brand)}-guide" if brand else ''
 
             categ_path = (rep.categ_id.complete_name or '') if rep.categ_id else ''
-            is_btl = 'book the look' in categ_path.lower() or '-btl-' in bo_sku.lower()
+            is_btl = 'book the look' in categ_path.lower() or is_btl_sku(bo_sku)
             category = ''
             subcategory = ''
             if categ_path:
                 parts = [p.strip() for p in categ_path.split('/')]
-                for anchor in ('Subscription Apparels', 'Book The Look', 'BO Categories'):
+                for anchor in ('Subscription Apparels', 'Book The Look', 'The Collection', 'BO Categories'):
                     if anchor in parts:
                         idx = parts.index(anchor)
                         if idx + 1 < len(parts):
