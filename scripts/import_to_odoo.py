@@ -28,6 +28,11 @@ Variables de entorno (GitHub Secrets):
                   que siguen abiertos quedan obsoletos: se descartan sus lineas
                   no aplicadas (las aplicadas no se tocan) y, si el lote no tenia
                   nada aplicado, el lote completo. 0 para desactivarlo.
+  ODOO_CARGA_CATALOGO  (default: 0) Con 1, tambien entran a este sync los CSV del
+                  catalogo de BO (garments-, categories-, brands-, collections-,
+                  colors-, occasions- y plans-). Por defecto quedan fuera: la
+                  corrida completa los exporta para la plataforma interna, y en
+                  Odoo el de prendas reescribe la categoria y la marca.
   BO_EXPORT_DIR   Carpeta de los CSVs (default: bo_exports)
 
 Nota: usa XML-RPC (/xmlrpc/2), soportado en Odoo 19 (deprecado; migrar al API
@@ -104,7 +109,22 @@ CARGA_MP = os.environ.get("ODOO_CARGA_MP", "1").strip().lower() not in ("0", "fa
 # el diario de Remuneraciones. ODOO_CARGA_BUK=0 lo desactiva.
 BUK_DIR = os.environ.get("BUK_DIR", "buk_privado")
 CARGA_BUK = os.environ.get("ODOO_CARGA_BUK", "1").strip().lower() not in ("0", "false", "no")
+# Catalogo de BO (prendas, categorias, marcas, colecciones, colores, ocasiones y planes). La
+# corrida completa lo exporta para la plataforma interna (INCLUDE_CATALOG=true), pero NO entra a
+# este sync: dejaria varios lotes mas en la bandeja cada dia y, al aplicarse, el de prendas
+# reescribe la categoria y la marca de cada prenda en Odoo (upsert_from_bo_garment). El catalogo
+# se sigue cargando a mano desde Odoo cuando haga falta. ODOO_CARGA_CATALOGO=1 lo vuelve a
+# incluir aqui. Son las mismas palabras con que el asistente de Odoo reconoce esos archivos.
+CATALOG_TOKENS = ("garment", "categor", "brand", "collection", "color", "occasion")
+CARGA_CATALOGO = os.environ.get("ODOO_CARGA_CATALOGO", "0").strip().lower() in ("1", "true", "si", "yes")
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def es_catalogo(nombre):
+    """True si el CSV es del catalogo de BO (garments-, categories-, brands-, collections-,
+    colors-, occasions- o plans-<fecha>.csv), que este sync no carga."""
+    bajo = os.path.basename(nombre).lower()
+    return bajo.startswith(("plans-", "plans_", "plan-", "plan_")) or any(tok in bajo for tok in CATALOG_TOKENS)
 
 
 def sin_datos(texto):
@@ -389,6 +409,12 @@ def main():
             f for f in files
             if not any(tok in os.path.basename(f).lower() for tok in SKIP_TOKENS)
         ]
+        if not CARGA_CATALOGO:
+            catalogo = [f for f in files if es_catalogo(f)]
+            if catalogo:
+                files = [f for f in files if not es_catalogo(f)]
+                print(f"Catalogo de BO: {len(catalogo)} archivo(s) que este sync no carga en Odoo "
+                      f"(van solo a la plataforma interna).")
         if not files:
             print(f"No hay CSVs para importar en {EXPORT_DIR}/ (nada que hacer).")
             return

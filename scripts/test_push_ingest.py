@@ -49,11 +49,36 @@ class Clasificar(unittest.TestCase):
         for seccion in ("customers", "leads", "appointments", "subscriptions", "payments", "rentals", "orders", "inventory"):
             self.assertEqual(P.clasificar(f"{seccion}-2027-01-20.csv"), ("backoffice", seccion, None))
 
+    def test_reservas_devoluciones_y_book_the_look(self):
+        self.assertEqual(P.clasificar("inventory-reservations-2027-01-20.csv"), ("backoffice", "inventory_reservations", None))
+        self.assertEqual(P.clasificar("return-orders-2027-01-20.csv"), ("backoffice", "return_orders", None))
+        self.assertEqual(P.clasificar("btl-bookings-2027-01-20.csv"), ("backoffice", "btl_bookings", None))
+        # El stock sigue siendo su propio conjunto: no se confunde con las reservas.
+        self.assertEqual(P.clasificar("inventory-2027-01-20.csv"), ("backoffice", "inventory", None))
+
+    def test_catalogo(self):
+        for seccion in ("garments", "categories", "brands", "colors", "occasions"):
+            self.assertEqual(P.clasificar(f"{seccion}-2027-01-20.csv"), ("backoffice", seccion, None))
+        # Los atributos de producto pueden traer el prefijo de su ruta en el BackOffice.
+        self.assertEqual(P.clasificar("product-attributes-colors-2027-01-20.csv"), ("backoffice", "colors", None))
+        self.assertEqual(P.clasificar("product-attributes-occasions-2027-01-20.csv"), ("backoffice", "occasions", None))
+        self.assertEqual(P.clasificar("attributes-colors-2027-01-20.csv"), ("backoffice", "colors", None))
+        # Planes y colecciones no los usa la plataforma.
+        self.assertIsNone(P.clasificar("plans-2027-01-20.csv"))
+        self.assertIsNone(P.clasificar("collections-2027-01-20.csv"))
+
+    def test_todo_conjunto_nuevo_de_backoffice_tiene_su_lista_de_columnas(self):
+        completos = {"customers", "leads", "appointments", "subscriptions", "payments", "rentals", "orders", "inventory"}
+        for seccion in P.BO_SECCIONES:
+            if seccion not in completos:
+                self.assertIn(("backoffice", seccion), P.SOLO_COLUMNAS, seccion)
+                self.assertIn(("backoffice", seccion), P.SIN_ENLACES, seccion)
+
     def test_lo_que_no_se_reconoce_no_se_envia(self):
         for nombre in (
-            "inventory-reservations-2027-01-20.csv", "return-orders-2027-01-20.csv", "btl-bookings-2027-01-20.csv",
             "btl-prices-2027-01-20.csv", "notas.csv", "mp_tax_2027.csv", "sii_resumen.csv", "cartola-2027-01.csv",
             "Centralizacion_Contable_BUK_2027-01.csv", "f290.csv", "bukremuneraciones.csv", "-2027-01-20.csv",
+            "colors-backup-2027-01-20.csv", "product-2027-01-20.csv",
         ):
             self.assertIsNone(P.clasificar(nombre), nombre)
 
@@ -99,6 +124,76 @@ class Columnas(unittest.TestCase):
                 "Líquido a pagar": "1.000.000", "Leyes sociales": "250.000", "Impuesto único": "20.000", "Total haberes": "1.300.000"}
         self.assertEqual(P.solo_columnas("buk", "remuneraciones", [fila]),
                          [{"Periodo": "2026-11", "Dotación": "3", "Líquido a pagar": "1.000.000", "Leyes sociales": "250.000", "Impuesto único": "20.000", "Total haberes": "1.300.000"}])
+
+    def test_de_las_reservas_de_inventario_no_salen_la_clienta_ni_la_nota(self):
+        fila = {"Código de reserva": "r-1", "SKU": "PV27-AAA-TOP-UNO-M", "Ubicación": "Bodega", "Cantidad": "1", "Fecha": "2027-01-18",
+                "Prenda": "Top Inventado", "Variante / talla": "M", "Origen de la reserva": "order_line", "Código del pedido": "OL-1001",
+                "ID del pedido": "p-1", "ID línea de pedido": "l-1", "Arriendo asociado": "a-1", "Estado del arriendo": "active",
+                "ID ítem de arriendo": "i-1", "Código de devolución": "", "Estado de devolución": "", "Email asociado": "persona@ejemplo.cl",
+                "Nombre del cliente": "Clienta Inventada", "Descripción / nota": "Llamar a Clienta Inventada", "ID de variante": "v-1",
+                "ID de prenda": "g-1", "ID de ubicación": "u-1", "ID de origen (trazabilidad)": "o-1"}
+        (salida,) = P.solo_columnas("backoffice", "inventory_reservations", [fila])
+        self.assertEqual(set(fila) - set(salida), {"Email asociado", "Nombre del cliente", "Descripción / nota", "ID de ubicación", "ID de origen (trazabilidad)"})
+        self.assertEqual(salida["Variante / talla"], "M")
+        self.assertEqual(salida["Código del pedido"], "OL-1001")
+
+    def test_de_las_devoluciones_no_sale_el_correo(self):
+        fila = {"ID": "d-1", "Arriendo": "a-1", "Email": "persona@ejemplo.cl", "Activo": "received", "Prendas": "3", "Fecha de alta": "2027-01-19"}
+        self.assertEqual(P.solo_columnas("backoffice", "return_orders", [fila]),
+                         [{"ID": "d-1", "Arriendo": "a-1", "Activo": "received", "Prendas": "3", "Fecha de alta": "2027-01-19"}])
+
+    def test_de_book_the_look_no_salen_la_clienta_ni_el_monto(self):
+        fila = {"ID reserva BTL": "b-1", "Estado": "confirmed", "Canal": "web", "Email": "persona@ejemplo.cl", "Nombre del cliente": "Clienta Inventada",
+                "ID perfil": "perfil-1", "SKU": "PV27-AAA-DRS-UNO-M", "Prenda": "Vestido Inventado", "Talla": "M", "ID de variante": "v-1", "Stock BO": "1",
+                "SKU clutch": "", "Clutch": "", "ID de variante clutch": "", "Fecha de entrega": "2027-01-22", "Fin de uso": "2027-01-25",
+                "Fecha de devolución": "2027-01-26", "Buffer hasta": "2027-01-28", "Tarifa": "4d", "Monto (CLP)": "39990", "Moneda": "CLP",
+                "ID pedido BO": "p-9", "Código pedido BO": "OL-1009", "ID pago BO": "pago-1", "ID hold": "h-1",
+                "Fecha de creación": "2027-01-15T12:00:00.000Z", "Última actualización": "2027-01-15T12:05:00.000Z"}
+        (salida,) = P.solo_columnas("backoffice", "btl_bookings", [fila])
+        self.assertEqual(set(fila) - set(salida),
+                         {"Email", "Nombre del cliente", "ID perfil", "Stock BO", "ID de variante clutch", "Tarifa", "Monto (CLP)", "Moneda", "ID pago BO", "ID hold"})
+        self.assertEqual(salida["Fecha de devolución"], "2027-01-26")
+
+    def test_del_catalogo_no_salen_fotos_logos_ni_precios(self):
+        prenda = {"ID": "g-1", "Nombre": "Vestido Inventado", "SKU": "PV27-AAA-DRS-UNO", "Marca": "Marca Inventada", "Categorías": "c-1,c-2",
+                  "Colores": "Azul", "Ocasiones": "Fiesta", "Descripción": "Texto largo", "Precio": "99990", "Slug": "vestido-inventado",
+                  "foto_1": "https://fotos.ejemplo.cl/privado/1.jpg", "foto_2": "https://fotos.ejemplo.cl/privado/2.jpg"}
+        self.assertEqual(P.solo_columnas("backoffice", "garments", [prenda]),
+                         [{"ID": "g-1", "Nombre": "Vestido Inventado", "SKU": "PV27-AAA-DRS-UNO", "Marca": "Marca Inventada", "Categorías": "c-1,c-2",
+                           "Colores": "Azul", "Ocasiones": "Fiesta"}])
+        marca = {"ID": "m-1", "Nombre": "Marca Inventada", "Slug": "marca-inventada", "URL del logo": "https://fotos.ejemplo.cl/privado/logo.png", "Activo": "true"}
+        self.assertEqual(P.solo_columnas("backoffice", "brands", [marca]), [{"ID": "m-1", "Nombre": "Marca Inventada", "Activo": "true"}])
+        color = {"Nombre": "Azul", "Hex": "#1F3A93", "Color padre": "", "Imagen": "https://fotos.ejemplo.cl/privado/azul.png"}
+        self.assertEqual(P.solo_columnas("backoffice", "colors", [color]), [{"Nombre": "Azul", "Hex": "#1F3A93", "Color padre": ""}])
+        ocasion = {"Nombre": "Fiesta", "Descripción": "Texto", "Orden": "2", "Activo": "true"}
+        self.assertEqual(P.solo_columnas("backoffice", "occasions", [ocasion]), [{"Nombre": "Fiesta", "Orden": "2", "Activo": "true"}])
+        categoria = {"ID": "c-1", "Nombre": "Vestidos", "Fecha de alta": "2026-11-01", "Imagen": "https://fotos.ejemplo.cl/privado/c.png"}
+        self.assertEqual(P.solo_columnas("backoffice", "categories", [categoria]), [{"ID": "c-1", "Nombre": "Vestidos", "Fecha de alta": "2026-11-01"}])
+
+    def test_ningun_valor_con_enlace_o_correo_sale_de_los_conjuntos_nuevos(self):
+        filas = [{"Nombre": "Vestido Inventado", "Marca": "https://fotos.ejemplo.cl/privado/1.jpg", "SKU": "PV27-AAA-DRS-UNO", "Colores": "persona@ejemplo.cl"},
+                 {"Nombre": "garments/ab12/foto.JPG", "Marca": "www.ejemplo.cl", "SKU": "PV27-AAA-DRS-DOS", "Colores": "#1F3A93"}]
+        limpias, vaciados = P.sin_enlaces("backoffice", "garments", filas)
+        self.assertEqual(vaciados, 4)
+        self.assertEqual(limpias, [{"Nombre": "Vestido Inventado", "Marca": "", "SKU": "PV27-AAA-DRS-UNO", "Colores": ""},
+                                   {"Nombre": "", "Marca": "", "SKU": "PV27-AAA-DRS-DOS", "Colores": "#1F3A93"}])
+        # Lo que no es enlace ni correo queda igual: fechas con hora, códigos, tallas y nombres.
+        normal = [{"Fecha": "2027-01-20T10:00:00.000Z", "SKU": "PV27-AAA-TOP-UNO-M-00001", "Prenda": "Top Sophie + Lucie", "Talla": "N/A"}]
+        self.assertEqual(P.sin_enlaces("backoffice", "inventory_reservations", normal), (normal, 0))
+        # Los conjuntos que ya viajaban completos no cambian.
+        lead = [{"Nombre": "Clienta Inventada", "Email": "persona@ejemplo.cl"}]
+        self.assertEqual(P.sin_enlaces("backoffice", "leads", lead), (lead, 0))
+
+    def test_columnas_omitidas_y_como_se_nombran_en_el_log(self):
+        prenda = {"ID": "g-1", "Nombre": "Vestido Inventado", "foto_1": "x", "URL del logo": "y", "Descripción": "z"}
+        self.assertEqual(P.columnas_omitidas("backoffice", "garments", [prenda]), ["foto_1", "URL del logo", "Descripción"])
+        self.assertEqual(P.columnas_omitidas("backoffice", "leads", [prenda]), [])
+        self.assertEqual(P.columnas_omitidas("backoffice", "garments", []), [])
+        self.assertEqual(P.encabezados_para_log(["foto_1", "URL del logo", "Descripción"]), "foto_1, URL del logo, Descripción")
+        # Un "encabezado" que parece dato (enlace, correo, número largo o texto largo) solo se cuenta.
+        self.assertEqual(P.encabezados_para_log(["foto_1", "https://fotos.ejemplo.cl/1.jpg", "persona@ejemplo.cl", "123456789", "x" * 40]), "foto_1 y 4 más")
+        self.assertEqual(P.encabezados_para_log(["persona@ejemplo.cl"]), "1 columna(s)")
+        self.assertEqual(P.encabezados_para_log([f"col_{i}" for i in range(40)]).count(","), P.MAX_ENCABEZADOS_EN_LOG - 1)
 
     def test_los_demas_conjuntos_van_completos(self):
         fila = {"Nombre": "Clienta Inventada", "Estado": "new"}
@@ -169,7 +264,7 @@ class Envio(unittest.TestCase):
     def test_envia_lo_reconocido_y_omite_el_resto(self):
         self.archivo("leads-2027-01-20.csv", "Nombre,Origen,Estado,Fecha de alta\nClienta Inventada 9,Instagram,new,2027-01-18\nClienta Inventada 8,Evento,new,2027-01-19\n")
         self.archivo("RCV_VENTA_76000000-0_202612.csv", "Nro;Tipo Doc;Rut cliente;Folio;Fecha Docto;Monto Neto;Monto IVA;Monto total\n")
-        self.archivo("return-orders-2027-01-20.csv", "ID,Email\n1,persona@ejemplo.cl\n")
+        self.archivo("plans-2027-01-20.csv", "ID,Nombre,Precio/mes\n1,Plan Inventado,49990\n")
         self.archivo("informe_123456789.csv", "a,b\n1,2\n")
         self.archivo("notas.txt", "no es un CSV")
         codigo, salida = self.correr()
@@ -188,11 +283,63 @@ class Envio(unittest.TestCase):
         # El log solo trae conteos y nombres de archivos omitidos, sin números largos.
         self.assertIn("backoffice/leads: 2 filas", salida)
         self.assertIn("sii/rcv_venta: export sin filas (informado)", salida)
-        self.assertIn("omitido (nombre no reconocido): return-orders-2027-01-20.csv", salida)
+        self.assertIn("omitido (la plataforma no lo usa): plans-2027-01-20.csv", salida)
         self.assertIn("omitido (nombre no reconocido): informe_….csv", salida)
         self.assertIn("2 filas enviadas, 0 archivo(s) sin enviar, 2 omitido(s)", salida)
-        for dato in ("Clienta", "Instagram", "persona@ejemplo.cl", "123456789", CLAVE):
+        for dato in ("Clienta", "Instagram", "Plan Inventado", "49990", "123456789", CLAVE):
             self.assertNotIn(dato, salida)
+
+    def test_reservas_devoluciones_book_the_look_y_catalogo_sin_clientas_ni_enlaces(self):
+        self.archivo("inventory-reservations-2027-01-20.csv",
+                     "Código de reserva,SKU,Prenda,Variante / talla,Cantidad,Fecha,Origen de la reserva,Código del pedido,Arriendo asociado,Estado del arriendo,"
+                     "Email asociado,Nombre del cliente,Descripción / nota\n"
+                     "r-1,PV27-AAA-TOP-UNO-M,Top Inventado,M,1,2027-01-18,order_line,OL-1001,a-1,active,persona@ejemplo.cl,Clienta Inventada,Llamar a Clienta Inventada\n"
+                     "r-2,PV27-AAA-DRS-UNO-S,Vestido Inventado,S,1,2027-01-19,manual,,,,,,Sesión de fotos\n")
+        self.archivo("return-orders-2027-01-20.csv", "ID,Arriendo,Email,Activo,Prendas,Fecha de alta\nd-1,a-1,persona@ejemplo.cl,received,3,2027-01-19\n")
+        self.archivo("btl-bookings-2027-01-20.csv",
+                     "ID reserva BTL,Estado,Canal,Email,Nombre del cliente,ID perfil,SKU,Prenda,Talla,Fecha de entrega,Fin de uso,Fecha de devolución,Monto (CLP),Código pedido BO\n"
+                     "b-1,confirmed,web,persona@ejemplo.cl,Clienta Inventada,perfil-1,PV27-AAA-DRS-UNO-M,Vestido Inventado,M,2027-01-22,2027-01-25,2027-01-26,39990,OL-1009\n")
+        self.archivo("garments-2027-01-20.csv",
+                     "ID,Nombre,SKU,Marca,Categorías,Colores,Descripción,foto_1,foto_2\n"
+                     "g-1,Vestido Inventado,PV27-AAA-DRS-UNO,Marca Inventada,\"c-1,c-2\",Azul,Texto,https://fotos.ejemplo.cl/privado/1.jpg,https://fotos.ejemplo.cl/privado/2.jpg\n"
+                     "g-2,Top Inventado,PV27-AAA-TOP-UNO,https://fotos.ejemplo.cl/privado/marca.png,c-3,,Texto,,\n")
+        self.archivo("brands-2027-01-20.csv", "ID,Nombre,Slug,URL del logo\nm-1,Marca Inventada,marca-inventada,https://fotos.ejemplo.cl/privado/logo.png\n")
+        self.archivo("product-attributes-colors-2027-01-20.csv", "Nombre,Hex,Color padre\nAzul,#1F3A93,\n")
+        self.archivo("collections-2027-01-20.csv", "ID,Nombre,Imagen\n1,Colección Inventada,https://fotos.ejemplo.cl/privado/c.png\n")
+        codigo, salida = self.correr(INGEST_ESTRICTO="1")
+        self.assertEqual(codigo, 0)
+        por_conjunto = {r["dataset"]: r["rows"] for r in Plataforma.recibidos}
+        self.assertEqual(sorted(por_conjunto), ["brands", "btl_bookings", "colors", "garments", "inventory_reservations", "return_orders"])
+        self.assertTrue(all(r["source"] == "backoffice" for r in Plataforma.recibidos))
+        # Nada de lo enviado trae a la clienta, una nota, un monto, una foto o un logo.
+        todo = json.dumps(Plataforma.recibidos, ensure_ascii=False)
+        for dato in ("persona@ejemplo.cl", "Clienta Inventada", "Llamar", "Sesión de fotos", "perfil-1", "39990", "fotos.ejemplo.cl", "https://",
+                     "Email", "Nombre del cliente", "Descripci", "ID perfil", "Monto", "foto_", "URL del logo", "Slug", "marca-inventada", "Colección"):
+            self.assertNotIn(dato, todo, dato)
+        campos = lambda fila: {k: v for k, v in fila.items() if not k.startswith("_")}  # noqa: E731
+        self.assertEqual(campos(por_conjunto["inventory_reservations"][0]),
+                         {"Código de reserva": "r-1", "SKU": "PV27-AAA-TOP-UNO-M", "Prenda": "Top Inventado", "Variante / talla": "M", "Cantidad": "1",
+                          "Fecha": "2027-01-18", "Origen de la reserva": "order_line", "Código del pedido": "OL-1001", "Arriendo asociado": "a-1",
+                          "Estado del arriendo": "active"})
+        self.assertEqual(campos(por_conjunto["return_orders"][0]), {"ID": "d-1", "Arriendo": "a-1", "Activo": "received", "Prendas": "3", "Fecha de alta": "2027-01-19"})
+        self.assertEqual(campos(por_conjunto["btl_bookings"][0]),
+                         {"ID reserva BTL": "b-1", "Estado": "confirmed", "Canal": "web", "SKU": "PV27-AAA-DRS-UNO-M", "Prenda": "Vestido Inventado", "Talla": "M",
+                          "Fecha de entrega": "2027-01-22", "Fin de uso": "2027-01-25", "Fecha de devolución": "2027-01-26", "Código pedido BO": "OL-1009"})
+        self.assertEqual([campos(f) for f in por_conjunto["garments"]],
+                         [{"ID": "g-1", "Nombre": "Vestido Inventado", "SKU": "PV27-AAA-DRS-UNO", "Marca": "Marca Inventada", "Categorías": "c-1,c-2", "Colores": "Azul"},
+                          {"ID": "g-2", "Nombre": "Top Inventado", "SKU": "PV27-AAA-TOP-UNO", "Marca": "", "Categorías": "c-3", "Colores": ""}])
+        self.assertEqual(campos(por_conjunto["brands"][0]), {"ID": "m-1", "Nombre": "Marca Inventada"})
+        self.assertEqual(campos(por_conjunto["colors"][0]), {"Nombre": "Azul", "Hex": "#1F3A93", "Color padre": ""})
+        # El log cuenta; del catálogo nombra además las columnas que no se enviaron (encabezados).
+        self.assertIn("backoffice/inventory_reservations: 2 filas; 3 columna(s) sin enviar\n", salida)
+        self.assertIn("backoffice/return_orders: 1 filas; 1 columna(s) sin enviar\n", salida)
+        self.assertIn("backoffice/btl_bookings: 1 filas; 4 columna(s) sin enviar\n", salida)
+        self.assertIn("backoffice/garments: 2 filas; 3 columna(s) sin enviar: Descripción, foto_1, foto_2; 1 valor(es) con enlace o correo sin enviar\n", salida)
+        self.assertIn("backoffice/brands: 1 filas; 2 columna(s) sin enviar: Slug, URL del logo\n", salida)
+        self.assertIn("backoffice/colors: 1 filas\n", salida)
+        self.assertIn("omitido (la plataforma no lo usa): collections-2027-01-20.csv", salida)
+        for dato in ("persona@ejemplo.cl", "Clienta", "Vestido", "Marca Inventada", "fotos.ejemplo.cl", "39990", "Email", CLAVE):
+            self.assertNotIn(dato, salida, dato)
 
     def test_cartola_del_banco_sin_glosa_y_resumen_de_buk_sin_nombres(self):
         self.archivo("bancochile_cartola-2027-01-20.csv", "Fecha;Descripción;Cargos (CLP);Abonos (CLP);N° Documento;Saldo\n18/01/2027;TRANSFERENCIA DE PERSONA INVENTADA;;149.000;000123;1.149.000\n")

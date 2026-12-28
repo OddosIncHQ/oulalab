@@ -9,7 +9,10 @@ su nombre. Cualquier otro CSV se omite (no se adivina de qué sistema es).
 Qué reconoce (origen/conjunto <- nombre del archivo):
 
   backoffice/<sección>     customers-, leads-, appointments-, subscriptions-, payments-,
-                           rentals-, orders- e inventory-<fecha>.csv
+                           rentals-, orders- e inventory-<fecha>.csv (completos);
+                           inventory-reservations-, return-orders- y btl-bookings-<fecha>.csv
+                           y, del catálogo, garments-, categories-, brands-, colors- y
+                           occasions-<fecha>.csv (solo las columnas de SOLO_COLUMNAS)
   mercadopago/preapproval  mp_preapproval-<fecha>.csv
   mercadopago/settlement   settlement*.csv
   mercadopago/release      release*.csv
@@ -23,6 +26,14 @@ CSV de F29, de Buk ni del Banco de Chile: sus reglas quedan listas para cuando e
 De Buk y del banco solo salen de aquí las columnas de la lista SOLO_COLUMNAS: nombres, RUT y
 glosas se quedan en el archivo.
 
+De las reservas de inventario, las devoluciones, las reservas Book The Look y el catálogo
+(prendas, categorías, marcas, colores y ocasiones) también salen solo las columnas de
+SOLO_COLUMNAS: prenda, talla, fechas, estados y códigos. Se quedan en el archivo el nombre y el
+correo de la clienta, las notas, los montos y toda columna de fotos, logos o enlaces. Además,
+ningún valor de esos archivos que contenga un enlace o un correo sale de aquí (SIN_ENLACES). El
+catálogo solo llega en la corrida completa (INCLUDE_CATALOG=true); los planes y las colecciones
+no se envían: la plataforma no los usa.
+
 Variables de entorno:
   INGEST_URL       dirección completa del endpoint (https://…/api/ingest)        (obligatoria)
   INGEST_API_KEY   la misma clave configurada en la plataforma                    (obligatoria)
@@ -31,7 +42,8 @@ Variables de entorno:
   INGEST_ESTRICTO  "1" = termina con error si algún archivo no se pudo enviar
 
 Solo usa la biblioteca estándar de Python. El log muestra conteos, nunca datos (los logs del
-repositorio son públicos).
+repositorio son públicos). Del catálogo nombra además las columnas que no se envían: son
+encabezados de un export de productos, y así se sabe qué sumar a SOLO_COLUMNAS.
 """
 
 import csv
@@ -46,10 +58,18 @@ import urllib.error
 import urllib.request
 import uuid
 
-# Secciones del BackOffice que la plataforma sabe normalizar. Las demás (reservas de
-# inventario, devoluciones, reservas Book The Look, catálogo) no se envían: quedarían
-# guardadas sin uso. Para sumar una, agregarla aquí cuando la plataforma la lea.
-BO_SECCIONES = ("customers", "leads", "appointments", "subscriptions", "payments", "rentals", "orders", "inventory")
+# Secciones del BackOffice que la plataforma sabe leer. Para sumar una, agregarla aquí cuando
+# la plataforma la lea: lo que se envía sin uso queda guardado 14 días para nada.
+BO_SECCIONES = (
+    "customers", "leads", "appointments", "subscriptions", "payments", "rentals", "orders", "inventory",
+    # Prenda y talla por pedido, devoluciones y arriendos de evento (solo SOLO_COLUMNAS).
+    "inventory_reservations", "return_orders", "btl_bookings",
+    # Catálogo: lo trae la corrida completa, con INCLUDE_CATALOG=true (solo SOLO_COLUMNAS).
+    "garments", "categories", "brands", "colors", "occasions",
+)
+BO_CATALOGO = ("garments", "categories", "brands", "colors", "occasions")
+# Secciones que el export deja y la plataforma no usa: se omiten y el log lo dice así.
+BO_SIN_USO = ("plans", "collections")
 
 # Conjuntos de los que solo sale un grupo fijo de columnas (comparadas sin tildes ni mayúsculas).
 SOLO_COLUMNAS = {
@@ -68,7 +88,56 @@ SOLO_COLUMNAS = {
         "impuesto unico", "impuesto",
         "haberes", "total haberes", "bruto", "sueldo bruto",
     ),
+    # Reservas de inventario: qué prenda y talla tiene reservada cada pedido o arriendo.
+    # Fuera: «Email asociado», «Nombre del cliente» y «Descripción / nota».
+    ("backoffice", "inventory_reservations"): (
+        "codigo de reserva", "sku", "prenda", "variante talla", "variante", "talla", "cantidad", "fecha",
+        "ubicacion", "origen de la reserva",
+        "codigo del pedido", "id del pedido", "id linea de pedido",
+        "arriendo asociado", "estado del arriendo", "id item de arriendo",
+        "codigo de devolucion", "estado de devolucion",
+        "id de variante", "id de prenda",
+    ),
+    # Devoluciones. Fuera: «Email» (la clienta se obtiene del arriendo).
+    ("backoffice", "return_orders"): (
+        "id", "codigo", "codigo de devolucion", "arriendo", "estado", "activo", "prendas",
+        "fecha de alta", "fecha de devolucion", "fecha de recepcion",
+        "motivo", "motivo de devolucion", "motivo del cambio",
+    ),
+    # Reservas Book The Look. Fuera: «Email», «Nombre del cliente», «ID perfil», tarifa, monto,
+    # pago y hold.
+    ("backoffice", "btl_bookings"): (
+        "id reserva btl", "estado", "canal",
+        "sku", "prenda", "talla", "id de variante", "sku clutch", "clutch",
+        "fecha de entrega", "fin de uso", "fecha de devolucion", "buffer hasta",
+        "id pedido bo", "codigo pedido bo",
+        "fecha de creacion", "ultima actualizacion",
+    ),
+    # Catálogo. Fuera: fotos (foto_1…), «URL del logo», «Imagen», slug, descripciones y precios.
+    ("backoffice", "garments"): (
+        "id", "nombre", "sku", "marca",
+        "categorias", "categoria", "colores", "color", "ocasiones", "ocasion", "estilos", "estilo",
+        "tallas", "talla", "coleccion", "temporada",
+        "premium", "es premium", "nivel", "estado", "activo", "fecha de alta", "ultima actualizacion",
+    ),
+    ("backoffice", "categories"): ("id", "nombre", "categoria padre", "padre", "id padre", "orden", "activo", "fecha de alta"),
+    ("backoffice", "brands"): ("id", "nombre", "orden", "activo", "fecha de alta"),
+    ("backoffice", "colors"): ("id", "nombre", "hex", "color padre", "orden", "activo"),
+    ("backoffice", "occasions"): ("id", "nombre", "orden", "activo"),
 }
+
+# Conjuntos de los que no sale ningún valor con un enlace o un correo, esté en la columna que
+# esté: una foto, un logo o un dato de contacto que el BackOffice cambie de columna no viaja.
+SIN_ENLACES = tuple(
+    ("backoffice", seccion) for seccion in ("inventory_reservations", "return_orders", "btl_bookings") + BO_CATALOGO
+)
+# Enlace con esquema o con www, ruta de una imagen (sin dominio también) o correo.
+ENLACE_O_CORREO = re.compile(
+    r"://|\bwww\.|\.(?:jpe?g|png|webp|gif|svg|avif|heic)(?:[?#]|\s|$)|[\w.+-]+@[\w-]+\.[\w.-]+", re.IGNORECASE
+)
+# Nombre de columna que se puede mostrar en el log (un encabezado corto, sin números largos).
+ENCABEZADO_PARA_LOG = re.compile(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 _()/.°º-]{1,32}")
+MAX_ENCABEZADOS_EN_LOG = 30
 
 FECHA_FINAL = re.compile(r"[-_]\d{4}-\d{2}-\d{2}$")
 PERIODO_FINAL = re.compile(r"(?:^|[-_])(\d{4})-?(\d{2})$")
@@ -111,10 +180,18 @@ def clasificar(nombre):
         return "buk", "remuneraciones", periodo_del_nombre(bajo)
     if re.match(r"(?:bancochile|banco[-_]chile|bch)[-_]cartola(?:[-_]|$)|cartola[-_](?:bancochile|banco[-_]chile|bch)(?:[-_]|$)", bajo):
         return "bancochile", "cartola", None
-    seccion = re.sub(r"[^a-z0-9_]+", "_", FECHA_FINAL.sub("", bajo)).strip("_")
+    seccion = seccion_de_bo(bajo)
     if seccion in BO_SECCIONES:
         return "backoffice", seccion, None
     return None
+
+
+def seccion_de_bo(bajo):
+    """'return-orders-2027-01-20' -> 'return_orders'. Los atributos de producto pueden venir con
+    el prefijo de su ruta en el BackOffice ('product-attributes-colors-…' -> 'colors')."""
+    seccion = re.sub(r"[^a-z0-9_]+", "_", FECHA_FINAL.sub("", bajo)).strip("_")
+    atributo = re.fullmatch(r"(?:product_)?(?:attributes?_)?(colors|occasions)", seccion)
+    return atributo.group(1) if atributo else seccion
 
 
 def leer_filas(ruta):
@@ -138,6 +215,42 @@ def solo_columnas(source, dataset, filas):
     if permitidas is None:
         return filas
     return [{k: v for k, v in fila.items() if plano(k) in permitidas} for fila in filas]
+
+
+def sin_enlaces(source, dataset, filas):
+    """Vacía los valores que traen un enlace o un correo en los conjuntos de SIN_ENLACES.
+    Devuelve las filas y cuántos valores vació."""
+    if (source, dataset) not in SIN_ENLACES:
+        return filas, 0
+    vaciados = 0
+    limpias = []
+    for fila in filas:
+        limpia = {}
+        for clave, valor in fila.items():
+            if isinstance(valor, str) and ENLACE_O_CORREO.search(valor):
+                valor = ""
+                vaciados += 1
+            limpia[clave] = valor
+        limpias.append(limpia)
+    return limpias, vaciados
+
+
+def columnas_omitidas(source, dataset, filas):
+    """Columnas del archivo que no están en SOLO_COLUMNAS (vacío si el conjunto va completo)."""
+    permitidas = SOLO_COLUMNAS.get((source, dataset))
+    if permitidas is None or not filas:
+        return []
+    return [k for k in filas[0] if plano(k) not in permitidas]
+
+
+def encabezados_para_log(nombres):
+    """'foto_1, foto_2 y 3 más': solo encabezados cortos y sin números largos; el resto se cuenta."""
+    visibles = [n for n in nombres if ENCABEZADO_PARA_LOG.fullmatch(n) and not re.search(r"\d{4,}", n)]
+    visibles = visibles[:MAX_ENCABEZADOS_EN_LOG]
+    resto = len(nombres) - len(visibles)
+    if not visibles:
+        return f"{resto} columna(s)"
+    return ", ".join(visibles) + (f" y {resto} más" if resto else "")
 
 
 def en_lotes(filas, maximo):
@@ -252,7 +365,9 @@ def main():
         destino = clasificar(nombre)
         if destino is None:
             omitidos += 1
-            print(f"  omitido (nombre no reconocido): {nombre_para_log(nombre)}")
+            sin_uso = seccion_de_bo(os.path.splitext(nombre)[0].lower()) in BO_SIN_USO
+            motivo = "la plataforma no lo usa" if sin_uso else "nombre no reconocido"
+            print(f"  omitido ({motivo}): {nombre_para_log(nombre)}")
         else:
             reconocidos.append((ruta, nombre, destino))
 
@@ -260,7 +375,9 @@ def main():
     total = 0
     for indice, (ruta, nombre, (source, dataset, periodo)) in enumerate(reconocidos):
         try:
-            filas = solo_columnas(source, dataset, leer_filas(ruta))
+            leidas = leer_filas(ruta)
+            omitidas = columnas_omitidas(source, dataset, leidas)
+            filas, vaciados = sin_enlaces(source, dataset, solo_columnas(source, dataset, leidas))
             if (source, dataset) in SOLO_COLUMNAS and filas and not filas[0]:
                 # El archivo no trae ninguna de las columnas permitidas: no se envían filas vacías.
                 fallidos += 1
@@ -268,7 +385,14 @@ def main():
                 continue
             enviadas = con_reintento(lambda: enviar_archivo(url, clave, maximo, nombre, source, dataset, periodo, filas))
             total += enviadas
-            print(f"  {source}/{dataset}: export sin filas (informado)" if not filas else f"  {source}/{dataset}: {enviadas} filas")
+            detalle = ""
+            if omitidas:
+                # Del catálogo se nombran (son encabezados de productos); del resto, solo se cuentan.
+                cuales = f": {encabezados_para_log(omitidas)}" if dataset in BO_CATALOGO and source == "backoffice" else ""
+                detalle += f"; {len(omitidas)} columna(s) sin enviar{cuales}"
+            if vaciados:
+                detalle += f"; {vaciados} valor(es) con enlace o correo sin enviar"
+            print(f"  {source}/{dataset}: export sin filas (informado)" if not filas else f"  {source}/{dataset}: {enviadas} filas{detalle}")
         except SinPlataforma as e:
             # Sin plataforma no se insiste con los demás: el sync diario no debe esperar por esto.
             fallidos += len(reconocidos) - indice
