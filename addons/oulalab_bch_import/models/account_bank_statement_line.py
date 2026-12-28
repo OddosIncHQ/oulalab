@@ -60,6 +60,10 @@ class AccountBankStatementLine(models.Model):
                 _("No se encontró un diario bancario con código '%s'.") % journal_code
             )
 
+        # Asegura el contexto de compañía del diario (importante cuando se llama
+        # vía endpoint público con sudo, sin compañía del usuario).
+        self = self.with_company(journal.company_id)
+
         rows, errors = [], []
         for i, mov in enumerate(movements or []):
             try:

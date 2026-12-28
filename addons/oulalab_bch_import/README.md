@@ -132,3 +132,39 @@ env["account.bank.statement.line"].import_bch_movements(movimientos, journal_cod
 - Las líneas quedan posteadas y **sin conciliar** (`is_reconciled = false`),
   listas para que las reglas de conciliación les asignen contrapartida.
 - Montos en CLP (enteros). El signo manda: negativo = cargo, positivo = abono.
+
+## Panel del navegador (userscript)
+
+`static/panel/oulalab_bch_panel.user.js` es un userscript (Tampermonkey/
+Violentmonkey) que corre en el portal de Banco de Chile, lee la tabla de
+movimientos **por el nombre de sus columnas** (robusto a cambios de clases CSS)
+y la envía a Odoo. No descarga archivo.
+
+Como la página del banco es **otro origen** que Odoo y la cookie de sesión no
+viaja en un POST cross-site (SameSite), el userscript usa el endpoint público
+`POST /oulalab/bch/push` autenticado por **token**.
+
+### Configuración del token (una vez)
+
+1. En Odoo: **Ajustes → Técnico → Parámetros del sistema**, crea:
+   - Clave: `oulalab_bch.import_token`
+   - Valor: un token aleatorio (p. ej. `openssl rand -hex 24`).
+2. En el userscript, pon ese mismo valor en `CONFIG.TOKEN`.
+3. Instala el userscript en Tampermonkey (debe quedar con `@connect we.oulalab.com`).
+
+### Uso
+
+Abre el portal, ve a los movimientos de la cuenta (ajusta el rango de fechas
+que quieras cargar), y pulsa el botón flotante **"Enviar a Odoo"**. El panel
+scrapea la tabla visible y la envía; Odoo crea solo lo que falta (dedupe) y te
+muestra creados / omitidos.
+
+> Para dedupe exacto, deja en pantalla el **set completo de la ventana** (p. ej.
+> todo el mes), no solo los nuevos. Reenviar no duplica.
+
+### Seguridad
+
+- El token vive en el userscript (tu máquina) y en un parámetro de Odoo. Puedes
+  rotarlo cuando quieras cambiando ambos.
+- El endpoint `push` sólo **crea líneas de extracto**; no lee ni expone otros
+  datos. Aun así, trátalo como un secreto.
