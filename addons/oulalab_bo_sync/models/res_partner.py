@@ -5,7 +5,8 @@ import unicodedata
 from odoo import api, fields, models
 
 from .bo_sync_rules import (
-    BO_SKIP_OTHER_BO_ACCOUNT, bo_customer_exclusion, bo_pick_link_partner,
+    BO_SKIP_INTERNAL, BO_SKIP_OTHER_BO_ACCOUNT, bo_customer_exclusion, bo_name_key,
+    bo_pick_link_partner,
 )
 
 
@@ -332,11 +333,24 @@ class ResPartner(models.Model):
             'name': cand.name or '',
             'phone_digits': re.sub(r'\D', '', cand.phone or ''),
             'protected': cand.id == 1 or cand._is_bo_protected_partner(),
-            # Persona del equipo (usuario interno) o la compañía: su cuenta BO es interna.
-            'internal': cand.id == 1 or (not cand.is_company and cand._is_bo_protected_partner()),
+            'internal': cand._is_bo_team_partner(),
         } for cand in found]
 
-    def _bo_link_existing_partner(self, full_name, phone_raw, bo_client_id):
+    def _is_bo_team_partner(self):
+        """True si el contacto es de la compañía (id 1) o de alguien del equipo: tiene un usuario
+        interno, aunque esté archivado, o su email es de un dominio interno. Una cuenta BO que
+        calza con este contacto es una cuenta interna, no una clienta."""
+        self.ensure_one()
+        if self.id == 1:
+            return True
+        if self.is_company:
+            return False
+        users = self.with_context(active_test=False).user_ids
+        if any(not user.share for user in users):
+            return True
+        return bo_customer_exclusion(self.email or '').startswith(BO_SKIP_INTERNAL)
+
+    def _bo_link_existing_partner(self, full_name, phone_raw, bo_client_id, email=''):
         """Vincula un cliente BO con email nuevo a la persona que ya existe en Odoo, en vez de
         crear un duplicado. Devuelve (resultado, nota):
           * resultado: ('link', contacto, motivo) para vincular; la tupla final de upsert
@@ -355,10 +369,15 @@ class ResPartner(models.Model):
             # del equipo): cuenta interna, no se crea ni se vincula.
             internos = [dict(c, protected=False) for c in candidates if c.get('internal')]
             internal_id, _m = bo_pick_link_partner(full_name, phone_digits, internos)
+            # Varios contactos con el mismo nombre, todos del equipo (p. ej. dos fichas de la
+            # misma persona interna): también es cuenta interna.
+            same_name = [c for c in candidates if bo_name_key(c['name']) == bo_name_key(full_name)]
+            if not internal_id and same_name and all(c.get('internal') for c in same_name):
+                internal_id = same_name[0]['id']
             if internal_id:
                 internal = self.browse(internal_id)
                 return ('skipped', internal, (
-                    f"Cuenta interna: {internal.display_name} (id {internal.id}) es usuario interno; "
+                    f"Cuenta interna: {internal.display_name} (id {internal.id}) es del equipo; "
                     "no se crea un contacto aparte."
                 )), ''
             # Hay parecidos (incluso una empresa) pero ninguno único y vinculable: no se crea
@@ -369,11 +388,23 @@ class ResPartner(models.Model):
                 "nuevo; vincular a mano si corresponde."
             )), ''
         partner = self.browse(pick_id)
-        current_bo_id = (getattr(partner, 'x_bo_client_id', '') or '').strip()
-        if bo_client_id and current_bo_id and current_bo_id != bo_client_id:
+        if partner._is_bo_team_partner():
             return ('skipped', partner, (
-                f"{BO_SKIP_OTHER_BO_ACCOUNT}: {partner.display_name} (id {partner.id}) ya está ligada "
-                f"a otra cuenta BO ({current_bo_id}); no se crea un duplicado."
+                f"Cuenta interna: {partner.display_name} (id {partner.id}) es del equipo; "
+                "no se crea ni se vincula un contacto."
+            )), ''
+        # La persona ya tiene otra cuenta BO (otro ID u otro email de BO): no se pisa ni se
+        # duplica. Queda como alerta, porque puede ser una clienta con dos cuentas en BO.
+        current_bo_id = (getattr(partner, 'x_bo_client_id', '') or '').strip()
+        current_bo_email = (getattr(partner, 'x_studio_bo_client_email', '')
+                            or getattr(partner, 'x_bo_client_email', '') or '').strip().lower()
+        other_id = bool(bo_client_id and current_bo_id and current_bo_id != bo_client_id)
+        other_email = bool(email and current_bo_email and current_bo_email != email.strip().lower())
+        if other_id or other_email:
+            otra = current_bo_id if other_id else current_bo_email
+            return ('skipped', partner, (
+                f"{BO_REVIEW_HINT} {BO_SKIP_OTHER_BO_ACCOUNT}: {partner.display_name} (id {partner.id}) "
+                f"ya está ligada a otra cuenta BO ({otra}); no se crea un duplicado ni se pisa."
             )), ''
         return ('link', partner, motivo), ''
 
@@ -450,7 +481,7 @@ class ResPartner(models.Model):
                     f"{protected.display_name} (id {protected.id}); no se crea un contacto aparte."
                 )
             if email:
-                linked, _note = self._bo_link_existing_partner(full_name, phone_raw, bo_client_id)
+                linked, _note = self._bo_link_existing_partner(full_name, phone_raw, bo_client_id, email)
                 if linked is not None and linked[0] == 'link':
                     # Misma persona con otro email: se vincula (ID y email de BO en sus campos
                     # x_bo_*; el email principal puesto a mano no se pisa). Queda en revisión.

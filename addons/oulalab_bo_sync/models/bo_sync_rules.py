@@ -936,6 +936,7 @@ def company_id_from_param(raw):
 # "Omitido" y no como alerta. Una omisión que no calce con estos textos sigue como alerta.
 BO_SKIP_INTERNAL = 'Cuenta interna'
 BO_SKIP_ALIAS = 'Alias genérico'
+# Segunda cuenta BO de una persona que ya existe: alerta (puede ser una clienta real).
 BO_SKIP_OTHER_BO_ACCOUNT = 'Otra cuenta BO de la misma persona'
 BO_SKIP_CLOSED_CONTRACT = 'ya cancelado en Odoo'
 BO_SAFE_SKIP_MARKERS = (
@@ -950,7 +951,6 @@ BO_SAFE_SKIP_MARKERS = (
     BO_SKIP_CLOSED_CONTRACT,
     BO_SKIP_INTERNAL,
     BO_SKIP_ALIAS,
-    BO_SKIP_OTHER_BO_ACCOUNT,
 )
 
 

@@ -106,14 +106,15 @@ class OmisionesEsperadas(unittest.TestCase):
         "Cuenta interna (dev@acidlabs.com): el dominio acidlabs.com es del equipo o de un proveedor; "
         "no se crea ni se actualiza el contacto.",
         "Alias genérico (hola@empresa.cl): es un buzón de rol, no una persona; no se crea ni se actualiza el contacto.",
-        "Otra cuenta BO de la misma persona: Ana (id 10) ya está ligada a otra cuenta BO (b-1); "
-        "no se crea un duplicado.",
+        "Cuenta interna: Ana (id 10) es del equipo; no se crea ni se vincula un contacto.",
     ]
     SIGUEN_ALERTA = [
         "Fila de suscripción sin Cliente ni ID.",
         "Omitido (Modo Solo Actualizar Existentes en Odoo): Cliente creado (x@y.cl)",
         "REVISAR: posible duplicado de Ana (id 10), Ana (id 11): 2 contactos con el mismo nombre.",
         "El email a@empresa.cl es de la empresa Empresa SpA (id 50); no se crea un contacto aparte.",
+        "REVISAR: Otra cuenta BO de la misma persona: Ana (id 10) ya está ligada a otra cuenta BO "
+        "(ana@x.cl); no se crea un duplicado ni se pisa.",
         "",
         None,
     ]
