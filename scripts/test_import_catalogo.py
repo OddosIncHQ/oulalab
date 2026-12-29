@@ -28,6 +28,7 @@ class CatalogoFueraDeLaCargaDiaria(unittest.TestCase):
         for nombre in (
             "garments-2027-01-20.csv", "categories-2027-01-20.csv", "brands-2027-01-20.csv", "collections-2027-01-20.csv",
             "colors-2027-01-20.csv", "occasions-2027-01-20.csv", "plans-2027-01-20.csv",
+            "size-guides-2027-01-20.csv", "product-attributes-size-guides-2027-01-20.csv",
             "product-attributes-colors-2027-01-20.csv", "product-attributes-occasions-2027-01-20.csv",
             "bo_exports/Garments-2027-01-20 (1).csv",
         ):
