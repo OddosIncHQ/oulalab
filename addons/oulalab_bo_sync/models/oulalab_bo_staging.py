@@ -472,9 +472,10 @@ class OulalabBoStagingLine(models.Model):
             email = (row.get('Email') or row.get('Correo') or '').strip().lower()
             plan_code = (row.get('Plan de arriendo') or row.get('Plan') or '').strip()
             status_raw = (row.get('Estado') or '').strip().lower()
-            plan_map = self.env['oulalab.bo.plan.map'].search([('bo_plan_code', '=ilike', plan_code)], limit=1) if plan_code else False
+            plan_map, plan_motivo = self.env['oulalab.bo.plan.map']._find_bo_plan(name=plan_code) if plan_code else (False, '')
             if not plan_map:
-                blockers.append(f"Plan '{plan_code}' no está mapeado en OulaLab BO Sync > Planes y Productos.")
+                blockers.append(f"Plan '{plan_code}' no está mapeado en OulaLab BO Sync > Planes y Productos"
+                                f"{': ' + plan_motivo if plan_motivo else ''}.")
             if rec:
                 cur_prod = rec.order_line[:1].product_id.display_name if rec.order_line else 'Sin línea'
                 cur_state = rec.subscription_state if 'subscription_state' in rec._fields else rec.state

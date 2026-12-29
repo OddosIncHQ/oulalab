@@ -1,5 +1,7 @@
 from odoo import api, fields, models
 
+from .bo_sync_rules import COMPANY_PARAM, company_id_from_param, plan_pick
+
 
 class OulalabBoRentalSequence(models.Model):
     _name = 'oulalab.bo.rental.sequence'
@@ -456,6 +458,25 @@ class OulalabBoPlanMap(models.Model):
         return super().write(vals)
 
     @api.model
+    def _oulalab_company_id(self):
+        """Compañía de OulaLab Chile SpA (company_id = 2 salvo que el parámetro diga otra)."""
+        raw = self.env['ir.config_parameter'].sudo().get_param(COMPANY_PARAM)
+        return company_id_from_param(raw)
+
+    @api.model
+    def _find_bo_plan(self, uuid=None, name=None):
+        """Plan de Odoo para un plan BO: por UUID y, si no, por nombre sin espacios repetidos.
+
+        Devuelve ``(plan, motivo)``; ``motivo`` explica por qué no se eligió ninguno cuando el
+        nombre es ambiguo (ver ``bo_sync_rules.plan_pick``).
+        """
+        plans = self.with_context(active_test=False).search([])
+        pid, motivo = plan_pick(
+            [(p.id, p.bo_plan_uuid, p.bo_plan_code) for p in plans], uuid=uuid, name=name,
+        )
+        return self.browse(pid) if pid else self.browse(), motivo
+
+    @api.model
     def upsert_from_bo_plan(self, row, dry_run=False):
         bo_uuid = (row.get('ID') or '').strip()
         name = (row.get('Nombre') or '').strip()
@@ -485,17 +506,16 @@ class OulalabBoPlanMap(models.Model):
         price = _to_float(row.get('Precio/mes'))
         is_active = state_raw == 'active'
 
-        existing = self.with_context(active_test=False).search(
-            ['|', ('bo_plan_uuid', '=', bo_uuid), ('bo_plan_code', '=ilike', name)],
-            limit=1,
-        ) if bo_uuid else self.with_context(active_test=False).search(
-            [('bo_plan_code', '=ilike', name)], limit=1
-        )
+        existing, motivo = self._find_bo_plan(uuid=bo_uuid, name=name)
+        if motivo:
+            return 'skipped', self.browse(), f"Plan BO '{name}' ({bo_uuid or 'sin UUID'}) omitido: {motivo}."
 
+        company_id = self._oulalab_company_id()
         Product = self.env['product.product']
         is_recurring = plan_type == 'subscription_recurring'
         prod = existing.product_id if existing else Product.search(
-            ['|', ('name', '=ilike', name), ('name', '=ilike', f'Plan {name}')], limit=1
+            [('company_id', '=', company_id),
+             '|', ('name', '=ilike', name), ('name', '=ilike', f'Plan {name}')], limit=1
         )
         if not prod and not dry_run:
             prod_vals = {
@@ -505,6 +525,7 @@ class OulalabBoPlanMap(models.Model):
                 'recurring_invoice': is_recurring,
                 'rent_ok': not is_recurring,
                 'list_price': price,
+                'company_id': company_id,
             }
             prod = Product.create(prod_vals)
 

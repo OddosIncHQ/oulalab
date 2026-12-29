@@ -869,3 +869,63 @@ def is_btl_sku(sku):
         return True
     primero = (sku or '').upper().strip().split('-', 1)[0]
     return bool(_SKU_TEMPORADA_RE.match(primero)) and primero.endswith('SHN')
+
+
+# ---------------------------------------------------------------------------
+# Planes BO -> oulalab.bo.plan.map (dic-2026)
+# ---------------------------------------------------------------------------
+# La compañía de OulaLab Chile SpA en Odoo. Todo lo que el sync lee o crea para los planes
+# (productos del plan, contratos) se fija a esta compañía; se puede cambiar con el parámetro
+# del sistema ``oulalab_bo_sync.company_id``.
+OULALAB_COMPANY_ID = 2
+COMPANY_PARAM = 'oulalab_bo_sync.company_id'
+
+
+def plan_name_key(name):
+    """Clave para comparar nombres de plan BO: sin mayúsculas ni espacios repetidos.
+
+    BO puede guardar el nombre con espacios dobles o al borde ("Premium  Summer"); para el
+    sync es el mismo plan que "Premium Summer".
+    """
+    return ' '.join(str(name or '').split()).casefold()
+
+
+def plan_pick(plans, uuid=None, name=None):
+    """Elige el plan que corresponde a una fila BO.
+
+    ``plans`` es una lista de ``(id, bo_plan_uuid, bo_plan_code)``. Devuelve ``(id, motivo)``:
+
+    * Primero manda el UUID.
+    * Si no hay plan con ese UUID, el nombre normalizado, pero solo si un único plan lo tiene
+      y ese plan no tiene otro UUID: con dos planes BO del mismo nombre (BO tiene dos "Premium")
+      no se adivina ni se pisa el UUID de uno con el del otro.
+    * ``id`` es ``None`` si no hay plan; ``motivo`` dice por qué (``''`` si simplemente no existe).
+    """
+    uuid = (uuid or '').strip().lower()
+    if uuid:
+        for pid, puuid, _name in plans:
+            if (puuid or '').strip().lower() == uuid:
+                return pid, ''
+    key = plan_name_key(name)
+    if not key:
+        return None, ''
+    hits = [(pid, (puuid or '').strip().lower()) for pid, puuid, pname in plans
+            if plan_name_key(pname) == key]
+    if len(hits) > 1:
+        return None, f"hay {len(hits)} planes en Odoo con el nombre '{key}'"
+    if not hits:
+        return None, ''
+    pid, puuid = hits[0]
+    if uuid and puuid and puuid != uuid:
+        return None, (f"el plan de Odoo con el nombre '{key}' tiene otro UUID ({puuid}); "
+                      f"BO tiene más de un plan con ese nombre")
+    return pid, ''
+
+
+def company_id_from_param(raw):
+    """Compañía del sync desde el parámetro del sistema; 2 si falta o no es un número."""
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return OULALAB_COMPANY_ID
+    return value if value > 0 else OULALAB_COMPANY_ID
