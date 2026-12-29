@@ -27,7 +27,9 @@ Variables de entorno:
   BTL_CONFIG_ALL     1 = además, impuestos de venta y compra en TODOS los productos de alquiler
                      de la compañía (los que no tienen precio BTL no cambian de precio).
   BTL_PRICES_CSV     ruta del CSV (por defecto, el btl-prices-*.csv más reciente de bo_exports).
-  ODOO_COMPANY_ID    compañía (por defecto 2, Oulalab Chile Spa).
+
+Solo opera sobre Oulalab Chile SpA (company_id = 2, fijo): productos, impuestos, listas de precios y
+precios de alquiler se buscan y escriben filtrando esa compañía. Los productos sin compañía no se tocan.
 """
 import csv
 import glob
@@ -45,6 +47,7 @@ TAX_SALE = 'IVA Debito 19%'
 TAX_PURCHASE = 'IVA Credito 19%'
 BASE_UNIT = '3 dias (desde entrega)'
 RECURRENCE_NAMES = ('BTL', 'BLT')
+COMPANY_ID = 2                         # Oulalab Chile SpA: fija, no configurable
 SUB_PRICELIST_LIKE = 'Suscri'          # "Suscriber (CLP)"
 PUBLIC_PRICELIST_LIKE = 'Precio de Arriendo Base'   # lista archivada con los precios públicos BTL
 
@@ -180,8 +183,15 @@ def plan(price_rows, templates, pricings, ids, config_all=False):
         out['report'].append({'Producto': t.get('default_code') or t['id'], 'Campo': field,
                               'Antes': before, 'Después': after, 'Cruce': method})
 
+    # Un solo create por (plantilla, recurrencia, lista) en toda la corrida: si una misma plantilla
+    # se toca en dos filas (p. ej. cruzada por prenda BO y por SKU, o piezas de conjuntos), no se
+    # encola dos veces el mismo precio de alquiler. Odoo rechaza dos precios para la misma variante,
+    # recurrencia y lista, y antes ese duplicado abortaba el lote entero.
+    queued_creates = {}
+
     def set_pricing(t, plist, price, label, method, also=()):
-        existing = pricing_index.get((t['id'], ids['recurrence'], plist)) or []
+        key = (t['id'], ids['recurrence'], plist)
+        existing = pricing_index.get(key) or []
         # Precios del mismo período en listas equivalentes (p. ej. la lista archivada "Precio de
         # Arriendo Base", que tenía los precios públicos): se igualan para que no queden dos valores.
         others = [pr for extra in also for pr in pricing_index.get((t['id'], ids['recurrence'], extra)) or []]
@@ -189,12 +199,23 @@ def plan(price_rows, templates, pricings, ids, config_all=False):
             if abs((pr.get('price') or 0) - price) > TOL:
                 out['pricing_writes'][pr['id']] = price
                 report(t, label, round(pr.get('price') or 0), round(price), method)
-        if not existing:
-            vals = {'product_template_id': t['id'], 'recurrence_id': ids['recurrence'], 'price': price}
-            if plist:
-                vals['pricelist_id'] = plist
-            out['pricing_creates'].append(vals)
-            report(t, label, '', round(price), method)
+        if existing:
+            return
+        queued = queued_creates.get(key)
+        if queued is not None:
+            # Ya hay un create en cola para esta (plantilla, recurrencia, lista): se actualiza su
+            # precio en vez de encolar un duplicado que Odoo rechazaría.
+            if abs((queued.get('price') or 0) - price) > TOL:
+                prev = round(queued.get('price') or 0)
+                queued['price'] = price
+                report(t, label, prev, round(price), method)
+            return
+        vals = {'product_template_id': t['id'], 'recurrence_id': ids['recurrence'], 'price': price}
+        if plist:
+            vals['pricelist_id'] = plist
+        out['pricing_creates'].append(vals)
+        queued_creates[key] = vals
+        report(t, label, '', round(price), method)
 
     touched = set()
     for row, pub, sub in valid:
@@ -262,7 +283,8 @@ def _connect():
             sys.exit("ERROR: ODOO_UID no corresponde a ODOO_LOGIN")
     if not uid:
         sys.exit("ERROR: no se pudo autenticar en Odoo")
-    company = int(os.environ.get("ODOO_COMPANY_ID", "2"))
+    # Regla Oulalab: todo opera solo sobre Oulalab Chile SpA (company_id = 2), sin mezclar compañías.
+    company = COMPANY_ID
     ctx = {"allowed_company_ids": [company], "active_test": True}
 
     def call(model, method, *args, **kw):
@@ -277,6 +299,38 @@ def _one(call, model, domain, label):
         print(f"  AVISO: {label}: {len(found)} coincidencias; ese ajuste se omite.")
         return None
     return found[0]
+
+
+def _create_pricings(call, creates):
+    """Crea los precios de alquiler en un lote. Si Odoo rechaza por duplicado (misma variante,
+    recurrencia y lista), reintenta uno a uno y, en el que choca, actualiza el precio del existente
+    en vez de abortar toda la corrida. Robusto ante un precio ya presente que no vino en la
+    consulta previa."""
+    def _es_duplicado(exc):
+        msg = (getattr(exc, "faultString", "") or "").lower()
+        return "variante" in msg or "variant" in msg
+    try:
+        call("product.pricing", "create", creates)
+        return
+    except xmlrpc.client.Fault as exc:
+        if not _es_duplicado(exc):
+            raise
+        print("  AVISO: precio de alquiler duplicado en el lote; se crea uno a uno con recuperación.")
+    for vals in creates:
+        try:
+            call("product.pricing", "create", [vals])
+        except xmlrpc.client.Fault as exc:
+            if not _es_duplicado(exc):
+                raise
+            domain = [("product_template_id", "=", vals["product_template_id"]),
+                      ("recurrence_id", "=", vals["recurrence_id"]),
+                      ("pricelist_id", "=", vals.get("pricelist_id") or False)]
+            found = call("product.pricing", "search", domain, limit=1)
+            if not found:
+                raise
+            call("product.pricing", "write", found, {"price": vals["price"]})
+            print(f"    recuperado: precio existente de la plantilla {vals['product_template_id']} "
+                  f"actualizado a {vals['price']}.")
 
 
 def main():
@@ -304,16 +358,23 @@ def main():
                                                           ('company_id', '=', company)], 'lista Suscriber'),
         'base_unit': _one(call, 'website.base.unit', [('name', '=', BASE_UNIT)], BASE_UNIT),
         'public_pricelists': call('product.pricelist', 'search',
-                                  [('name', 'ilike', PUBLIC_PRICELIST_LIKE), ('active', 'in', [True, False])]),
+                                  [('name', 'ilike', PUBLIC_PRICELIST_LIKE), ('active', 'in', [True, False]),
+                                   ('company_id', '=', company)]),
     }
+    # La lista archivada "Precio de Arriendo Base" solo se iguala al precio público; nunca puede
+    # ser la lista Suscriber ni una lista activa, para no tocar precios de suscriptora.
+    ids['public_pricelists'] = [
+        pl['id'] for pl in call('product.pricelist', 'read', ids['public_pricelists'], fields=['active'])
+        if not pl['active'] and pl['id'] != ids['sub_pricelist']]
     if not ids['recurrence']:
         sys.exit("ERROR: sin período BTL de 3 días en Odoo")
     templates = call('product.template', 'search_read',
-                     [('rent_ok', '=', True), ('company_id', 'in', [company, False])],
+                     [('rent_ok', '=', True), ('company_id', '=', company)],
                      fields=['id', 'default_code', 'x_bo_sku', 'bo_garment_id', 'x_studio_id_bo_variante', 'list_price', 'taxes_id',
                              'supplier_taxes_id', 'base_unit_id', 'base_unit_count'])
     pricings = call('product.pricing', 'search_read',
                     [('product_template_id', 'in', [t['id'] for t in templates]),
+                     ('product_template_id.company_id', '=', company),
                      ('recurrence_id', '=', ids['recurrence'])],
                     fields=['id', 'product_template_id', 'recurrence_id', 'pricelist_id', 'price'])
     result = plan(rows, templates, pricings, ids, config_all=config_all)
@@ -341,7 +402,7 @@ def main():
     for pricing_id, price in result['pricing_writes'].items():
         call('product.pricing', 'write', [pricing_id], {'price': price})
     if result['pricing_creates']:
-        call('product.pricing', 'create', result['pricing_creates'])
+        _create_pricings(call, result['pricing_creates'])
     print("Aplicado en Odoo.")
 
 

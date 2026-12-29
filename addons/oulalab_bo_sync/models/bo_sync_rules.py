@@ -515,13 +515,21 @@ def plan_owner_window(period):
 
 def plan_period_blocks(period):
     """Bloques del mes (fechas locales, fin incluido): la Orden Inicial desde el día siguiente al
-    cobro por 15 días y el Swap desde ahí hasta el cobro del mes siguiente."""
+    cobro por 15 días y el Swap desde ahí hasta el cobro del mes siguiente.
+
+    'initial_room' y 'swap_room' dicen si el bloque parte dentro del mes. Las entregas desde
+    CYCLE_EARLY_DAYS días antes del cobro siguiente ya cuentan para ese mes (plan_owner_window),
+    así que en un mes corto (cobros corridos, o el último mes de un contrato que terminó) el Swap
+    parte en el mes siguiente: no tiene cupo propio y una gap suya caería en el otro mes.
+    """
     from datetime import timedelta
 
     init_start = period['start'] + timedelta(days=1)
     init_end = init_start + timedelta(days=CYCLE_INITIAL_DAYS)
     swap_start = init_end + timedelta(days=1)
-    return {'initial': (init_start, init_end), 'swap': (swap_start, max(period['next'], swap_start))}
+    _owner_from, owner_until = plan_owner_window(period)
+    return {'initial': (init_start, init_end), 'swap': (swap_start, max(period['next'], swap_start)),
+            'initial_room': init_start < owner_until, 'swap_room': swap_start < owner_until}
 
 
 def plan_find_period(timeline, day, prefer_key=None):
@@ -547,9 +555,9 @@ def plan_month_slots(blocks, orders, paid, today):
     orders: [{'id', 'day', 'cancelled', 'cycle', 'gap'}] del mes, sin presupuestos. Las vigentes
     ocupan los cupos: la primera es la Orden Inicial y las siguientes, Swap; pero si la primera
     parte en la mitad del Swap y el mes está pagado, la Inicial quedó sin usar y la primera es un
-    Swap. En un mes pagado, el bloque que terminó (antes de `today`) sin orden lo cubre una
-    cancelada del mes (primero las gaps del motor; por su ciclo o, sin ciclo, por la mitad en que
-    parte) o una gap nueva.
+    Swap. En un mes pagado, el bloque con cupo en el mes que terminó (antes de `today`) sin orden
+    lo cubre una cancelada del mes (primero las gaps del motor; por su ciclo o, sin ciclo, por la
+    mitad en que parte) o una gap nueva.
     Devuelve {'initial': id, 'new' (gap nueva) o None, 'swaps': [ids], 'new_gaps':
     [(ciclo, inicio, fin)], 'kept_gaps': {id: ciclo}, 'obsolete_gaps': [ids de gaps del motor
     que sobran]}.
@@ -566,8 +574,9 @@ def plan_month_slots(blocks, orders, paid, today):
     for order in sorted((o for o in orders if o.get('cancelled')),
                         key=lambda o: (not o.get('gap'), o['day'], o['id'])):
         spare[slot_of(order)].append(order['id'])
-    can_gap_initial = bool(paid) and ini_block[1] < today
-    can_gap_swap = bool(paid) and swap_block[1] < today
+    # Un bloque que parte en el mes siguiente no tiene cupo en este (ver plan_period_blocks).
+    can_gap_initial = bool(paid) and blocks.get('initial_room', True) and ini_block[1] < today
+    can_gap_swap = bool(paid) and blocks.get('swap_room', True) and swap_block[1] < today
     kept, new_gaps = {}, []
     if real and (real[0]['day'] < swap_block[0] or not can_gap_initial):
         initial, swaps = real[0]['id'], [o['id'] for o in real[1:]]
@@ -860,3 +869,63 @@ def is_btl_sku(sku):
         return True
     primero = (sku or '').upper().strip().split('-', 1)[0]
     return bool(_SKU_TEMPORADA_RE.match(primero)) and primero.endswith('SHN')
+
+
+# ---------------------------------------------------------------------------
+# Planes BO -> oulalab.bo.plan.map (dic-2026)
+# ---------------------------------------------------------------------------
+# La compañía de OulaLab Chile SpA en Odoo. Todo lo que el sync lee o crea para los planes
+# (productos del plan, contratos) se fija a esta compañía; se puede cambiar con el parámetro
+# del sistema ``oulalab_bo_sync.company_id``.
+OULALAB_COMPANY_ID = 2
+COMPANY_PARAM = 'oulalab_bo_sync.company_id'
+
+
+def plan_name_key(name):
+    """Clave para comparar nombres de plan BO: sin mayúsculas ni espacios repetidos.
+
+    BO puede guardar el nombre con espacios dobles o al borde ("Premium  Summer"); para el
+    sync es el mismo plan que "Premium Summer".
+    """
+    return ' '.join(str(name or '').split()).casefold()
+
+
+def plan_pick(plans, uuid=None, name=None):
+    """Elige el plan que corresponde a una fila BO.
+
+    ``plans`` es una lista de ``(id, bo_plan_uuid, bo_plan_code)``. Devuelve ``(id, motivo)``:
+
+    * Primero manda el UUID.
+    * Si no hay plan con ese UUID, el nombre normalizado, pero solo si un único plan lo tiene
+      y ese plan no tiene otro UUID: con dos planes BO del mismo nombre (BO tiene dos "Premium")
+      no se adivina ni se pisa el UUID de uno con el del otro.
+    * ``id`` es ``None`` si no hay plan; ``motivo`` dice por qué (``''`` si simplemente no existe).
+    """
+    uuid = (uuid or '').strip().lower()
+    if uuid:
+        for pid, puuid, _name in plans:
+            if (puuid or '').strip().lower() == uuid:
+                return pid, ''
+    key = plan_name_key(name)
+    if not key:
+        return None, ''
+    hits = [(pid, (puuid or '').strip().lower()) for pid, puuid, pname in plans
+            if plan_name_key(pname) == key]
+    if len(hits) > 1:
+        return None, f"hay {len(hits)} planes en Odoo con el nombre '{key}'"
+    if not hits:
+        return None, ''
+    pid, puuid = hits[0]
+    if uuid and puuid and puuid != uuid:
+        return None, (f"el plan de Odoo con el nombre '{key}' tiene otro UUID ({puuid}); "
+                      f"BO tiene más de un plan con ese nombre")
+    return pid, ''
+
+
+def company_id_from_param(raw):
+    """Compañía del sync desde el parámetro del sistema; 2 si falta o no es un número."""
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return OULALAB_COMPANY_ID
+    return value if value > 0 else OULALAB_COMPANY_ID

@@ -286,8 +286,10 @@ class OulalabBoPlanGrid(models.AbstractModel):
         if not timeline:
             return actions
         keys = self._keys(timeline)
+        contract_ids = {contract.id for contract, _period in timeline}
         by_month = defaultdict(list)
         reals = []
+        orphans = []
         for order in orders:
             day = rules.local_day(order.rental_start_date)
             if order.state != 'cancel':
@@ -295,6 +297,11 @@ class OulalabBoPlanGrid(models.AbstractModel):
             i = rules.plan_find_period(keys, day, prefer_key=self._order_contract(order).id or None)
             if i is not None:
                 by_month[i].append((order, day))
+            elif (order.state == 'cancel' and order.x_bo_plan_gap
+                    and self._order_contract(order).id in contract_ids and not (since and day < since)):
+                # Gap del motor que no cae en ningún mes de sus contratos (p. ej. la de un Swap sin
+                # cupo en el último mes de un contrato que terminó): no cubre ningún bloque.
+                orphans.append(order)
         for i, (contract, period) in enumerate(timeline):
             if since and period['start'] < since:
                 continue
@@ -321,6 +328,9 @@ class OulalabBoPlanGrid(models.AbstractModel):
                                     'kept_gap': oid in slots['kept_gaps']})
             for gid in slots['obsolete_gaps']:
                 actions.append({'kind': 'drop', 'month': i, 'code': code, 'order': recs[gid]})
+        for order in orphans:
+            actions.append({'kind': 'drop', 'month': None, 'order': order,
+                            'code': order.x_bo_plan_month_code or 'fuera de la malla'})
         return actions
 
     @api.model

@@ -264,6 +264,76 @@ class OulalabBarcodeOperator(models.AbstractModel):
     # REGLA DE UNICIDAD: QTY = 1, SIN NÚMERO DE SERIE, EN UNA SOLA UBICACIÓN
     # -------------------------------------------------------------------------
     @api.model
+    def _client_rental_locations(self):
+        """Árbol de ubicaciones donde la prenda está en manos de la clienta.
+
+        Sale de la ubicación de alquiler de cada compañía (Alquiler TCN): se toma su padre si
+        es interno (Alquileres: Alquiler TCN, Alquiler BTL, Clutch Rentals) o ella misma.
+        """
+        Location = self.env['stock.location'].sudo()
+        Company = self.env['res.company'].sudo()
+        if 'rental_loc_id' not in Company._fields:
+            return Location.browse()
+        roots = Location.browse()
+        for company in Company.search([]):
+            loc = company.rental_loc_id
+            if not loc:
+                continue
+            parent = loc.location_id
+            roots |= parent if parent and parent.usage == 'internal' else loc
+        return Location.search([('id', 'child_of', roots.ids)]) if roots else Location.browse()
+
+    @api.model
+    def _client_stock_explained(self, products):
+        """¿Hay un arriendo que explique que la prenda está con una clienta?
+
+        Sí, si una orden de arriendo confirmada la tiene entregada y no devuelta: es el mismo
+        dato con que Odoo marca la orden como retirada por la clienta (estado de arriendo 'return').
+        """
+        if 'sale.order.line' not in self.env:
+            return False
+        SOL = self.env['sale.order.line'].sudo()
+        if 'qty_returned' not in SOL._fields or 'is_rental' not in SOL._fields:
+            return False
+        lines = SOL.search([
+            ('product_id', 'in', products.ids),
+            ('is_rental', '=', True),
+            ('state', '=', 'sale'),
+            ('qty_delivered', '>', 0),
+        ])
+        return any(line.qty_delivered > line.qty_returned for line in lines)
+
+    @api.model
+    def _consolidation_location_without_scan(self, product, related_products, positive):
+        """Dónde dejar la prenda cuando nadie la escaneó (saneo de stock, carga del catálogo).
+
+        Guard anti-fantasma (#57): si la prenda figura en flota EN USO (Alquiler TCN/BTL, QC,
+        Returns, Prep, Packing, 5àsec, Reparaciones, Sanitize) se ancla ahí y no se consolida
+        hacia disponible, para no crear una unidad disponible mientras el arriendo sigue vigente.
+
+        Excepción: un registro en el árbol de Alquileres (en manos de la clienta) solo cuenta si
+        un arriendo lo explica. Sin eso es un fantasma (p. ej. una salida que quedó registrada en
+        otra ubicación de alquiler) y no debe borrar el registro del rack: gana el otro registro.
+        Si la prenda solo figura en Alquileres se deja ahí, porque sin otra evidencia no se
+        inventa una unidad disponible.
+        """
+        _, reserved_locs = self.env['product.template']._get_bo_rental_locations()
+        client_locs = self._client_rental_locations()
+        on_client = positive.filtered(lambda q: q.location_id in client_locs)
+        phantom = positive.browse()
+        if on_client and not self._client_stock_explained(related_products):
+            phantom = on_client
+        usable = positive - phantom
+        in_use = usable.filtered(lambda q: q.location_id in reserved_locs)
+        if in_use:
+            return in_use[0].location_id
+        if usable:
+            curr_loc = self._get_product_current_location(product)
+            same = usable.filtered(lambda q: q.location_id == curr_loc)
+            return (same or usable)[0].location_id
+        return phantom[0].location_id
+
+    @api.model
     def enforce_single_unit_no_serial(self, product, target_location=False):
         if not product or product.type != 'consu' or not product.is_storable:
             return {'adjusted_serials': 0, 'adjusted_others': 0, 'location': ''}
@@ -278,20 +348,23 @@ class OulalabBarcodeOperator(models.AbstractModel):
             dom_parts = ['|', ('barcode', '=', product.barcode)] + dom_parts
         related_products = Product.search(dom_parts)
 
-        # Guard anti-fantasma (rental-aware): si la prenda está físicamente en una
-        # ubicación de FLOTA EN USO (árboles Alquileres / OPR: Alquiler TCN/BTL, QC,
-        # Returns, Prep, Packing, 5àsec, Reparaciones, Sanitize), NO consolidarla hacia
-        # disponible (Racks/Garmets). Se respeta su posición de flota aunque se haya
-        # pasado un target de disponible. Evita re-materializar una unidad fantasma
-        # disponible/booking mientras el arriendo sigue vigente.
-        _, reserved_locs = self.env['product.template']._get_bo_rental_locations()
-        inuse_quant = Quant.search([
+        positive = Quant.search([
             ('product_id', 'in', related_products.ids),
-            ('location_id', 'in', reserved_locs.ids),
+            ('location_id.usage', '=', 'internal'),
             ('quantity', '>', 0),
-        ], order='write_date desc, id desc', limit=1)
-        if inuse_quant and (not target_location or target_location.id not in reserved_locs.ids):
-            target_location = inuse_quant.location_id
+        ], order='write_date desc, id desc')
+
+        if target_location:
+            # Evidencia física: el operador escaneó la prenda en esa ubicación (inventario de
+            # rack) o la tiene en la mano para un traslado. Manda esa ubicación aunque la prenda
+            # figure en Alquiler; el escáner ya avisa que al confirmar pasará al rack. Si la
+            # prenda está en una sububicación de ella (un rack dentro de Racks), se conserva.
+            inside = positive.filtered(
+                lambda q: (q.location_id.parent_path or '').startswith(target_location.parent_path or '/'))
+            if inside:
+                target_location = inside[0].location_id
+        elif positive:
+            target_location = self._consolidation_location_without_scan(product, related_products, positive)
 
         if not target_location:
             curr_loc = self._get_product_current_location(product)
@@ -558,7 +631,10 @@ class OulalabBarcodeOperator(models.AbstractModel):
         if qty_done >= move.product_uom_qty:
             return {'ok': False, 'message': f"{prod.default_code or prod.name} ya fue escaneada en este pedido."}
 
-        self.enforce_single_unit_no_serial(prod)
+        # La prenda está en la mano del operador para este traslado: se consolida en su origen,
+        # que es desde donde Odoo la va a sacar al validar (si no, quedaría stock negativo).
+        origin = move.location_id if move.location_id.usage == 'internal' else False
+        self.enforce_single_unit_no_serial(prod, target_location=origin)
 
         if move.move_line_ids:
             ml = move.move_line_ids[0]
