@@ -817,3 +817,46 @@ def bo_row_hash(entity, row, salt=''):
         sort_keys=True, ensure_ascii=False,
     )
     return hashlib.sha256(f"{salt}|{entity}|{canon}".encode('utf-8')).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# SKUs del catálogo OulaLab. Dos formatos vigentes (el tramo de unidad final,
+# «-00001», es opcional):
+#   a) temporada-marca-tipo-modelo-talla   PV26-AAA-BLZ-MODELOUNO-M-00002
+#      (las prendas de Book The Look usan la temporada terminada en «SHN»:
+#      PV26SHN-BBB-CJT-MODELODOS-L-00001)
+#   b) tipo-marca-canal-modelo-talla        PNT-CCC-MAD-MODELOTRES-L-00002
+#      (canal = MAD, SCL u ONL)
+BO_SKU_CANALES = {'MAD', 'SCL', 'ONL'}
+_SKU_TEMPORADA_RE = re.compile(r'^[A-Z]{2}\d')  # PV26, PV26SHN, OI25…
+
+
+def parse_bo_sku(sku):
+    """(formato, marca_codigo, tipo_codigo) de un SKU BO, o (None, '', '').
+
+    formato: 'a' (temporada-marca-tipo), 'b' (tipo-marca-canal) o None cuando
+    no calza ninguno. Los códigos son los de BO (siglas), no el nombre."""
+    partes = [p for p in (sku or '').upper().strip().split('-') if p]
+    if len(partes) < 4:
+        return None, '', ''
+    if _SKU_TEMPORADA_RE.match(partes[0]):
+        return 'a', partes[1], partes[2]
+    if len(partes) >= 3 and partes[2] in BO_SKU_CANALES:
+        return 'b', partes[1], partes[0]
+    return None, '', ''
+
+
+def bo_sku_marca_codigo(sku):
+    """Solo el código de marca del SKU (tramo 2 en ambos formatos), o ''."""
+    return parse_bo_sku(sku)[1]
+
+
+def is_btl_sku(sku):
+    """Una prenda es Book The Look si el SKU trae «-btl-» o si su temporada
+    termina en «SHN» (ej. PV26SHN-…). Hoy ninguna unidad usa «-btl-»; las 44
+    unidades activas de BTL son del tipo PV26SHN-…; el resto es The Collection."""
+    low = (sku or '').lower()
+    if '-btl-' in low:
+        return True
+    primero = (sku or '').upper().strip().split('-', 1)[0]
+    return bool(_SKU_TEMPORADA_RE.match(primero)) and primero.endswith('SHN')
