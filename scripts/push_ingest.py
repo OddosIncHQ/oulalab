@@ -69,7 +69,8 @@ BO_SECCIONES = (
 )
 BO_CATALOGO = ("garments", "categories", "brands", "colors", "occasions")
 # Secciones que el export deja y la plataforma no usa: se omiten y el log lo dice así.
-BO_SIN_USO = ("plans", "collections")
+# size_guides es un atributo que por ahora solo servirá al recomendador de tallas (oulatip).
+BO_SIN_USO = ("plans", "collections", "size_guides")
 
 # Conjuntos de los que solo sale un grupo fijo de columnas (comparadas sin tildes ni mayúsculas).
 SOLO_COLUMNAS = {

@@ -63,9 +63,11 @@ class Clasificar(unittest.TestCase):
         self.assertEqual(P.clasificar("product-attributes-colors-2027-01-20.csv"), ("backoffice", "colors", None))
         self.assertEqual(P.clasificar("product-attributes-occasions-2027-01-20.csv"), ("backoffice", "occasions", None))
         self.assertEqual(P.clasificar("attributes-colors-2027-01-20.csv"), ("backoffice", "colors", None))
-        # Planes y colecciones no los usa la plataforma.
+        # Planes, colecciones y guías de tallas no los usa la plataforma.
         self.assertIsNone(P.clasificar("plans-2027-01-20.csv"))
         self.assertIsNone(P.clasificar("collections-2027-01-20.csv"))
+        self.assertIsNone(P.clasificar("size-guides-2027-01-20.csv"))
+        self.assertIn("size_guides", P.BO_SIN_USO)
 
     def test_todo_conjunto_nuevo_de_backoffice_tiene_su_lista_de_columnas(self):
         completos = {"customers", "leads", "appointments", "subscriptions", "payments", "rentals", "orders", "inventory"}
