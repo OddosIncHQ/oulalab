@@ -1,0 +1,66 @@
+name: Precios Book The Look (BO -> Odoo)
+
+# Lee los precios BTL de BO (/book-the-look/prices: suscriptora y público, IVA incluido) y los
+# deja en los productos de alquiler de Odoo sin IVA: precio de venta, precio de alquiler del
+# período BTL (3 días) público y en la lista "Suscriber", IVA Debito/Credito 19 % y unidad base
+# "3 dias (desde entrega)". Ver scripts/export_btl_prices.py y scripts/sync_btl_prices_odoo.py.
+#
+# Seguro por defecto: las corridas manuales simulan salvo que se marque "aplicar", y la
+# programada solo escribe si la variable del repo BTL_PRICES_APPLY vale 1 (Settings > Secrets
+# and variables > Actions > Variables). El log es público: muestra SKU, precios públicos y
+# conteos, nunca datos de clientas.
+
+on:
+  workflow_dispatch:
+    inputs:
+      aplicar:
+        description: 'Escribir en Odoo (si no, solo simula y muestra los cambios)'
+        type: boolean
+        default: false
+      configurar_todos:
+        description: 'Además, IVA Debito/Credito 19 % en TODOS los productos de alquiler'
+        type: boolean
+        default: false
+  schedule:
+    # 07:23 Chile (verano, UTC-3), antes de la carga completa de las 08:00.
+    - cron: '23 10 * * *'
+
+# Misma cola que la carga diaria: nunca dos escrituras simultáneas en Odoo.
+concurrency:
+  group: bo-sync-odoo
+  cancel-in-progress: false
+
+jobs:
+  btl-prices:
+    runs-on: ubuntu-latest
+    env:
+      APLICAR: ${{ (github.event_name == 'schedule' && vars.BTL_PRICES_APPLY == '1') || inputs.aplicar == true }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: |
+          pip install playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Leer precios BTL de BO
+        env:
+          BO_EMAIL: ${{ secrets.BO_EMAIL }}
+          BO_PASSWORD: ${{ secrets.BO_PASSWORD }}
+        run: python scripts/export_btl_prices.py
+
+      - name: Actualizar productos de alquiler en Odoo
+        env:
+          ODOO_URL: ${{ secrets.ODOO_URL }}
+          ODOO_DB: ${{ secrets.ODOO_DB }}
+          ODOO_LOGIN: ${{ secrets.ODOO_LOGIN }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          ODOO_UID: '2'
+          BTL_PRICES_APPLY: ${{ env.APLICAR == 'true' && '1' || '0' }}
+          BTL_CONFIG_ALL: ${{ inputs.configurar_todos == true && '1' || '0' }}
+        run: python scripts/sync_btl_prices_odoo.py

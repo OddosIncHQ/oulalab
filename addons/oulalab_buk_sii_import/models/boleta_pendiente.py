@@ -236,7 +236,13 @@ class OulalabBoletaPendiente(models.Model):
              linea.price_subtotal)
             for linea in move.invoice_line_ids if linea.display_type == 'product'
         ]
-        vals = self._base(move.partner_id, origen, tipo, items, move.invoice_date or move.date)
+        reserva = False
+        if tipo == 'btl':
+            orden_btl = orden or self.env['sale.order'].sudo().search(
+                [('name', '=', move.invoice_origin or '')], limit=1)
+            reserva = self._fecha_reserva(orden_btl)
+        vals = self._base(move.partner_id, origen, tipo, items, move.invoice_date or move.date,
+                          reserva)
         vals.update({'move_id': move.id, 'order_id': orden.id or False})
         if move.l10n_latam_document_number:
             estado = 'folio'
@@ -260,7 +266,8 @@ class OulalabBoletaPendiente(models.Model):
             for linea in orden.order_line if not linea.display_type
         ]
         fecha = orden.date_order.date() if orden.date_order else False
-        vals = self._base(orden.partner_id, orden.name, tipo, items, fecha)
+        reserva = self._fecha_reserva(orden) if tipo == 'btl' else False
+        vals = self._base(orden.partner_id, orden.name, tipo, items, fecha, reserva)
         vals['order_id'] = orden.id
         publicada = self.env['account.move'].sudo().search([
             ('move_type', '=', 'out_invoice'),
@@ -319,9 +326,9 @@ class OulalabBoletaPendiente(models.Model):
             'total': vals.get('total') or 0,
         }
 
-    def _base(self, partner, origen, tipo, items, fecha):
+    def _base(self, partner, origen, tipo, items, fecha, reserva=False):
         doc_ref, folio_ref, cod_ref = fmt.referencia(origen)
-        suscriptora = tipo == 'btl' and self._es_suscriptora(partner, fecha)
+        suscriptora = tipo == 'btl' and self._es_suscriptora(partner, reserva or fecha)
         lineas = self._lineas(items, tipo, cod_ref, suscriptora)
         rut = fmt.formato_rut(partner.vat)
         direccion = ', '.join(filter(None, [partner.street, partner.street2]))
@@ -336,6 +343,11 @@ class OulalabBoletaPendiente(models.Model):
             avisos.append('Falta el período "1 mes … hasta …" en la línea del plan.')
         if any(not linea['codigo'] for linea in lineas):
             avisos.append('Hay un producto sin código.')
+        recortados = [f"{linea['_codigo_producto']} va como {linea['codigo']}"
+                      for linea in lineas if linea['_codigo_recortado']]
+        if recortados:
+            avisos.append('Código acortado a 15 caracteres para el portal: '
+                          + ', '.join(recortados) + '.')
         if any(linea['_origen_precio'] == 'suscriptora' for linea in lineas):
             avisos.append('Precio público calculado: lo cobrado a una suscriptora activa + 20 %.')
         if any(not linea['_pct_exacto'] for linea in lineas):
@@ -392,9 +404,11 @@ class OulalabBoletaPendiente(models.Model):
                 marca = producto.x_studio_marca if 'x_studio_marca' in producto._fields else ''
                 nombre = fmt.nombre_prenda(producto.name or texto, marca or '')
                 detalle, adicional = fmt.detalle_prenda(tipo, cod_ref, nombre)
+            # El portal admite hasta 15 caracteres: va el código de barras, acortado si no cabe.
+            codigo, recortado = fmt.codigo_portal(producto.barcode, producto.default_code)
             lineas.append({
                 'secuencia': len(lineas) + 1,
-                'codigo': producto.default_code or producto.barcode or '',
+                'codigo': codigo,
                 'cantidad': str(cant),
                 'detalle': detalle,
                 'detalle_adicional': adicional,
@@ -404,6 +418,8 @@ class OulalabBoletaPendiente(models.Model):
                 '_descuento': descuento,
                 '_subtotal': subtotal,
                 '_origen_precio': origen_precio,
+                '_codigo_recortado': recortado,
+                '_codigo_producto': producto.barcode or producto.default_code or '',
             })
         if rebaja and lineas:
             mayor = max(lineas, key=lambda linea: linea['_subtotal'])
@@ -433,17 +449,28 @@ class OulalabBoletaPendiente(models.Model):
         return precio.price * (total / sin_iva)
 
     def _es_suscriptora(self, partner, fecha):
-        """¿La clienta tenía un contrato del plan vigente en esa fecha?"""
+        """¿Tarifa de suscriptora en un Book The Look reservado el día ``fecha``? (ver
+        fmt.tarifa_suscriptora: contrato del plan activo al reservar, sin fecha de término o con
+        término más de 15 días después de la reserva)."""
         orden = self.env['sale.order']
         if not partner or not fecha or not {'is_subscription', 'start_date', 'end_date'} <= set(orden._fields):
             return False
-        return bool(orden.sudo().search_count([
+        contratos = orden.sudo().search([
             ('partner_id', '=', partner.commercial_partner_id.id),
             ('is_subscription', '=', True),
             ('state', '=', 'sale'),
             ('start_date', '<=', fecha),
-            '|', ('end_date', '=', False), ('end_date', '>=', fecha),
-        ], limit=1))
+        ])
+        return fmt.tarifa_suscriptora([(c.start_date, c.end_date) for c in contratos], fecha)
+
+    @api.model
+    def _fecha_reserva(self, orden):
+        """Día de la reserva de un Book The Look: la fecha de su orden BTL-RO-* (para las que
+        crea el sync, la creación de la reserva en BO), en la hora de Chile."""
+        if not orden or not orden.date_order:
+            return False
+        return fields.Datetime.context_timestamp(
+            self.with_context(tz='America/Santiago'), orden.date_order).date()
 
     # ------------------------------------------------------------------
     # Pago y duplicados

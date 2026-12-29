@@ -4,17 +4,18 @@
 Funciones puras (sin Odoo) que arman cada campo tal como se escribe en el portal, siguiendo
 las boletas de ejemplo de OulaLab:
 
-* Código: el código del producto (referencia interna): el plan ("202605PREMIUM") o la prenda
-  ("PV26SHN-…"). El contrato o pedido va en la referencia.
+* Código: el código de barras del producto o, si no tiene, su referencia interna: el plan
+  ("202605PREMIUM") o la prenda ("DRSALPMADMDM02"). Máximo 15 caracteres (ver codigo_portal).
+  El contrato o pedido va en la referencia.
 * Plan: detalle "1 mes 04112026 hasta 03122026"; referencia CONTRATO / OULAPLAN202611 / 04087.
 * Book The Look: detalle "1000342 Conjunto Tavira" y debajo "Arriendo conjunto Tavira";
   referencia CONTRATO / BTLRO2026 / 1000342 (prefijo y número del pedido del arriendo). Valor
-  unitario = precio público y, si la clienta era suscriptora activa, descuento del 20 %.
+  unitario = precio público y, con tarifa de suscriptora, descuento del 20 %.
 * Venta directa o subasta: igual que Book The Look, con "Venta" en vez de "Arriendo".
 """
 import html
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 try:
     from zoneinfo import ZoneInfo
@@ -137,8 +138,50 @@ def montos_linea(precio_total, cantidad, descuento_pct=0.0):
     return cant, unitario, descuento, subtotal
 
 
-# Book The Look: una suscriptora activa paga el precio público menos este porcentaje.
+# El portal no acepta un código de producto de más de 15 caracteres ("Máximo 15 caracteres").
+LARGO_CODIGO = 15
+# El correlativo de la unidad: los dígitos del final (5 como máximo; antes puede venir la talla).
+CORRELATIVO_RE = re.compile(r'^(.*?)(\d{1,5})$')
+
+
+def codigo_portal(barcode, referencia, limite=LARGO_CODIGO):
+    """(código, recortado) de un producto para el portal: su código de barras o, si no tiene,
+    su referencia interna.
+
+    Si no cabe en 15 caracteres, se quitan los ceros a la izquierda del correlativo final (sus
+    últimos 5 dígitos como máximo), dejando al menos dos dígitos: DRSALPMADMDM00002 ->
+    DRSALPMADMDM02, …MDM00123 -> …MDM123. Si aun así no cabe, se corta el texto que va antes
+    del correlativo y ``recortado`` es True (la fila lo avisa)."""
+    codigo = (barcode or referencia or '').strip()
+    if len(codigo) <= limite:
+        return codigo, False
+    partes = CORRELATIVO_RE.match(codigo)
+    if not partes:
+        return codigo[:limite], True
+    texto, numero = partes.groups()
+    numero = numero.lstrip('0').rjust(min(2, len(numero)), '0')
+    if len(texto) + len(numero) <= limite:
+        return texto + numero, False
+    return texto[:max(limite - len(numero), 0)] + numero, True
+
+
+# Book The Look: con tarifa de suscriptora se paga el precio público menos este porcentaje.
 DESCUENTO_SUSCRIPTORA = 20.0
+# Días que el contrato del plan debe seguir después de la reserva para la tarifa de suscriptora.
+DIAS_SUSCRIPTORA_BTL = 15
+
+
+def tarifa_suscriptora(contratos, reserva):
+    """¿Tarifa de suscriptora en un Book The Look reservado el día ``reserva``?
+
+    Un BTL es un arriendo puntual y no exige ser suscriptora, pero tiene la tarifa quien tiene un
+    contrato del plan activo al reservar: iniciado a más tardar ese día y sin fecha de término, o
+    con término más de 15 días después de la reserva. ``contratos``: [(inicio, término o None)]."""
+    if not reserva:
+        return False
+    limite = reserva + timedelta(days=DIAS_SUSCRIPTORA_BTL)
+    return any(inicio and inicio <= reserva and (not termino or termino > limite)
+               for inicio, termino in contratos)
 
 
 def montos_btl(precio_total, cantidad, publico=None, suscriptora=False):
@@ -147,8 +190,9 @@ def montos_btl(precio_total, cantidad, publico=None, suscriptora=False):
 
     * ``publico``: precio público con IVA de la prenda, si Odoo lo tiene; si es mayor que lo
       cobrado, la diferencia va como descuento (origen 'precio').
-    * Sin precio público, si la clienta era suscriptora activa se reconstruye el público como
-      cobrado / 0,8, pero solo si da un precio redondo (múltiplo de $1.000) (origen 'suscriptora').
+    * Sin precio público, si la clienta tenía tarifa de suscriptora se reconstruye el público
+      como cobrado / 0,8, pero solo si da un precio redondo (múltiplo de $1.000) (origen
+      'suscriptora').
     * Si no, el valor unitario es lo cobrado, sin descuento (origen '').
     """
     cant, unitario, descuento, subtotal = montos_linea(precio_total, cantidad)

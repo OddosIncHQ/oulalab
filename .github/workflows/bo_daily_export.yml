@@ -63,6 +63,10 @@ jobs:
           BO_EMAIL: ${{ secrets.BO_EMAIL }}
           BO_PASSWORD: ${{ secrets.BO_PASSWORD }}
           BO_EXPORT_MODE: ${{ env.MODO }}
+          # Catálogo de BO (prendas, categorías, marcas, colores, ocasiones y planes): solo en la
+          # completa, una vez al día. Es para la plataforma interna; la carga a Odoo no lo toma
+          # (import_to_odoo.py lo deja fuera salvo con ODOO_CARGA_CATALOGO=1).
+          INCLUDE_CATALOG: ${{ env.MODO == 'completa' && 'true' || 'false' }}
         run: python scripts/export_bo_csvs.py
 
       # Mercado Pago corre en todas las corridas (también las livianas): el sync carga el
@@ -180,6 +184,23 @@ jobs:
           ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
           ODOO_UID: '2'
         run: python scripts/alertas_sync.py
+
+      # Plataforma interna: reenvía a su ingesta los CSV que esta corrida ya dejó en bo_exports/
+      # (BackOffice, Mercado Pago y RCV del SII). Solo lee esos archivos: no entra a ningún
+      # sistema. Lo que no reconoce por su nombre no se envía. De las reservas de inventario, las
+      # devoluciones, las reservas Book The Look y el catálogo solo salen las columnas de su lista
+      # (prenda, talla, fechas, estados y códigos): ni la clienta, ni notas, ni montos, ni fotos o
+      # enlaces. Sin los secretos INGEST_URL e INGEST_API_KEY no hace nada, y si la plataforma no
+      # responde el sync sigue igual. El log público solo trae conteos y, del catálogo, los
+      # nombres de las columnas que no se envían.
+      - name: Enviar CSV a la plataforma interna
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          INGEST_URL: ${{ secrets.INGEST_URL }}
+          INGEST_API_KEY: ${{ secrets.INGEST_API_KEY }}
+        run: python scripts/push_ingest.py
 
       # Copias privadas en Odoo Documentos (carpeta "Sync diario", solo para el dueño de la API
       # key): la completa guarda los CSV de BO y el ZIP de Contabilidad (el que se sube a mano en

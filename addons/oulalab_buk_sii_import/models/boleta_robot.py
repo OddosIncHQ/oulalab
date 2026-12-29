@@ -715,6 +715,9 @@ class OulalabBoletaEmision(models.Model):
         for linea in datos['lineas']:
             if not linea.get('codigo'):
                 return _('hay un producto sin código')
+            if len(linea['codigo']) > fmt.LARGO_CODIGO:
+                return _('el código %(c)s tiene más de %(n)s caracteres (el portal no lo acepta)',
+                         c=linea['codigo'], n=fmt.LARGO_CODIGO)
             if not linea.get('detalle'):
                 return _('una línea no tiene detalle')
             if linea.get('descuento'):

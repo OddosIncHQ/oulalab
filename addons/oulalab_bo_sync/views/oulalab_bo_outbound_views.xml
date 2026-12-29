@@ -110,7 +110,8 @@
                     </group>
                     <notebook>
                         <page string="Payload JSON Enviado">
-                            <field name="payload_json" widget="ace" options="{'mode': 'json'}"/>
+                            <!-- El editor de Odoo 19 no acepta el modo "json": "javascript" resalta igual el JSON. -->
+                            <field name="payload_json" widget="ace" options="{'mode': 'javascript'}"/>
                         </page>
                         <page string="Respuesta del BackOffice">
                             <field name="response_body"/>
