@@ -195,6 +195,14 @@ class PublicPricelist(unittest.TestCase):
         self.assertAlmostEqual(out['pricing_writes'][60], 96638.655462)
         self.assertEqual([c.get('pricelist_id', False) for c in out['pricing_creates']], [False])
 
+    def test_subscriber_price_never_overwritten_by_public(self):
+        ids = dict(IDS, public_pricelists=[172])
+        pricings = [{'id': 61, 'product_template_id': [1, ''], 'recurrence_id': [14, 'BTL'],
+                     'pricelist_id': [179, 'Suscriber'], 'price': 50000.0}]
+        rows = [{'SKU': 'A-M', 'Suscriptora': '92000', 'Público general': '115000'}]
+        out = S.plan(rows, [tmpl(1, 'A-M')], pricings, ids)
+        self.assertAlmostEqual(out['pricing_writes'][61], S.net(92000))
+
 
 if __name__ == '__main__':
     unittest.main()

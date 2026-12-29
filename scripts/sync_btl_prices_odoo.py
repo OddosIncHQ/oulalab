@@ -27,7 +27,9 @@ Variables de entorno:
   BTL_CONFIG_ALL     1 = además, impuestos de venta y compra en TODOS los productos de alquiler
                      de la compañía (los que no tienen precio BTL no cambian de precio).
   BTL_PRICES_CSV     ruta del CSV (por defecto, el btl-prices-*.csv más reciente de bo_exports).
-  ODOO_COMPANY_ID    compañía (por defecto 2, Oulalab Chile Spa).
+
+Solo opera sobre Oulalab Chile SpA (company_id = 2, fijo): productos, impuestos, listas de precios y
+precios de alquiler se buscan y escriben filtrando esa compañía. Los productos sin compañía no se tocan.
 """
 import csv
 import glob
@@ -45,6 +47,7 @@ TAX_SALE = 'IVA Debito 19%'
 TAX_PURCHASE = 'IVA Credito 19%'
 BASE_UNIT = '3 dias (desde entrega)'
 RECURRENCE_NAMES = ('BTL', 'BLT')
+COMPANY_ID = 2                         # Oulalab Chile SpA: fija, no configurable
 SUB_PRICELIST_LIKE = 'Suscri'          # "Suscriber (CLP)"
 PUBLIC_PRICELIST_LIKE = 'Precio de Arriendo Base'   # lista archivada con los precios públicos BTL
 
@@ -280,7 +283,8 @@ def _connect():
             sys.exit("ERROR: ODOO_UID no corresponde a ODOO_LOGIN")
     if not uid:
         sys.exit("ERROR: no se pudo autenticar en Odoo")
-    company = int(os.environ.get("ODOO_COMPANY_ID", "2"))
+    # Regla Oulalab: todo opera solo sobre Oulalab Chile SpA (company_id = 2), sin mezclar compañías.
+    company = COMPANY_ID
     ctx = {"allowed_company_ids": [company], "active_test": True}
 
     def call(model, method, *args, **kw):
@@ -354,16 +358,23 @@ def main():
                                                           ('company_id', '=', company)], 'lista Suscriber'),
         'base_unit': _one(call, 'website.base.unit', [('name', '=', BASE_UNIT)], BASE_UNIT),
         'public_pricelists': call('product.pricelist', 'search',
-                                  [('name', 'ilike', PUBLIC_PRICELIST_LIKE), ('active', 'in', [True, False])]),
+                                  [('name', 'ilike', PUBLIC_PRICELIST_LIKE), ('active', 'in', [True, False]),
+                                   ('company_id', '=', company)]),
     }
+    # La lista archivada "Precio de Arriendo Base" solo se iguala al precio público; nunca puede
+    # ser la lista Suscriber ni una lista activa, para no tocar precios de suscriptora.
+    ids['public_pricelists'] = [
+        pl['id'] for pl in call('product.pricelist', 'read', ids['public_pricelists'], fields=['active'])
+        if not pl['active'] and pl['id'] != ids['sub_pricelist']]
     if not ids['recurrence']:
         sys.exit("ERROR: sin período BTL de 3 días en Odoo")
     templates = call('product.template', 'search_read',
-                     [('rent_ok', '=', True), ('company_id', 'in', [company, False])],
+                     [('rent_ok', '=', True), ('company_id', '=', company)],
                      fields=['id', 'default_code', 'x_bo_sku', 'bo_garment_id', 'x_studio_id_bo_variante', 'list_price', 'taxes_id',
                              'supplier_taxes_id', 'base_unit_id', 'base_unit_count'])
     pricings = call('product.pricing', 'search_read',
                     [('product_template_id', 'in', [t['id'] for t in templates]),
+                     ('product_template_id.company_id', '=', company),
                      ('recurrence_id', '=', ids['recurrence'])],
                     fields=['id', 'product_template_id', 'recurrence_id', 'pricelist_id', 'price'])
     result = plan(rows, templates, pricings, ids, config_all=config_all)
