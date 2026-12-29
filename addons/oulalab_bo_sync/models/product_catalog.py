@@ -199,10 +199,11 @@ class ProductTag(models.Model):
 class ProductTemplate(models.Model):
     _inherit = 'product.template'
 
-    # ID de la categoría de BO (la misma para BTL y TCN) con que la prenda se liga a su
-    # categoría reclasificada en Odoo. El SKU puede cambiar de nomenclatura; este ID no, así
-    # que el enlace con la categoría se rehace por aquí y no por el SKU.
+    # IDs de BO con que la prenda se liga a su categoría y su marca reclasificadas en Odoo. El
+    # SKU y las siglas pueden cambiar de nomenclatura (y las siglas tienen duplicados); estos
+    # UUID no, así que los enlaces se rehacen por aquí y no por el SKU ni la sigla.
     x_bo_category_uuid = fields.Char(string='UUID Categoría BO', index=True, copy=False)
+    x_bo_brand_uuid = fields.Char(string='UUID Marca BO', index=True, copy=False)
 
     @api.model
     def _bo_rama_btl(self, categ, sku):
@@ -811,6 +812,8 @@ class ProductTemplate(models.Model):
             vals['x_studio_marca'] = brand_name
         if brand_partner:
             vals['x_studio_nombre_marca_grupo_industrial'] = brand_partner.id
+            if 'x_bo_brand_uuid' in brand_partner._fields and brand_partner.x_bo_brand_uuid:
+                vals['x_bo_brand_uuid'] = brand_partner.x_bo_brand_uuid
         if primary_categ:
             vals['categ_id'] = primary_categ.id
         if primary_cat_uuid:
@@ -1067,6 +1070,9 @@ class ProductTemplate(models.Model):
         if ('x_studio_nombre_marca_grupo_industrial' in self._fields
                 and master.x_studio_nombre_marca_grupo_industrial):
             out['x_studio_nombre_marca_grupo_industrial'] = master.x_studio_nombre_marca_grupo_industrial.id
+        # La marca también se liga por su UUID de BO (las siglas del SKU tienen duplicados).
+        if master.x_bo_brand_uuid:
+            out['x_bo_brand_uuid'] = master.x_bo_brand_uuid
         return out
 
     @api.model
@@ -1193,6 +1199,8 @@ class ProductTemplate(models.Model):
                         parche['categ_id'] = inferidos['categ_id']
                     if inferidos.get('x_bo_category_uuid') and not tmpl.x_bo_category_uuid:
                         parche['x_bo_category_uuid'] = inferidos['x_bo_category_uuid']
+                    if inferidos.get('x_bo_brand_uuid') and not tmpl.x_bo_brand_uuid:
+                        parche['x_bo_brand_uuid'] = inferidos['x_bo_brand_uuid']
                     if (inferidos.get('x_studio_marca') and 'x_studio_marca' in tmpl._fields
                             and not tmpl.x_studio_marca):
                         parche['x_studio_marca'] = inferidos['x_studio_marca']
@@ -1307,4 +1315,7 @@ class ProductProduct(models.Model):
     # categoría reclasificada de Odoo por ID sin depender del SKU.
     x_bo_category_uuid = fields.Char(
         string='UUID Categoría BO', related='product_tmpl_id.x_bo_category_uuid',
+        store=True, index=True, readonly=False)
+    x_bo_brand_uuid = fields.Char(
+        string='UUID Marca BO', related='product_tmpl_id.x_bo_brand_uuid',
         store=True, index=True, readonly=False)

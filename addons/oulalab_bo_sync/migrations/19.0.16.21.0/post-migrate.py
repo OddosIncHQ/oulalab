@@ -36,7 +36,9 @@ def migrate(cr, version):
     if 'x_bo_category_uuid' not in Tmpl._fields:
         return
 
-    # 1. Guardar el ID de BO de la categoría actual en las prendas que aún no lo tienen.
+    # 1. Guardar el ID de BO de la categoría y de la marca actuales en las prendas que aún no
+    #    los tienen, para que queden ligadas por ID (sobrevive a cambios de SKU/sigla y a
+    #    reclasificar en Odoo).
     ligadas = 0
     con_categoria = Tmpl.search([('categ_id', '!=', False), ('x_bo_category_uuid', 'in', (False, ''))])
     for t in con_categoria:
@@ -44,10 +46,24 @@ def migrate(cr, version):
         if uuid:
             t.with_context(skip_bo_outbound=True).write({'x_bo_category_uuid': uuid})
             ligadas += 1
+    marcas_ligadas = 0
+    if 'x_studio_nombre_marca_grupo_industrial' in Tmpl._fields:
+        con_marca = Tmpl.search([
+            ('x_studio_nombre_marca_grupo_industrial', '!=', False),
+            ('x_bo_brand_uuid', 'in', (False, '')),
+        ])
+        for t in con_marca:
+            partner = t.x_studio_nombre_marca_grupo_industrial
+            uuid = partner.x_bo_brand_uuid if 'x_bo_brand_uuid' in partner._fields else False
+            if uuid:
+                t.with_context(skip_bo_outbound=True).write({'x_bo_brand_uuid': uuid})
+                marcas_ligadas += 1
 
     # 2. Rellenar marca y categoría en las unidades sin dato, heredando de una unidad hermana.
     if 'x_studio_id_bo_prenda' not in Tmpl._fields:
-        _logger.info("oulalab_bo_sync: %s prendas ligadas por ID de categoría BO", ligadas)
+        _logger.info(
+            "oulalab_bo_sync: %s prendas ligadas por ID de categoría y %s por ID de marca",
+            ligadas, marcas_ligadas)
         return
     huerfanas = Tmpl.search([
         ('rent_ok', '=', True),
@@ -63,6 +79,8 @@ def migrate(cr, version):
             parche['categ_id'] = inf['categ_id']
         if inf.get('x_bo_category_uuid') and not t.x_bo_category_uuid:
             parche['x_bo_category_uuid'] = inf['x_bo_category_uuid']
+        if inf.get('x_bo_brand_uuid') and not t.x_bo_brand_uuid:
+            parche['x_bo_brand_uuid'] = inf['x_bo_brand_uuid']
         if inf.get('x_studio_marca') and not t.x_studio_marca:
             parche['x_studio_marca'] = inf['x_studio_marca']
         if (inf.get('x_studio_nombre_marca_grupo_industrial')
@@ -72,5 +90,6 @@ def migrate(cr, version):
             t.with_context(skip_bo_outbound=True).write(parche)
             rellenadas += 1
     _logger.info(
-        "oulalab_bo_sync: %s prendas ligadas por ID de categoría BO; marca/categoría rellenada en %s de %s sin dato",
-        ligadas, rellenadas, len(huerfanas))
+        "oulalab_bo_sync: %s prendas ligadas por ID de categoría, %s por ID de marca; "
+        "marca/categoría rellenada en %s de %s sin dato",
+        ligadas, marcas_ligadas, rellenadas, len(huerfanas))
