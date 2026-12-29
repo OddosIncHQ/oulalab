@@ -1,6 +1,10 @@
+import logging
+
 from odoo import api, fields, models
 
 from .bo_sync_rules import COMPANY_PARAM, company_id_from_param, plan_pick
+
+_logger = logging.getLogger(__name__)
 
 
 class OulalabBoRentalSequence(models.Model):
@@ -508,7 +512,11 @@ class OulalabBoPlanMap(models.Model):
 
         existing, motivo = self._find_bo_plan(uuid=bo_uuid, name=name)
         if motivo:
-            return 'skipped', self.browse(), f"Plan BO '{name}' ({bo_uuid or 'sin UUID'}) omitido: {motivo}."
+            # Queda en el log del lote (oulalab.bo.sync.log.line, acción «Omitido») con este
+            # mensaje, y en el log del servidor.
+            mensaje = f"Plan BO '{name}' ({bo_uuid or 'sin UUID'}) omitido: {motivo}."
+            _logger.warning("OulaLab BO Sync: %s", mensaje)
+            return 'skipped', self.browse(), mensaje
 
         company_id = self._oulalab_company_id()
         Product = self.env['product.product']
