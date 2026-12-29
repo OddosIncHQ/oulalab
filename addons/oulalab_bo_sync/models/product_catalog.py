@@ -199,6 +199,19 @@ class ProductTag(models.Model):
 class ProductTemplate(models.Model):
     _inherit = 'product.template'
 
+    # ID de la categoría de BO (la misma para BTL y TCN) con que la prenda se liga a su
+    # categoría reclasificada en Odoo. El SKU puede cambiar de nomenclatura; este ID no, así
+    # que el enlace con la categoría se rehace por aquí y no por el SKU.
+    x_bo_category_uuid = fields.Char(string='UUID Categoría BO', index=True, copy=False)
+
+    @api.model
+    def _bo_rama_btl(self, categ, sku):
+        """¿La prenda es Book The Look? Rama estable: si ya tiene categoría, se respeta su
+        rama (el SKU puede cambiar); si no, se decide por el SKU."""
+        if categ:
+            return 'book the look' in (categ.complete_name or '').lower()
+        return is_btl_sku(sku)
+
     @api.constrains('categ_id', 'barcode', 'default_code', 'active')
     def _check_no_rental_sale_category_duplicate(self):
         """Regla OulaLab: una misma prenda (por barcode o referencia interna) no puede
@@ -719,28 +732,37 @@ class ProductTemplate(models.Model):
         prod_photos = [u for u in photos if 'dev-development' not in u.lower()]
         last_photo_url = prod_photos[-1] if prod_photos else (photos[-1] if photos else '')
 
-        # ¿La prenda es Book The Look? El row de catálogo no trae SKU; se mira el de sus
-        # unidades (una prenda es de una sola rama). Por defecto, The Collection (la mayoría).
+        # ¿La prenda es Book The Look? El row de catálogo no trae SKU. Rama estable: si sus
+        # unidades ya tienen categoría, se respeta su rama (el SKU puede cambiar de
+        # nomenclatura); si no, se decide por el SKU. Por defecto, The Collection (la mayoría).
         sku_col = (row.get('SKU') or row.get('sku') or '').strip()
-        is_btl_garment = is_btl_sku(sku_col) if sku_col else False
-        if not is_btl_garment and garment_uuid and 'x_studio_id_bo_prenda' in self._fields:
-            unidades_sku = self.search(
+        unidades = self.browse()
+        if garment_uuid and 'x_studio_id_bo_prenda' in self._fields:
+            unidades = self.search(
                 [('x_studio_id_bo_prenda', '=', garment_uuid), ('default_code', '!=', False)], limit=20)
-            is_btl_garment = any(is_btl_sku(u.default_code) for u in unidades_sku)
+        categ_actual = unidades.filtered('categ_id')[:1].categ_id
+        if categ_actual:
+            is_btl_garment = 'book the look' in (categ_actual.complete_name or '').lower()
+        elif sku_col:
+            is_btl_garment = is_btl_sku(sku_col)
+        else:
+            is_btl_garment = any(is_btl_sku(u.default_code) for u in unidades)
 
         cat_uuids = [c.strip() for c in cats_raw.split(',') if c.strip()]
         primary_categ = self.env['product.category'].browse()
+        primary_cat_uuid = ''  # el ID de BO de la categoría elegida, para guardarlo en la prenda
         tag_ids = []       # tipos → x_studio_clasificacion_de_la_prenda
         estilo_ids = []    # estilos → x_studio_estilos
         if cat_uuids:
             Category = self.env['product.category']
             Tag = self.env['product.tag']
             for cu in cat_uuids:
-                # En la rama correcta: Book The Look si la prenda es BTL, si no The Collection.
+                # La categoría se liga por su ID de BO (no por el SKU), en la rama correcta.
                 cat = Category._find_category_by_bo_uuid(cu, is_btl_garment)
                 if cat:
                     if not primary_categ:
                         primary_categ = cat
+                        primary_cat_uuid = cu
                     tag = Tag.search([('name', '=ilike', cat.name)], limit=1)
                     if not tag and not dry_run:
                         tag = Tag.create({'name': cat.name})
@@ -791,6 +813,8 @@ class ProductTemplate(models.Model):
             vals['x_studio_nombre_marca_grupo_industrial'] = brand_partner.id
         if primary_categ:
             vals['categ_id'] = primary_categ.id
+        if primary_cat_uuid:
+            vals['x_bo_category_uuid'] = primary_cat_uuid
         vals.update(photo_slots)
         if photos:
             vals['x_bo_photo_urls'] = '\n'.join(photos)
@@ -1016,19 +1040,28 @@ class ProductTemplate(models.Model):
         """Marca y categoría para una unidad de inventario, tomadas del maestro de su prenda.
 
         Las filas de inventario de BO no traen marca ni categoría, pero el maestro (otra unidad
-        de la misma prenda, por ``x_studio_id_bo_prenda``) sí: en el catálogo las 1.712 prendas
-        tienen marca y casi todas categoría. La categoría se reapunta a la rama correcta según
-        el SKU (Book The Look vs The Collection). Devuelve un dict solo con lo que haya."""
+        de la misma prenda, por ``x_studio_id_bo_prenda``) sí. La categoría se liga por el ID de
+        BO guardado en el maestro (``x_bo_category_uuid``), no por el SKU, que puede cambiar de
+        nomenclatura; la rama (Book The Look / The Collection) se toma de la categoría del
+        maestro y, si no tuviera, del SKU. Devuelve un dict solo con lo que haya."""
         out = {}
         if not garment_uuid or 'x_studio_id_bo_prenda' not in self._fields:
             return out
         master = self.search(
-            [('x_studio_id_bo_prenda', '=', garment_uuid), ('categ_id', '!=', False)], limit=1)
+            ['&', ('x_studio_id_bo_prenda', '=', garment_uuid),
+             '|', ('categ_id', '!=', False), ('x_bo_category_uuid', '!=', False)], limit=1)
         if not master:
             return out
-        if master.categ_id:
-            rama = self.env['product.category']._bo_categ_in_branch(master.categ_id, is_btl_sku(sku))
-            out['categ_id'] = (rama or master.categ_id).id
+        Category = self.env['product.category']
+        is_btl = self._bo_rama_btl(master.categ_id, sku)
+        categ = Category.browse()
+        if master.x_bo_category_uuid:
+            categ = Category._find_category_by_bo_uuid(master.x_bo_category_uuid, is_btl)
+            out['x_bo_category_uuid'] = master.x_bo_category_uuid
+        if not categ and master.categ_id:
+            categ = Category._bo_categ_in_branch(master.categ_id, is_btl)
+        if categ:
+            out['categ_id'] = categ.id
         if 'x_studio_marca' in self._fields and master.x_studio_marca:
             out['x_studio_marca'] = master.x_studio_marca
         if ('x_studio_nombre_marca_grupo_industrial' in self._fields
@@ -1158,6 +1191,8 @@ class ProductTemplate(models.Model):
                     parche = {}
                     if inferidos.get('categ_id') and not tmpl.categ_id:
                         parche['categ_id'] = inferidos['categ_id']
+                    if inferidos.get('x_bo_category_uuid') and not tmpl.x_bo_category_uuid:
+                        parche['x_bo_category_uuid'] = inferidos['x_bo_category_uuid']
                     if (inferidos.get('x_studio_marca') and 'x_studio_marca' in tmpl._fields
                             and not tmpl.x_studio_marca):
                         parche['x_studio_marca'] = inferidos['x_studio_marca']
@@ -1263,3 +1298,13 @@ class StockQuant(models.Model):
                     if 'oulalab.bo.outbound.queue' in self.env:
                         Queue.enqueue_sku_stock_update(bo_sku, event_type='inventory.location_changed')
         return res
+
+
+class ProductProduct(models.Model):
+    _inherit = 'product.product'
+
+    # El mismo ID de categoría de BO, también a nivel de variante/unidad, para poder ligar la
+    # categoría reclasificada de Odoo por ID sin depender del SKU.
+    x_bo_category_uuid = fields.Char(
+        string='UUID Categoría BO', related='product_tmpl_id.x_bo_category_uuid',
+        store=True, index=True, readonly=False)
