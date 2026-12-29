@@ -46,18 +46,31 @@ def migrate(cr, version):
         if uuid:
             t.with_context(skip_bo_outbound=True).write({'x_bo_category_uuid': uuid})
             ligadas += 1
+    # El nombre corregido en x_studio_marca manda (p. ej. prendas corregidas por CSV que fijaron
+    # el Char pero no el contacto): se resuelve la marca de BO por nombre y, si no, se usa el
+    # contacto actual. Así se liga por UUID aun cuando el contacto está vacío o apunta a un
+    # nombre viejo, y se alinea el contacto con la marca resuelta.
     marcas_ligadas = 0
-    if 'x_studio_nombre_marca_grupo_industrial' in Tmpl._fields:
+    Partner = env['res.partner']
+    tiene_find = hasattr(Partner, '_oulalab_find_bo_brand') and 'x_bo_brand_uuid' in Partner._fields
+    if 'x_studio_marca' in Tmpl._fields and tiene_find:
         con_marca = Tmpl.search([
+            '|', ('x_studio_marca', 'not in', (False, '')),
             ('x_studio_nombre_marca_grupo_industrial', '!=', False),
             ('x_bo_brand_uuid', 'in', (False, '')),
         ])
         for t in con_marca:
-            partner = t.x_studio_nombre_marca_grupo_industrial
-            uuid = partner.x_bo_brand_uuid if 'x_bo_brand_uuid' in partner._fields else False
-            if uuid:
-                t.with_context(skip_bo_outbound=True).write({'x_bo_brand_uuid': uuid})
-                marcas_ligadas += 1
+            partner = Partner._oulalab_find_bo_brand(t.x_studio_marca) if t.x_studio_marca else Partner.browse()
+            if not partner:
+                partner = t.x_studio_nombre_marca_grupo_industrial
+            uuid = partner.x_bo_brand_uuid if partner else False
+            if not uuid:
+                continue
+            w = {'x_bo_brand_uuid': uuid}
+            if t.x_studio_nombre_marca_grupo_industrial.id != partner.id:
+                w['x_studio_nombre_marca_grupo_industrial'] = partner.id
+            t.with_context(skip_bo_outbound=True).write(w)
+            marcas_ligadas += 1
 
     # 2. Rellenar marca y categoría en las unidades sin dato, heredando de una unidad hermana.
     if 'x_studio_id_bo_prenda' not in Tmpl._fields:

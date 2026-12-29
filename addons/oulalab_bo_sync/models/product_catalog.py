@@ -15,6 +15,19 @@ SIZE_TOKENS = {
     '34', '36', '38', '40', '42', '44',
 }
 
+# Categorías «paraguas» de BO: agrupan a otras (TOPS reúne Camisas, Blusas, Cárdigans…;
+# Exterior reúne Parkas, Abrigos…). Una prenda suele traer una paraguas y una específica; se
+# prefiere la específica para la categoría. Se identifican por su UUID de BO (estable), no por
+# el nombre. Son hermanas de las específicas en el árbol, así que la profundidad no las separa.
+UUIDS_CATEGORIA_PARAGUAS = {
+    '21a0a409-0ccb-4832-bb52-42364ea62bdd',  # TOPS
+    'cbc38ba9-66a0-4e3c-a122-149b17a0c8a1',  # Exterior
+    '9c030a4c-65c5-4e62-ac0d-7f4ace48a056',  # Bottoms
+    'eded5b33-09cd-4d87-8efc-a153bfcd7625',  # Poleras / tops
+    '5014a2bf-5608-4a5b-972f-568b03c2e670',  # Vestidos y Enteritos
+    '65d1fe09-f7dd-4d83-8607-b83b55cff110',  # Sweaters y Polerones
+}
+
 
 class ProductCategory(models.Model):
     _inherit = 'product.category'
@@ -752,6 +765,7 @@ class ProductTemplate(models.Model):
         cat_uuids = [c.strip() for c in cats_raw.split(',') if c.strip()]
         primary_categ = self.env['product.category'].browse()
         primary_cat_uuid = ''  # el ID de BO de la categoría elegida, para guardarlo en la prenda
+        primary_es_paraguas = False
         tag_ids = []       # tipos → x_studio_clasificacion_de_la_prenda
         estilo_ids = []    # estilos → x_studio_estilos
         if cat_uuids:
@@ -761,9 +775,13 @@ class ProductTemplate(models.Model):
                 # La categoría se liga por su ID de BO (no por el SKU), en la rama correcta.
                 cat = Category._find_category_by_bo_uuid(cu, is_btl_garment)
                 if cat:
-                    if not primary_categ:
+                    # Se prefiere la específica: una paraguas (TOPS, Exterior…) es desplazada
+                    # por una específica (Camisas, Parkas…) si la prenda trae ambas.
+                    es_paraguas = cu in UUIDS_CATEGORIA_PARAGUAS
+                    if not primary_categ or (primary_es_paraguas and not es_paraguas):
                         primary_categ = cat
                         primary_cat_uuid = cu
+                        primary_es_paraguas = es_paraguas
                     tag = Tag.search([('name', '=ilike', cat.name)], limit=1)
                     if not tag and not dry_run:
                         tag = Tag.create({'name': cat.name})
