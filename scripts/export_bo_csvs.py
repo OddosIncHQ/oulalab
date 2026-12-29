@@ -48,6 +48,7 @@ CATALOG_SECTIONS = [
 ATTRIBUTE_SECTIONS = [
     ("occasions", "/product-attributes/occasions", "occasion"),
     ("colors", "/product-attributes/colors", "color"),
+    ("size-guides", "/product-attributes/size-guides", "guide"),
 ]
 
 
