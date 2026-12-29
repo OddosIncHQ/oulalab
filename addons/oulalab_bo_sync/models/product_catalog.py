@@ -23,7 +23,6 @@ UUIDS_CATEGORIA_PARAGUAS = {
     '21a0a409-0ccb-4832-bb52-42364ea62bdd',  # TOPS
     'cbc38ba9-66a0-4e3c-a122-149b17a0c8a1',  # Exterior
     '9c030a4c-65c5-4e62-ac0d-7f4ace48a056',  # Bottoms
-    'eded5b33-09cd-4d87-8efc-a153bfcd7625',  # Poleras / tops
     '5014a2bf-5608-4a5b-972f-568b03c2e670',  # Vestidos y Enteritos
     '65d1fe09-f7dd-4d83-8607-b83b55cff110',  # Sweaters y Polerones
 }
