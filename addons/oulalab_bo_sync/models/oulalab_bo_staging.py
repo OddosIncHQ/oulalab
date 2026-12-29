@@ -4,7 +4,10 @@ import re
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
-from .bo_sync_rules import BTL_NO_ACTION, bo_manual_reservation_needs_review
+from .bo_sync_rules import (
+    BO_SKIP_CLOSED_CONTRACT, BTL_NO_ACTION, bo_manual_reservation_needs_review, bo_safe_skip,
+    bo_subscription_closed,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -71,6 +74,7 @@ class OulalabBoStagingBatch(models.Model):
     ok_lines_count = fields.Integer(string='Válidos (OK)', compute='_compute_counters', store=True)
     warning_lines_count = fields.Integer(string='Con Incongruencias / Alertas', compute='_compute_counters', store=True)
     error_lines_count = fields.Integer(string='Bloqueantes / Error', compute='_compute_counters', store=True)
+    skipped_lines_count = fields.Integer(string='Omitidos (sin acción)', compute='_compute_counters', store=True)
     approved_pending_count = fields.Integer(string='Aprobados por Aplicar', compute='_compute_counters', store=True)
     applied_lines_count = fields.Integer(string='Aplicados en Odoo', compute='_compute_counters', store=True)
 
@@ -93,6 +97,7 @@ class OulalabBoStagingBatch(models.Model):
             batch.ok_lines_count = len(lines.filtered(lambda l: l.validation_status == 'ok'))
             batch.warning_lines_count = len(lines.filtered(lambda l: l.validation_status == 'warning'))
             batch.error_lines_count = len(lines.filtered(lambda l: l.validation_status == 'error'))
+            batch.skipped_lines_count = len(lines.filtered(lambda l: l.validation_status == 'skipped'))
             batch.approved_pending_count = len(lines.filtered(lambda l: l.review_decision == 'approved'))
             batch.applied_lines_count = len(lines.filtered(lambda l: l.review_decision == 'applied'))
 
@@ -307,6 +312,7 @@ class OulalabBoStagingLine(models.Model):
     validation_status = fields.Selection(
         [
             ('ok', 'Válido (OK)'),
+            ('skipped', 'Omitido'),
             ('warning', 'Incongruencia / Alerta'),
             ('error', 'Bloqueante / Error'),
         ],
@@ -418,6 +424,10 @@ class OulalabBoStagingLine(models.Model):
             return blockers, warnings, [dry_msg]
 
         if action == 'skipped':
+            # Omisiones esperadas (ciclos históricos, ruido de BO, cuentas internas, contratos
+            # ya cancelados): quedan como "Omitido", sin alerta. Las demás siguen como alerta.
+            if bo_safe_skip(dry_msg):
+                return blockers, warnings, [dry_msg]
             warnings.append(f"Omitido: {dry_msg}")
             return blockers, warnings, diffs
 
@@ -481,12 +491,15 @@ class OulalabBoStagingLine(models.Model):
                 cur_state = rec.subscription_state if 'subscription_state' in rec._fields else rec.state
                 diffs.append(f"Contrato {rec.name}: Plan actual='{cur_prod}' -> Nuevo='{plan_map.product_id.display_name if plan_map else plan_code}'")
                 diffs.append(f"Estado actual='{cur_state}' -> Estado BO='{status_raw}'")
+                cliente = (row.get('Cliente') or email or rec.partner_id.display_name or '').strip()
                 if plan_map and rec.order_line and rec.order_line[0].product_id != plan_map.product_id:
-                    warnings.append(f"Cambio de plan detectado para {email}: {cur_prod} -> {plan_map.product_id.display_name}.")
-                if status_raw in ('cancelled', 'canceled', 'churned') and cur_state != '6_churn':
-                    warnings.append(f"Cancelación de suscripción activa ({rec.name}).")
+                    warnings.append(f"Cambio de plan detectado en {rec.name} ({cliente}): "
+                                    f"{cur_prod} -> {plan_map.product_id.display_name}.")
+                if (status_raw in ('cancelled', 'canceled', 'churned')
+                        and not bo_subscription_closed(rec.state, cur_state, status_raw)):
+                    warnings.append(f"Cancelación de suscripción activa ({rec.name}, {cliente}).")
             else:
-                diffs.append(f"Se creará nuevo contrato OULAPLAN-* para {email} con plan '{plan_code}'.")
+                diffs.append(f"Se creará nuevo contrato OULAPLAN-* para {row.get('Cliente') or email} con plan '{plan_code}'.")
 
         elif resolved_type in ('orders', 'rentals'):
             from datetime import timedelta
@@ -651,6 +664,18 @@ class OulalabBoStagingLine(models.Model):
 
         return blockers, warnings, diffs
 
+    def _bo_closed_contract_override(self, eff_type, row, action, rec, dry_msg):
+        """Una baja de BO para un contrato que en Odoo ya está cancelado o terminado no cambia
+        nada: se omite sin alerta (antes quedaba como "Cancelación de suscripción activa")."""
+        if eff_type != 'subscriptions' or action != 'updated' or not rec or rec._name != 'sale.order':
+            return action, dry_msg
+        status_raw = (row.get('Estado') or '').strip().lower()
+        sub_state = rec.subscription_state if 'subscription_state' in rec._fields else False
+        if bo_subscription_closed(rec.state, sub_state, status_raw):
+            return 'skipped', (f"Contrato {rec.name} {BO_SKIP_CLOSED_CONTRACT}; BO informa "
+                               f"'{status_raw}': sin cambios.")
+        return action, dry_msg
+
     def _run_precheck_validation(self):
         for line in self:
             row = json.loads(line.raw_payload_json or '{}')
@@ -665,6 +690,7 @@ class OulalabBoStagingLine(models.Model):
                         auto_create_partner=auto_partner,
                         dry_run=True,
                     )
+                    action, dry_msg = line._bo_closed_contract_override(eff_type, row, action, rec, dry_msg)
                     if only_upd and (action == 'created' or not rec):
                         action = 'skipped'
                         dry_msg = f"Omitido (Modo Solo Actualizar Existentes en Odoo): {dry_msg}"
@@ -693,7 +719,7 @@ class OulalabBoStagingLine(models.Model):
                 v_status = 'warning'
                 decision = 'pending'
             elif action == 'skipped':
-                v_status = 'ok'
+                v_status = 'skipped'
                 decision = 'discarded'
             else:
                 v_status = 'ok'
@@ -705,7 +731,7 @@ class OulalabBoStagingLine(models.Model):
             for w in warnings:
                 all_notes.append(f"[ALERTA] {w}")
             if not all_notes:
-                all_notes.append("Sin incongruencias detectadas.")
+                all_notes.append(f"[OMITIDO] {dry_msg}" if v_status == 'skipped' else "Sin incongruencias detectadas.")
 
             line.write({
                 'existing_res_id': rec_id,
