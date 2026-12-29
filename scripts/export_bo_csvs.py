@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
+import bo_atributos as atrib
 import bo_btl_bookings as btl
 
 # Mostrar logs en vivo en GitHub Actions sin esperar al final del script
@@ -38,9 +39,15 @@ CATALOG_SECTIONS = [
     ("plans", "/plans"),
     ("categories", "/categories"),
     ("brands", "/brands"),
-    ("occasions", "/product-attributes/occasions"),
-    ("colors", "/product-attributes/colors"),
     ("garments", "/garments"),
+]
+
+# Secciones de atributos: el modal «Exportar CSV» las devuelve sin nombres (filas vacías), así
+# que se leen de la API que la propia app de BO pide al abrir la página, con el token de sesión
+# (mismo patrón que las reservas BTL). Así traen nombre e ID de forma fiable.
+ATTRIBUTE_SECTIONS = [
+    ("occasions", "/product-attributes/occasions", "occasion"),
+    ("colors", "/product-attributes/colors", "color"),
 ]
 
 
@@ -143,6 +150,46 @@ def _download_from_modal(page, confirm_labels, fallback_name):
     download.save_as(dest)
     print(f"  OK -> {dest}")
     _check_required_columns(fallback_name, dest)
+
+
+def _export_attribute_via_api(page, name, path, match):
+    """Exporta una sección de atributos leyendo la respuesta de la API que la app de BO pide
+    sola al abrir la página (no el modal de CSV, que para estas secciones viene sin nombres)."""
+    print(f"Procesando {name} ({path}) via API...")
+    capturado = {}
+    vistos = []
+
+    def _grab(response):
+        try:
+            if response.request.method != "GET" or "/api/" not in response.url.lower():
+                return
+            vistos.append(response.url)
+            if match in response.url.lower() and response.ok:
+                if "json" in (response.headers or {}).get("content-type", "").lower():
+                    data = response.json()
+                    if atrib.flatten_payload(data):
+                        capturado["url"] = response.url
+                        capturado["data"] = data
+        except Exception:
+            pass
+
+    page.on("response", _grab)
+    try:
+        page.goto(f"{BO_URL}{path}", wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(3500)  # deja que la app haga sus XHR de datos
+    finally:
+        page.remove_listener("response", _grab)
+
+    if "data" not in capturado:
+        # Pista para afinar el filtro: qué endpoints de la API vio en esta página.
+        candidatos = sorted({u.split("?")[0] for u in vistos})
+        print("    API vistas en la pagina: " + (", ".join(candidatos) or "ninguna"))
+        raise RuntimeError(f"no se capturo la API de {name} (ajustar el filtro '{match}')")
+    rows = atrib.flatten_payload(capturado["data"])
+    dest = OUT_DIR / f"{name}-{date.today().isoformat()}.csv"
+    atrib.write_rows_csv(dest, rows)
+    con_nombre = sum(1 for r in rows if any(str(r.get(k) or "").strip() for k in r if "nam" in k.lower() or "nombre" in k.lower()))
+    print(f"  OK -> {dest} ({len(rows)} filas, {con_nombre} con nombre; API {capturado['url']})")
 
 
 def _export_standard_section(page, name, path):
@@ -283,6 +330,15 @@ def run():
             except Exception as exc:
                 print(f"  ERROR en {name}: {exc}")
                 page.screenshot(path=str(DEBUG_DIR / f"error_{name}.png"))
+
+        # 3b. Atributos (colores, ocasiones) por API: el modal los da sin nombres.
+        if INCLUDE_CATALOG:
+            for name, path, match in ATTRIBUTE_SECTIONS:
+                try:
+                    _export_attribute_via_api(page, name, path, match)
+                except Exception as exc:
+                    print(f"  ERROR en {name}: {exc}")
+                    page.screenshot(path=str(DEBUG_DIR / f"error_{name}.png"))
 
         # 4. Reservas Book The Look (no vienen en ninguna exportación de BO)
         try:
