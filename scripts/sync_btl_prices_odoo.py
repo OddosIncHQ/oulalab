@@ -180,8 +180,15 @@ def plan(price_rows, templates, pricings, ids, config_all=False):
         out['report'].append({'Producto': t.get('default_code') or t['id'], 'Campo': field,
                               'Antes': before, 'Después': after, 'Cruce': method})
 
+    # Un solo create por (plantilla, recurrencia, lista) en toda la corrida: si una misma plantilla
+    # se toca en dos filas (p. ej. cruzada por prenda BO y por SKU, o piezas de conjuntos), no se
+    # encola dos veces el mismo precio de alquiler. Odoo rechaza dos precios para la misma variante,
+    # recurrencia y lista, y antes ese duplicado abortaba el lote entero.
+    queued_creates = {}
+
     def set_pricing(t, plist, price, label, method, also=()):
-        existing = pricing_index.get((t['id'], ids['recurrence'], plist)) or []
+        key = (t['id'], ids['recurrence'], plist)
+        existing = pricing_index.get(key) or []
         # Precios del mismo período en listas equivalentes (p. ej. la lista archivada "Precio de
         # Arriendo Base", que tenía los precios públicos): se igualan para que no queden dos valores.
         others = [pr for extra in also for pr in pricing_index.get((t['id'], ids['recurrence'], extra)) or []]
@@ -189,12 +196,23 @@ def plan(price_rows, templates, pricings, ids, config_all=False):
             if abs((pr.get('price') or 0) - price) > TOL:
                 out['pricing_writes'][pr['id']] = price
                 report(t, label, round(pr.get('price') or 0), round(price), method)
-        if not existing:
-            vals = {'product_template_id': t['id'], 'recurrence_id': ids['recurrence'], 'price': price}
-            if plist:
-                vals['pricelist_id'] = plist
-            out['pricing_creates'].append(vals)
-            report(t, label, '', round(price), method)
+        if existing:
+            return
+        queued = queued_creates.get(key)
+        if queued is not None:
+            # Ya hay un create en cola para esta (plantilla, recurrencia, lista): se actualiza su
+            # precio en vez de encolar un duplicado que Odoo rechazaría.
+            if abs((queued.get('price') or 0) - price) > TOL:
+                prev = round(queued.get('price') or 0)
+                queued['price'] = price
+                report(t, label, prev, round(price), method)
+            return
+        vals = {'product_template_id': t['id'], 'recurrence_id': ids['recurrence'], 'price': price}
+        if plist:
+            vals['pricelist_id'] = plist
+        out['pricing_creates'].append(vals)
+        queued_creates[key] = vals
+        report(t, label, '', round(price), method)
 
     touched = set()
     for row, pub, sub in valid:
@@ -279,6 +297,38 @@ def _one(call, model, domain, label):
     return found[0]
 
 
+def _create_pricings(call, creates):
+    """Crea los precios de alquiler en un lote. Si Odoo rechaza por duplicado (misma variante,
+    recurrencia y lista), reintenta uno a uno y, en el que choca, actualiza el precio del existente
+    en vez de abortar toda la corrida. Robusto ante un precio ya presente que no vino en la
+    consulta previa."""
+    def _es_duplicado(exc):
+        msg = (getattr(exc, "faultString", "") or "").lower()
+        return "variante" in msg or "variant" in msg
+    try:
+        call("product.pricing", "create", creates)
+        return
+    except xmlrpc.client.Fault as exc:
+        if not _es_duplicado(exc):
+            raise
+        print("  AVISO: precio de alquiler duplicado en el lote; se crea uno a uno con recuperación.")
+    for vals in creates:
+        try:
+            call("product.pricing", "create", [vals])
+        except xmlrpc.client.Fault as exc:
+            if not _es_duplicado(exc):
+                raise
+            domain = [("product_template_id", "=", vals["product_template_id"]),
+                      ("recurrence_id", "=", vals["recurrence_id"]),
+                      ("pricelist_id", "=", vals.get("pricelist_id") or False)]
+            found = call("product.pricing", "search", domain, limit=1)
+            if not found:
+                raise
+            call("product.pricing", "write", found, {"price": vals["price"]})
+            print(f"    recuperado: precio existente de la plantilla {vals['product_template_id']} "
+                  f"actualizado a {vals['price']}.")
+
+
 def main():
     path = os.environ.get("BTL_PRICES_CSV") or max(
         glob.glob(os.path.join(os.environ.get("BO_EXPORT_DIR", "bo_exports"), "btl-prices-*.csv")) or [''])
@@ -341,7 +391,7 @@ def main():
     for pricing_id, price in result['pricing_writes'].items():
         call('product.pricing', 'write', [pricing_id], {'price': price})
     if result['pricing_creates']:
-        call('product.pricing', 'create', result['pricing_creates'])
+        _create_pricings(call, result['pricing_creates'])
     print("Aplicado en Odoo.")
 
 

@@ -122,6 +122,18 @@ class Plan(unittest.TestCase):
 
 
 class VariantMatch(unittest.TestCase):
+    def test_same_template_matched_twice_is_not_duplicated(self):
+        # Una misma plantilla cruzada por prenda BO (fila 1) y por SKU (fila 2) antes encolaba el
+        # precio de alquiler dos veces para la misma (plantilla, recurrencia, lista); Odoo rechaza
+        # ese duplicado y abortaba el lote entero. Ahora debe quedar un solo create por combinación.
+        rows = [{'SKU': 'A-M', 'ID prenda BO': 'g1', 'Público general': '119000', 'Suscriptora': '95000'},
+                {'SKU': 'A-M', 'Público general': '119000', 'Suscriptora': '95000'}]
+        out = S.plan(rows, [tmpl(1, 'A-M', 'g1')], [], IDS)
+        keys = [(c['product_template_id'], c['recurrence_id'], c.get('pricelist_id', False))
+                for c in out['pricing_creates']]
+        self.assertEqual(len(keys), len(set(keys)), f'creates duplicados: {keys}')
+        self.assertEqual(sorted(keys), [(1, 14, False), (1, 14, 179)])
+
     def test_variant_wins(self):
         a, b = tmpl(1, 'A-M', 'g1'), tmpl(2, 'A-M', 'g1')
         b['x_studio_id_bo_variante'] = 'v9'
