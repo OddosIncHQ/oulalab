@@ -436,6 +436,26 @@ export class OulalabRentalRoutePlanner extends Component {
         }
     }
 
+    // OWL no admite sentencias `if` en handlers inline del template, por eso el
+    // Enter se maneja en estos métodos en vez de dentro de la expresión t-on-keydown.
+    onStartKeydown(ev) {
+        if (ev.key === "Enter") {
+            this.onGeocodeStart();
+        }
+    }
+
+    onEndKeydown(ev) {
+        if (ev.key === "Enter") {
+            this.onGeocodeEnd();
+        }
+    }
+
+    onMandatoryKeydown(wp, ev) {
+        if (ev.key === "Enter") {
+            this.onGeocodeMandatory(wp);
+        }
+    }
+
     onStartModeChange(ev) {
         this.state.routeConfig.startMode = ev.target.value;
         this.state.routeConfig.startPoint = null;

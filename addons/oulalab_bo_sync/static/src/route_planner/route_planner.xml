@@ -78,7 +78,7 @@
                                     <input type="text" class="form-control" placeholder="Ej: Av. Las Condes 1234, Santiago"
                                            t-att-value="state.routeConfig.startQuery"
                                            t-on-input="(ev) => { this.state.routeConfig.startQuery = ev.target.value; this.state.routeConfig.startPoint = null; }"
-                                           t-on-keydown="(ev) => { if (ev.key === 'Enter') this.onGeocodeStart(); }"/>
+                                           t-on-keydown="(ev) => this.onStartKeydown(ev)"/>
                                     <button class="btn btn-outline-success" t-on-click="onGeocodeStart" title="Buscar dirección">
                                         <i class="fa fa-search"/>
                                     </button>
@@ -115,7 +115,7 @@
                                     <input type="text" class="form-control" placeholder="Ej: Bodega, Av. Industrial 456"
                                            t-att-value="state.routeConfig.endQuery"
                                            t-on-input="(ev) => { this.state.routeConfig.endQuery = ev.target.value; this.state.routeConfig.endPoint = null; }"
-                                           t-on-keydown="(ev) => { if (ev.key === 'Enter') this.onGeocodeEnd(); }"/>
+                                           t-on-keydown="(ev) => this.onEndKeydown(ev)"/>
                                     <button class="btn btn-outline-dark" t-on-click="onGeocodeEnd" title="Buscar dirección">
                                         <i class="fa fa-search"/>
                                     </button>
@@ -162,7 +162,7 @@
                                             <input type="text" class="form-control" placeholder="Dirección obligatoria"
                                                    t-att-value="wp.query"
                                                    t-on-input="(ev) => { wp.query = ev.target.value; wp.has_coords = false; }"
-                                                   t-on-keydown="(ev) => { if (ev.key === 'Enter') this.onGeocodeMandatory(wp); }"/>
+                                                   t-on-keydown="(ev) => this.onMandatoryKeydown(wp, ev)"/>
                                             <button class="btn btn-outline-warning" t-on-click="() => this.onGeocodeMandatory(wp)">
                                                 <i class="fa fa-search"/>
                                             </button>
