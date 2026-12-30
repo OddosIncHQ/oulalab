@@ -24,8 +24,24 @@ def _satisfies_precedence(seq):
     return True
 
 
-def _solve_tsp_roundtrip(hub, stops):
-    """Ordena paradas (ida y vuelta al Hub) con Vecino Más Cercano + 2-opt respetando precedencias."""
+def _pt_eq(a, b):
+    """Dos puntos geográficos son 'el mismo' si coinciden hasta ~1 cm."""
+    if not a or not b:
+        return False
+    return abs(a['lat'] - b['lat']) < 1e-7 and abs(a['lng'] - b['lng']) < 1e-7
+
+
+def _solve_tsp(start, stops, end=None):
+    """
+    Ordena las paradas con Vecino Más Cercano + 2-opt respetando precedencias.
+
+    - start: punto de inicio fijo (dict con lat/lng). Siempre es el primer nodo.
+    - end:   punto de regreso fijo (dict con lat/lng) o None.
+             * None            -> ruta abierta: termina en la última parada óptima.
+             * igual a `start` -> roundtrip (sale y vuelve al inicio).
+             * distinto        -> ruta con destino final fijo distinto del inicio.
+    El inicio y el final NO se reordenan; solo se optimiza el orden de las paradas.
+    """
     if len(stops) <= 1:
         return stops
 
@@ -37,7 +53,7 @@ def _solve_tsp_roundtrip(hub, stops):
     unvisited = list(stops)
     visited_keys = set()
     route = []
-    curr_lat, curr_lng = hub['lat'], hub['lng']
+    curr_lat, curr_lng = start['lat'], start['lng']
 
     while unvisited:
         eligible = [
@@ -56,7 +72,9 @@ def _solve_tsp_roundtrip(hub, stops):
         curr_lat, curr_lng = nxt['lat'], nxt['lng']
 
     def _total_dist(seq):
-        pts = [hub] + seq + [hub]
+        pts = [start] + seq
+        if end is not None:
+            pts = pts + [end]
         return sum(
             _haversine_km(pts[i]['lat'], pts[i]['lng'], pts[i + 1]['lat'], pts[i + 1]['lng'])
             for i in range(len(pts) - 1)
@@ -222,34 +240,156 @@ class SaleOrderRoutePlanner(models.Model):
         return True
 
     @api.model
-    def compute_optimal_rental_route(self, hub, stops):
+    def geocode_address(self, query):
         """
-        Calcula la ruta óptima (ida y vuelta al Hub) considerando tráfico en vivo (mapbox/driving-traffic).
-        Soporta paradas combinadas ('both') o separadas ('pickup' / 'delivery') con restricción de precedencia.
+        Geocodifica una dirección libre con la Mapbox Geocoding API (mismo token
+        que el mapa: web_map.token_map_box). Sesgado a Chile / Región Metropolitana.
+        Retorna {lat, lng, label} o {error}.
         """
-        if not hub or not hub.get('lat') or not hub.get('lng'):
-            return {'error': 'La Oficina Central / Bodega no tiene coordenadas geolocalizadas.'}
+        query = (query or '').strip()
+        if not query:
+            return {'error': 'Escribe una dirección para buscar.'}
+
+        icp = self.env['ir.config_parameter'].sudo()
+        token = icp.get_param('web_map.token_map_box') or ''
+        if not token:
+            return {'error': 'No hay token de Mapbox configurado (web_map.token_map_box).'}
+
+        try:
+            encoded = urllib.parse.quote(query)
+            url = (
+                f"https://api.mapbox.com/geocoding/v5/mapbox.places/{encoded}.json"
+                f"?access_token={token}&country=cl&language=es&limit=1"
+                f"&proximity=-70.6483,-33.4489"  # Santiago, para priorizar la RM
+            )
+            with urllib.request.urlopen(url, timeout=15) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+        except Exception as exc:
+            return {'error': f'No se pudo geocodificar la dirección: {exc}'}
+
+        features = data.get('features') or []
+        if not features:
+            return {'error': f'Sin resultados para "{query}".'}
+
+        feat = features[0]
+        lng, lat = feat['center'][0], feat['center'][1]
+        return {
+            'lat': lat,
+            'lng': lng,
+            'label': feat.get('place_name') or query,
+        }
+
+    @api.model
+    def search_route_contacts(self, term, limit=12):
+        """
+        Busca contactos (res.partner) de la compañía para usarlos como punto de
+        inicio/final o parada obligatoria. Filtra por la compañía activa (o
+        contactos compartidos sin compañía). Retorna nombre, dirección y coords.
+        """
+        term = (term or '').strip()
+        if not term:
+            return []
+        company = self.env.company
+        domain = [
+            '|', ('company_id', '=', company.id), ('company_id', '=', False),
+            '|', '|', '|',
+            ('name', 'ilike', term),
+            ('street', 'ilike', term),
+            ('city', 'ilike', term),
+            ('ref', 'ilike', term),
+        ]
+        partners = self.env['res.partner'].search(domain, limit=limit)
+        out = []
+        for p in partners:
+            addr = ', '.join(filter(None, [p.street, p.street2, p.city]))
+            out.append({
+                'partner_id': p.id,
+                'name': p.name or p.display_name or '',
+                'address': addr or 'Sin dirección registrada',
+                'lat': p.partner_latitude or 0.0,
+                'lng': p.partner_longitude or 0.0,
+                'has_coords': bool(p.partner_latitude and p.partner_longitude),
+            })
+        return out
+
+    @api.model
+    def get_partner_point(self, partner_id):
+        """
+        Devuelve el punto {lat,lng,name,address} de un contacto, geolocalizándolo
+        al vuelo si todavía no tiene coordenadas. Retorna {error} si no se logra.
+        """
+        partner = self.env['res.partner'].browse(int(partner_id)).exists()
+        if not partner:
+            return {'error': 'Contacto no encontrado.'}
+        if not (partner.partner_latitude and partner.partner_longitude) and hasattr(partner, 'geo_localize'):
+            try:
+                partner.geo_localize()
+            except Exception:
+                pass
+        if not (partner.partner_latitude and partner.partner_longitude):
+            return {'error': f'{partner.name} no se pudo geolocalizar (revisa su dirección).'}
+        addr = ', '.join(filter(None, [partner.street, partner.street2, partner.city]))
+        return {
+            'partner_id': partner.id,
+            'name': partner.name or partner.display_name or '',
+            'address': addr or '',
+            'lat': partner.partner_latitude,
+            'lng': partner.partner_longitude,
+        }
+
+    @api.model
+    def compute_optimal_rental_route(self, start, end, stops):
+        """
+        Calcula la ruta óptima con tráfico en vivo (mapbox/driving-traffic) soportando
+        inicio y final independientes:
+
+          - start: punto de inicio fijo (dict lat/lng/name). Obligatorio.
+          - end:   punto de regreso fijo (dict lat/lng/name) o None/False.
+                   * None/False       -> ruta abierta (termina en la última parada óptima).
+                   * igual a `start`  -> roundtrip (sale y vuelve al inicio).
+                   * distinto         -> destino final fijo distinto del inicio.
+          - stops: paradas a visitar (clientas + puntos obligatorios de tránsito);
+                   todas son de inclusión obligatoria. Admite precedencia Retiro/Entrega.
+        """
+        if not start or not start.get('lat') or not start.get('lng'):
+            return {'error': 'El punto de inicio no tiene coordenadas válidas.'}
         if not stops:
             return {'error': 'Selecciona al menos una parada con coordenadas válidas.'}
+
+        # Normaliza el final: None/False/{} -> ruta abierta.
+        if not end or not end.get('lat') or not end.get('lng'):
+            end = None
+
+        roundtrip = end is not None and _pt_eq(start, end)
+        open_route = end is None
+        fixed_end = end is not None and not roundtrip  # destino final distinto del inicio
 
         icp = self.env['ir.config_parameter'].sudo()
         token = icp.get_param('web_map.token_map_box') or ''
 
         has_precedence = any(s.get('must_precede_key') for s in stops)
-        ordered_stops = _solve_tsp_roundtrip(hub, stops)
+        ordered_stops = _solve_tsp(start, stops, end if not roundtrip else start)
         geometry = None
         distance_km = 0.0
         duration_min = 0.0
         engine = 'local'
 
-        # 1. Mapbox Optimization API con tráfico (solo si <= 11 paradas y sin restricciones de precedencia)
-        if token and len(stops) <= 11 and not has_precedence:
-            all_pts = [hub] + stops
-            coord_str = ';'.join(f"{p['lng']},{p['lat']}" for p in all_pts)
+        # 1. Mapbox Optimization API con tráfico (ordena las paradas).
+        #    Límite de la API: máx. 12 coordenadas totales y sin precedencias.
+        #    La Optimization API NO admite final libre: roundtrip=false exige destino
+        #    fijo (destination=last). Por eso la ruta abierta se resuelve con el TSP
+        #    local y se dibuja con Directions (abajo), sin reordenamiento Mapbox.
+        opt_pts = [start] + stops + ([end] if fixed_end else [])
+        if token and len(opt_pts) <= 12 and not has_precedence and not open_route:
+            coord_str = ';'.join(f"{p['lng']},{p['lat']}" for p in opt_pts)
+            if fixed_end:
+                opt_params = "source=first&destination=last&roundtrip=false"
+            else:  # roundtrip
+                opt_params = "source=first&roundtrip=true"
             for profile in ('driving-traffic', 'driving'):
                 url = (
                     f"https://api.mapbox.com/optimized-trips/v1/mapbox/{profile}/{coord_str}"
-                    f"?source=first&roundtrip=true&geometries=geojson&overview=full&access_token={token}"
+                    f"?{opt_params}&geometries=geojson&overview=full&access_token={token}"
                 )
                 try:
                     with urllib.request.urlopen(url, timeout=15) as resp:
@@ -259,10 +399,12 @@ class SaleOrderRoutePlanner(models.Model):
                         geometry = trip.get('geometry')
                         distance_km = round((trip.get('distance') or 0.0) / 1000.0, 1)
                         duration_min = round((trip.get('duration') or 0.0) / 60.0)
+                        # Reordena solo las paradas (índices 1..len(stops) en opt_pts).
                         waypoints = data.get('waypoints', [])
                         indexed = [
-                            (wp.get('waypoint_index', orig_idx), stops[orig_idx - 1])
-                            for orig_idx, wp in enumerate(waypoints) if orig_idx > 0
+                            (waypoints[i].get('waypoint_index', i), stops[i - 1])
+                            for i in range(1, len(stops) + 1)
+                            if i < len(waypoints)
                         ]
                         indexed.sort(key=lambda x: x[0])
                         ordered_stops = [item[1] for item in indexed]
@@ -271,10 +413,14 @@ class SaleOrderRoutePlanner(models.Model):
                 except Exception:
                     continue
 
-        # 2. Mapbox Directions API con tráfico (para 12-23 paradas o cuando hay precedencia Retiro/Entrega)
-        if not geometry and token and len(ordered_stops) <= 23:
-            all_pts = [hub] + ordered_stops + [hub]
-            coord_str = ';'.join(f"{p['lng']},{p['lat']}" for p in all_pts)
+        # 2. Mapbox Directions API con tráfico (12-25 coords o cuando hay precedencia).
+        dir_pts = [start] + ordered_stops
+        if roundtrip:
+            dir_pts = dir_pts + [start]
+        elif fixed_end:
+            dir_pts = dir_pts + [end]
+        if not geometry and token and len(dir_pts) <= 25:
+            coord_str = ';'.join(f"{p['lng']},{p['lat']}" for p in dir_pts)
             for profile in ('driving-traffic', 'driving'):
                 url = (
                     f"https://api.mapbox.com/directions/v5/mapbox/{profile}/{coord_str}"
@@ -294,7 +440,11 @@ class SaleOrderRoutePlanner(models.Model):
                     continue
 
         if not geometry:
-            pts = [hub] + ordered_stops + [hub]
+            pts = [start] + ordered_stops
+            if roundtrip:
+                pts = pts + [start]
+            elif fixed_end:
+                pts = pts + [end]
             geometry = {
                 'type': 'LineString',
                 'coordinates': [[p['lng'], p['lat']] for p in pts],
@@ -308,14 +458,29 @@ class SaleOrderRoutePlanner(models.Model):
             )
             duration_min = round(distance_km * 2.5)
 
-        origin_str = f"{hub['lat']},{hub['lng']}"
-        waypoints_str = '|'.join(f"{s['lat']},{s['lng']}" for s in ordered_stops)
+        # URL de Google Maps: origen = inicio; destino según el modo.
+        origin_str = f"{start['lat']},{start['lng']}"
+        if roundtrip:
+            dest_str = origin_str
+            gmaps_waypoints = ordered_stops
+        elif fixed_end:
+            dest_str = f"{end['lat']},{end['lng']}"
+            gmaps_waypoints = ordered_stops
+        else:  # ruta abierta: la última parada es el destino
+            if ordered_stops:
+                last = ordered_stops[-1]
+                dest_str = f"{last['lat']},{last['lng']}"
+                gmaps_waypoints = ordered_stops[:-1]
+            else:
+                dest_str = origin_str
+                gmaps_waypoints = []
+        waypoints_str = '|'.join(f"{s['lat']},{s['lng']}" for s in gmaps_waypoints)
         gmaps_url = (
             "https://www.google.com/maps/dir/?api=1"
             f"&origin={urllib.parse.quote(origin_str)}"
-            f"&destination={urllib.parse.quote(origin_str)}"
-            f"&waypoints={urllib.parse.quote(waypoints_str)}"
-            "&travelmode=driving"
+            f"&destination={urllib.parse.quote(dest_str)}"
+            + (f"&waypoints={urllib.parse.quote(waypoints_str)}" if waypoints_str else "")
+            + "&travelmode=driving"
         )
 
         return {
@@ -324,5 +489,6 @@ class SaleOrderRoutePlanner(models.Model):
             'distance_km': distance_km,
             'duration_min': duration_min,
             'engine': engine,
+            'route_mode': 'roundtrip' if roundtrip else ('open' if open_route else 'fixed_end'),
             'google_maps_url': gmaps_url,
         }
