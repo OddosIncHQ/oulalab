@@ -25,3 +25,4 @@ from . import oulalab_bo_cycle_fields
 from . import bo_plan_grid
 from . import mp_preapproval
 from . import product_qr_field
+from . import product_bo_drift
