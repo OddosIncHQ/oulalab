@@ -490,18 +490,25 @@ class SaleOrder(models.Model):
                 'country_id': chile.id if chile else False,
             })
 
-        plan_map = self.env['oulalab.bo.plan.map'].with_context(active_test=False).search(
-            [('bo_plan_code', '=ilike', plan_code)], limit=1
-        ) if plan_code else self.env['oulalab.bo.plan.map'].browse()
-
-        product = plan_map.product_id if plan_map else self.env['product.product'].search(
-            [('recurring_invoice', '=', True)], limit=1
-        )
+        PlanMap = self.env['oulalab.bo.plan.map']
+        company_id = PlanMap._oulalab_company_id()
+        # Plan por nombre sin espacios repetidos ("Premium  Summer" = "Premium Summer"). Sin
+        # plan mapeado no se adivina el producto: un contrato existente conserva su línea y
+        # uno nuevo no se crea (antes se tomaba el primer producto recurrente y se reemplazaba
+        # la línea del contrato con él).
+        plan_map, plan_motivo = PlanMap._find_bo_plan(name=plan_code) if plan_code else (PlanMap.browse(), '')
+        product = plan_map.product_id if plan_map else self.env['product.product']
+        if product and product.company_id.id != company_id:
+            plan_motivo = (f"el producto {product.display_name} del plan no es de la compañía "
+                           f"{company_id}")
+            product = self.env['product.product']
+        plan_aviso = ''
         if not product:
-            return 'error', self.browse(), (
-                f"No hay producto recurrente configurado para el plan '{plan_code}'. "
-                "Importe primero plans-*.csv."
-            )
+            plan_aviso = (f"Plan BO '{plan_code}' sin producto de la compañía {company_id} en "
+                          f"OulaLab BO Sync > Planes y Productos"
+                          f"{': ' + plan_motivo if plan_motivo else ''}")
+            if not existing:
+                return 'error', self.browse(), f"{plan_aviso}. Importe o corrija plans-*.csv."
 
         # Proteger contrato activo contra ciclos históricos de 30 días más antiguos
         if existing and next_dt and 'next_invoice_date' in existing._fields and existing.next_invoice_date:
@@ -640,6 +647,8 @@ class SaleOrder(models.Model):
                     f"'{existing.subscription_state}' en Odoo: el sync no cambia su estado")
 
             inv_tag = 'Factura OK' if has_invoice else 'Sin factura previa'
+            if plan_aviso:
+                plan_changed_msg += f" | {plan_aviso}: se conserva la línea del contrato"
             return 'updated', existing, (
                 f"Contrato {existing.name} consolidado [{inv_tag}] ({client_name} | Plan: {plan_code} | Estado: {status_raw}{plan_changed_msg})"
             )
@@ -653,6 +662,7 @@ class SaleOrder(models.Model):
 
         create_vals = {
             'partner_id': partner.id,
+            'company_id': company_id,
             'is_subscription': True,
             'order_line': [(0, 0, line_vals)],
             **vals,
@@ -1127,9 +1137,7 @@ class SaleOrder(models.Model):
             return False, self.browse()
         # El plan debe existir en el mapeo (excluye 'acidlabs-check-payments',
         # glosas de conjuntos BTL y cualquier texto que no sea un plan real).
-        plan_map = self.env['oulalab.bo.plan.map'].with_context(active_test=False).search(
-            [('bo_plan_code', '=ilike', plan_code)], limit=1
-        )
+        plan_map, _motivo = self.env['oulalab.bo.plan.map']._find_bo_plan(name=plan_code)
         if not plan_map:
             return False, self.browse()
         # Descartar cuentas con pinta de prueba/interna (Cano, Acidlabs, demos, etc.).

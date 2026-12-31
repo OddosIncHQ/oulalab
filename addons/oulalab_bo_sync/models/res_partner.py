@@ -4,6 +4,11 @@ import re
 import unicodedata
 from odoo import api, fields, models
 
+from .bo_sync_rules import (
+    BO_SKIP_INTERNAL, BO_SKIP_OTHER_BO_ACCOUNT, bo_customer_exclusion, bo_name_key,
+    bo_pick_link_partner,
+)
+
 
 DUMMY_PHONES = {'00000000', '56900000000', '900000000'}
 
@@ -310,6 +315,99 @@ class ResPartner(models.Model):
         return 'created', partner, f"Marca creada ({name})"
 
     @api.model
+    def _bo_link_candidates(self, full_name, phone_raw):
+        """Contactos parecidos a un cliente BO (mismo nombre o mismo teléfono), como dicts
+        para bo_pick_link_partner. Solo personas; empresas y usuarios internos van
+        marcados como protegidos y nunca se vinculan."""
+        found = self.browse()
+        name = (full_name or '').strip()
+        if name:
+            found |= self.search([('type', '=', 'contact'), ('name', '=ilike', name)], limit=10)
+        if is_valid_phone(phone_raw):
+            digits = re.sub(r'\D', '', str(phone_raw))[-8:]
+            found |= self.search([('type', '=', 'contact'), ('phone', 'ilike', digits)], limit=10)
+        similar = self._find_bo_partner(phone=phone_raw, name=full_name)
+        found |= similar
+        return [{
+            'id': cand.id,
+            'name': cand.name or '',
+            'phone_digits': re.sub(r'\D', '', cand.phone or ''),
+            'protected': cand.id == 1 or cand._is_bo_protected_partner(),
+            'internal': cand._is_bo_team_partner(),
+        } for cand in found]
+
+    def _is_bo_team_partner(self):
+        """True si el contacto es de la compañía (id 1) o de alguien del equipo: tiene un usuario
+        interno, aunque esté archivado, o su email es de un dominio interno. Una cuenta BO que
+        calza con este contacto es una cuenta interna, no una clienta."""
+        self.ensure_one()
+        if self.id == 1:
+            return True
+        if self.is_company:
+            return False
+        users = self.with_context(active_test=False).user_ids
+        if any(not user.share for user in users):
+            return True
+        return bo_customer_exclusion(self.email or '').startswith(BO_SKIP_INTERNAL)
+
+    def _bo_link_existing_partner(self, full_name, phone_raw, bo_client_id, email=''):
+        """Vincula un cliente BO con email nuevo a la persona que ya existe en Odoo, en vez de
+        crear un duplicado. Devuelve (resultado, nota):
+          * resultado: ('link', contacto, motivo) para vincular; la tupla final de upsert
+            ('skipped', contacto, mensaje) si es un usuario interno, si la persona ya está ligada
+            a OTRA cuenta BO o si hay parecidos sin uno único; None si no hay parecidos (crear).
+          * nota: texto de revisión cuando se vincula, para dejar la línea en revisión.
+        El vínculo mismo lo hace upsert_from_bo_customer al escribir el ID y el email de BO.
+        """
+        candidates = self._bo_link_candidates(full_name, phone_raw)
+        if not candidates:
+            return None, ''
+        phone_digits = re.sub(r'\D', '', phone_raw or '') if is_valid_phone(phone_raw) else ''
+        pick_id, motivo = bo_pick_link_partner(full_name, phone_digits, candidates)
+        if not pick_id:
+            # La misma persona es un usuario interno (p. ej. una cuenta BO personal de alguien
+            # del equipo): cuenta interna, no se crea ni se vincula.
+            internos = [dict(c, protected=False) for c in candidates if c.get('internal')]
+            internal_id, _m = bo_pick_link_partner(full_name, phone_digits, internos)
+            # Varios contactos con el mismo nombre, todos del equipo (p. ej. dos fichas de la
+            # misma persona interna): también es cuenta interna.
+            same_name = [c for c in candidates if bo_name_key(c['name']) == bo_name_key(full_name)]
+            if not internal_id and same_name and all(c.get('internal') for c in same_name):
+                internal_id = same_name[0]['id']
+            if internal_id:
+                internal = self.browse(internal_id)
+                return ('skipped', internal, (
+                    f"Cuenta interna: {internal.display_name} (id {internal.id}) es del equipo; "
+                    "no se crea un contacto aparte."
+                )), ''
+            # Hay parecidos (incluso una empresa) pero ninguno único y vinculable: no se crea
+            # un contacto nuevo; queda como alerta para vincular o crear a mano.
+            names = ', '.join(f"{c['name']} (id {c['id']})" for c in candidates)
+            return ('skipped', self.browse(), (
+                f"{BO_REVIEW_HINT} posible duplicado de {names}: {motivo}. No se crea un contacto "
+                "nuevo; vincular a mano si corresponde."
+            )), ''
+        partner = self.browse(pick_id)
+        if partner._is_bo_team_partner():
+            return ('skipped', partner, (
+                f"Cuenta interna: {partner.display_name} (id {partner.id}) es del equipo; "
+                "no se crea ni se vincula un contacto."
+            )), ''
+        # La persona ya tiene otra cuenta BO (otro ID u otro email de BO): no se pisa ni se
+        # duplica. Queda como alerta, porque puede ser una clienta con dos cuentas en BO.
+        current_bo_id = (getattr(partner, 'x_bo_client_id', '') or '').strip()
+        current_bo_email = (getattr(partner, 'x_studio_bo_client_email', '')
+                            or getattr(partner, 'x_bo_client_email', '') or '').strip().lower()
+        other_id = bool(bo_client_id and current_bo_id and current_bo_id != bo_client_id)
+        other_email = bool(email and current_bo_email and current_bo_email != email.strip().lower())
+        if other_id or other_email:
+            otra = current_bo_id if other_id else current_bo_email
+            return ('skipped', partner, (
+                f"{BO_REVIEW_HINT} {BO_SKIP_OTHER_BO_ACCOUNT}: {partner.display_name} (id {partner.id}) "
+                f"ya está ligada a otra cuenta BO ({otra}); no se crea un duplicado ni se pisa."
+            )), ''
+        return ('link', partner, motivo), ''
+
     def upsert_from_bo_customer(self, row, dry_run=False, is_lead_source=False):
         bo_client_id = (row.get('ID') or row.get('Id') or row.get('BO Client ID') or '').strip()
         first_name = (row.get('Nombre') or '').strip()
@@ -327,6 +425,12 @@ class ResPartner(models.Model):
 
         if email.endswith(BO_PURGED_EMAIL_DOMAIN):
             return 'skipped', self.browse(), f'Cuenta BO purgada ({email}): no se crea ni se actualiza el contacto.'
+
+        # Cuentas del equipo, de proveedores y buzones de rol: nunca son clientas, no se crea
+        # ni se actualiza ningún contacto (antes quedaban como contactos aparte en revisión).
+        exclusion = bo_customer_exclusion(email)
+        if exclusion:
+            return 'skipped', self.browse(), f"{exclusion}; no se crea ni se actualiza el contacto."
 
         # Si Nombre contiene nombre y apellido juntos (ej. desde Leads) y Apellido viene vacío, separar
         if first_name and not last_name and ' ' in first_name and not first_name.lower().startswith('lead '):
@@ -357,24 +461,38 @@ class ResPartner(models.Model):
         # uno parecido, la línea queda en revisión.
         partner, protected = self._find_bo_customer_partner(email=email, bo_client_id=bo_client_id)
         review_notes = []
+        linked_partner = False
         if not partner and not email:
             legacy = self._find_bo_partner(phone=phone_raw, name=full_name)
             if legacy and not legacy._is_bo_protected_partner():
                 partner = legacy
         if not partner:
             if protected:
-                kind = 'una empresa' if protected.is_company else 'un usuario interno'
-                review_notes.append(
-                    f"el email coincide con {protected.display_name} (id {protected.id}), que es {kind}; "
-                    "se crea un contacto aparte"
-                )
-            elif email:
-                similar = self._find_bo_partner(phone=phone_raw, name=full_name)
-                if similar:
-                    review_notes.append(
-                        f"posible duplicado de {similar.display_name} (id {similar.id}): "
-                        "coincide el nombre o el teléfono, pero no el email"
+                # El email es de una empresa, de un usuario interno o de la compañía (id 1): no
+                # se crea un contacto aparte. Un usuario interno es cuenta del equipo (Omitido);
+                # una empresa queda como alerta por si es una clienta con correo corporativo.
+                if protected.is_company and protected.id != 1:
+                    return 'skipped', protected, (
+                        f"El email {email} es de la empresa {protected.display_name} (id {protected.id}); "
+                        "no se crea un contacto aparte. Revisar si es una clienta con correo corporativo."
                     )
+                return 'skipped', protected, (
+                    f"Cuenta interna ({email}): el email es de "
+                    f"{protected.display_name} (id {protected.id}); no se crea un contacto aparte."
+                )
+            if email:
+                linked, _note = self._bo_link_existing_partner(full_name, phone_raw, bo_client_id, email)
+                if linked is not None and linked[0] == 'link':
+                    # Misma persona con otro email: se vincula (ID y email de BO en sus campos
+                    # x_bo_*; el email principal puesto a mano no se pisa). Queda en revisión.
+                    partner = linked[1]
+                    linked_partner = True
+                    review_notes.append(
+                        f"vinculado al contacto existente {partner.display_name} (id {partner.id}) "
+                        f"por {linked[2]}, en vez de crear un duplicado"
+                    )
+                elif linked is not None:
+                    return linked
 
         vals = {
             'is_oulalab_member': True,
@@ -416,7 +534,13 @@ class ResPartner(models.Model):
             previous_bo_email = ''
             if 'x_studio_bo_client_email' in partner._fields:
                 previous_bo_email = (partner.x_studio_bo_client_email or '').strip().lower()
-            if email and (not current_email or current_email == previous_bo_email):
+            if linked_partner:
+                # Vínculo por nombre/teléfono: la cuenta BO es otra (otro email). Se guardan el
+                # ID y el email de BO en los campos x_bo_*, sin tocar el email ni la dirección.
+                for key in ('street', 'city', 'state_id'):
+                    if partner[key]:
+                        vals.pop(key, None)
+            elif email and (not current_email or current_email == previous_bo_email):
                 vals['email'] = email
             # Si el contacto tenía nombre genérico o igual al correo y ahora tenemos nombre/apellido real, actualizarlo
             if full_name and not full_name.lower().startswith('lead ') and '@' not in full_name:
@@ -429,7 +553,10 @@ class ResPartner(models.Model):
             filtered_vals = self._filter_existing_fields(vals)
             if not dry_run:
                 partner.write(filtered_vals)
-            return 'updated', partner, f"Cliente actualizado ({email or full_name})"
+            msg = f"Cliente actualizado ({email or full_name})"
+            if review_notes:
+                msg += f" | {BO_REVIEW_HINT} " + '; '.join(review_notes)
+            return 'updated', partner, msg
 
         create_vals = {
             'name': full_name,

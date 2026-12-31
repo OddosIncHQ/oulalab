@@ -869,3 +869,171 @@ def is_btl_sku(sku):
         return True
     primero = (sku or '').upper().strip().split('-', 1)[0]
     return bool(_SKU_TEMPORADA_RE.match(primero)) and primero.endswith('SHN')
+
+
+# ---------------------------------------------------------------------------
+# Planes BO -> oulalab.bo.plan.map (dic-2026)
+# ---------------------------------------------------------------------------
+# La compañía de OulaLab Chile SpA en Odoo. Todo lo que el sync lee o crea para los planes
+# (productos del plan, contratos) se fija a esta compañía; se puede cambiar con el parámetro
+# del sistema ``oulalab_bo_sync.company_id``.
+OULALAB_COMPANY_ID = 2
+COMPANY_PARAM = 'oulalab_bo_sync.company_id'
+
+
+def plan_name_key(name):
+    """Clave para comparar nombres de plan BO: sin mayúsculas ni espacios repetidos.
+
+    BO puede guardar el nombre con espacios dobles o al borde ("Premium  Summer"); para el
+    sync es el mismo plan que "Premium Summer".
+    """
+    return ' '.join(str(name or '').split()).casefold()
+
+
+def plan_pick(plans, uuid=None, name=None):
+    """Elige el plan que corresponde a una fila BO.
+
+    ``plans`` es una lista de ``(id, bo_plan_uuid, bo_plan_code)``. Devuelve ``(id, motivo)``:
+
+    * Primero manda el UUID.
+    * Si no hay plan con ese UUID, el nombre normalizado, pero solo si un único plan lo tiene
+      y ese plan no tiene otro UUID: con dos planes BO del mismo nombre (BO tiene dos "Premium")
+      no se adivina ni se pisa el UUID de uno con el del otro.
+    * ``id`` es ``None`` si no hay plan; ``motivo`` dice por qué (``''`` si simplemente no existe).
+    """
+    uuid = (uuid or '').strip().lower()
+    if uuid:
+        for pid, puuid, _name in plans:
+            if (puuid or '').strip().lower() == uuid:
+                return pid, ''
+    key = plan_name_key(name)
+    if not key:
+        return None, ''
+    hits = [(pid, (puuid or '').strip().lower()) for pid, puuid, pname in plans
+            if plan_name_key(pname) == key]
+    if len(hits) > 1:
+        return None, f"hay {len(hits)} planes en Odoo con el nombre '{key}'"
+    if not hits:
+        return None, ''
+    pid, puuid = hits[0]
+    if uuid and puuid and puuid != uuid:
+        return None, (f"el plan de Odoo con el nombre '{key}' tiene otro UUID ({puuid}); "
+                      f"BO tiene más de un plan con ese nombre")
+    return pid, ''
+
+
+def company_id_from_param(raw):
+    """Compañía del sync desde el parámetro del sistema; 2 si falta o no es un número."""
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return OULALAB_COMPANY_ID
+    return value if value > 0 else OULALAB_COMPANY_ID
+
+
+# --------------------------------------------------------------- Lotes de revisión BO
+# Omisiones esperadas (historia, ruido de BO, cuentas internas): en el lote quedan como
+# "Omitido" y no como alerta. Una omisión que no calce con estos textos sigue como alerta.
+BO_SKIP_INTERNAL = 'Cuenta interna'
+BO_SKIP_ALIAS = 'Alias genérico'
+# Segunda cuenta BO de una persona que ya existe: alerta (puede ser una clienta real).
+BO_SKIP_OTHER_BO_ACCOUNT = 'Otra cuenta BO de la misma persona'
+BO_SKIP_CLOSED_CONTRACT = 'ya cancelado en Odoo'
+BO_SAFE_SKIP_MARKERS = (
+    'Ciclo histórico omitido',
+    'Ciclo futuro pre-creado omitido',
+    'Suscripción cancelada de vigencia corta omitida',
+    'Suscripción sin pago ni arriendo en Odoo omitida',
+    'Suscripción de prueba/sospechosa omitida',
+    'Suscripción de prueba omitida',
+    'no prueba la baja; el estado real es el del preapproval',
+    'Cuenta BO purgada',
+    BO_SKIP_CLOSED_CONTRACT,
+    BO_SKIP_INTERNAL,
+    BO_SKIP_ALIAS,
+)
+
+
+def bo_safe_skip(message):
+    """True si una omisión del sync es esperada y va como "Omitido", sin alerta."""
+    text = message or ''
+    return any(marker in text for marker in BO_SAFE_SKIP_MARKERS)
+
+
+# Cuentas del equipo, proveedores y agencias: nunca son clientas.
+BO_INTERNAL_EMAIL_DOMAINS = ('oulalab.com', 'oddosinc.com', 'acidlabs.com', 'acid-labs.com',
+                             'aidadigital.cl')
+# Buzones de rol (no de una persona): regla genérica por la parte local del email.
+BO_ROLE_ALIASES = frozenset({
+    'admin', 'administrador', 'administracion', 'hello', 'hola', 'info', 'contacto', 'contact',
+    'ventas', 'sales', 'contabilidad', 'finanzas', 'facturacion', 'billing', 'soporte',
+    'support', 'ayuda', 'help', 'noreply', 'no-reply', 'no_reply', 'rrhh', 'marketing',
+    'prensa', 'pagos', 'cobranza', 'test', 'tests', 'prueba', 'pruebas', 'demo', 'dev',
+})
+
+
+def bo_email_parts(email):
+    """(parte local sin +etiqueta, dominio) en minúsculas; ('', '') si no es un email."""
+    text = (email or '').strip().lower()
+    if text.count('@') != 1:
+        return '', ''
+    local, domain = text.split('@')
+    return local.split('+', 1)[0], domain
+
+
+def bo_customer_exclusion(email):
+    """Motivo para no crear ni actualizar un cliente BO, o '' si es una persona normal."""
+    local, domain = bo_email_parts(email)
+    if not domain:
+        return ''
+    if any(domain == d or domain.endswith('.' + d) for d in BO_INTERNAL_EMAIL_DOMAINS):
+        return f"{BO_SKIP_INTERNAL} ({email}): el dominio {domain} es del equipo o de un proveedor"
+    if local in BO_ROLE_ALIASES:
+        return f"{BO_SKIP_ALIAS} ({email}): es un buzón de rol, no una persona"
+    return ''
+
+
+def bo_name_key(name):
+    """Nombre comparable: minúsculas, sin tildes, sin puntuación ni espacios repetidos."""
+    import unicodedata
+    text = unicodedata.normalize('NFKD', name or '').encode('ascii', 'ignore').decode()
+    return ' '.join(re.sub(r'[^a-z0-9 ]', ' ', text.lower()).split())
+
+
+def bo_pick_link_partner(full_name, phone_digits, candidates):
+    """Contacto existente al que vincular un cliente BO con otro email, o ninguno.
+
+    ``candidates``: dicts con ``id``, ``name``, ``phone_digits`` (solo dígitos) y ``protected``
+    (empresa, usuario interno o la compañía). ``phone_digits`` del cliente BO ya debe venir
+    validado (vacío si es un teléfono genérico). Se vincula solo con una coincidencia única:
+      1. mismo teléfono (8 últimos dígitos) y mismo nombre o mismo nombre y apellido iniciales;
+      2. si no hay teléfono, el mismo nombre completo (al menos nombre y apellido).
+    Devuelve (id, motivo) o (None, motivo).
+    """
+    usable = [c for c in candidates if not c.get('protected')]
+    key = bo_name_key(full_name)
+    tokens = key.split()
+    if len(tokens) < 2:
+        return None, 'el nombre de BO no tiene nombre y apellido'
+    same_name = [c for c in usable if bo_name_key(c['name']) == key]
+    if phone_digits:
+        tail = phone_digits[-8:]
+        by_phone = [c for c in usable if (c.get('phone_digits') or '')[-8:] == tail]
+        by_phone = [c for c in by_phone if bo_name_key(c['name']).split()[:2] == tokens[:2]
+                    or c in same_name]
+        if len(by_phone) == 1:
+            return by_phone[0]['id'], 'mismo teléfono y nombre'
+        if len(by_phone) > 1:
+            return None, f'{len(by_phone)} contactos con el mismo teléfono y nombre'
+    if len(same_name) == 1:
+        return same_name[0]['id'], 'mismo nombre y apellido'
+    if len(same_name) > 1:
+        return None, f'{len(same_name)} contactos con el mismo nombre'
+    return None, 'ningún contacto con el mismo nombre completo'
+
+
+def bo_subscription_closed(order_state, subscription_state, bo_status):
+    """True si BO informa una baja de un contrato que en Odoo ya está cancelado o terminado."""
+    if (bo_status or '').strip().lower() not in SUBSCRIPTION_ENDED_STATES:
+        return False
+    return order_state == 'cancel' or subscription_state == '6_churn'
