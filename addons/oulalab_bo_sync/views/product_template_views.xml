@@ -5,6 +5,27 @@
         <field name="model">product.template</field>
         <field name="inherit_id" ref="product.product_template_only_form_view"/>
         <field name="arch" type="xml">
+            <xpath expr="//sheet" position="before">
+                <div class="alert alert-warning d-flex align-items-center justify-content-between mb-0"
+                     role="alert"
+                     invisible="not x_bo_drift_pending">
+                    <div>
+                        <strong>Diferencias detectadas en BackOffice:</strong>
+                        Odoo conservó tus datos actuales y registró los valores entrantes en la pestaña
+                        <em>Sync BO y Diferencias</em>.
+                    </div>
+                    <div class="d-flex gap-2">
+                        <button name="action_apply_bo_drift"
+                                string="Aplicar cambios del BO"
+                                type="object"
+                                class="btn btn-primary btn-sm"/>
+                        <button name="action_dismiss_bo_drift"
+                                string="Mantener datos de Odoo"
+                                type="object"
+                                class="btn btn-secondary btn-sm"/>
+                    </div>
+                </div>
+            </xpath>
             <xpath expr="//notebook" position="inside">
                 <page string="Imágenes BO" name="oulalab_bo_images_page">
                     <group>
@@ -33,7 +54,79 @@
                         <field name="x_bo_gallery_html" nolabel="1" colspan="2"/>
                     </group>
                 </page>
+                <page string="Sync BO y Diferencias" name="oulalab_bo_drift_page" invisible="not rent_ok">
+                    <group>
+                        <group string="Enlace Oficial Módulo (Inmutable) y Snapshot BO">
+                            <field name="bo_garment_id"/>
+                            <field name="bo_variant_id"/>
+                            <field name="x_bo_last_sync_at" readonly="1"/>
+                            <field name="x_bo_last_garment_uuid" readonly="1"/>
+                            <field name="x_bo_last_variant_uuid" readonly="1"/>
+                            <field name="x_bo_last_sku" readonly="1"/>
+                            <field name="x_bo_last_season" readonly="1"/>
+                            <field name="x_bo_last_stock_total" readonly="1"/>
+                            <field name="x_bo_last_stock_available" readonly="1"/>
+                            <field name="x_bo_last_operational_status" readonly="1"/>
+                        </group>
+                        <group string="Clasificación Sugerida por BO (Sin Pisar Odoo)">
+                            <field name="x_bo_drift_pending" readonly="1"/>
+                            <field name="x_bo_last_categ_id" readonly="1"/>
+                            <field name="x_bo_last_category_uuid" readonly="1"/>
+                            <field name="x_bo_last_category_names" readonly="1"/>
+                            <field name="x_bo_last_brand_name" readonly="1"/>
+                            <field name="x_bo_last_brand_uuid" readonly="1"/>
+                            <button name="action_autofill_missing_from_bo_and_siblings"
+                                    string="Autocompletar Vacíos 1:1 (SKU y Hermanos, sin tocar QR)"
+                                    type="object"
+                                    class="btn-secondary"/>
+                        </group>
+                    </group>
+                    <group string="Detalle de Diferencias Detectadas (BO vs Odoo)">
+                        <field name="x_bo_drift_summary" nolabel="1" colspan="2" readonly="1"/>
+                    </group>
+                </page>
             </xpath>
         </field>
+    </record>
+
+    <record id="view_product_template_search_inherit_oulalab_bo_drift" model="ir.ui.view">
+        <field name="name">product.template.search.inherit.oulalab.bo.drift</field>
+        <field name="model">product.template</field>
+        <field name="inherit_id" ref="product.product_template_search_view"/>
+        <field name="arch" type="xml">
+            <xpath expr="//search" position="inside">
+                <separator/>
+                <filter string="Diferencias BO Pendientes"
+                        name="bo_drift_pending"
+                        domain="[('x_bo_drift_pending', '=', True)]"/>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="action_server_bo_apply_drift" model="ir.actions.server">
+        <field name="name">BO Sync: Aplicar cambios sugeridos por BO</field>
+        <field name="model_id" ref="product.model_product_template"/>
+        <field name="binding_model_id" ref="product.model_product_template"/>
+        <field name="binding_view_types">list,form</field>
+        <field name="state">code</field>
+        <field name="code">records.action_apply_bo_drift()</field>
+    </record>
+
+    <record id="action_server_bo_dismiss_drift" model="ir.actions.server">
+        <field name="name">BO Sync: Mantener datos de Odoo (descartar diferencia BO)</field>
+        <field name="model_id" ref="product.model_product_template"/>
+        <field name="binding_model_id" ref="product.model_product_template"/>
+        <field name="binding_view_types">list,form</field>
+        <field name="state">code</field>
+        <field name="code">records.action_dismiss_bo_drift()</field>
+    </record>
+
+    <record id="action_server_bo_autofill_1to1" model="ir.actions.server">
+        <field name="name">BO Sync: Autocompletar vacíos 1:1 (SKU y Hermanos, sin tocar QR)</field>
+        <field name="model_id" ref="product.model_product_template"/>
+        <field name="binding_model_id" ref="product.model_product_template"/>
+        <field name="binding_view_types">list,form</field>
+        <field name="state">code</field>
+        <field name="code">records.action_autofill_missing_from_bo_and_siblings()</field>
     </record>
 </odoo>
