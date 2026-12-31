@@ -7,7 +7,7 @@
                 <div class="d-flex align-items-center gap-2">
                     <h4 class="mb-0 fw-bold" style="color:#714B67;">Planificador de Rutas — Entregas y Retiros</h4>
                     <span class="badge text-bg-secondary">
-                        <t t-esc="selectedStopsCount"/> parada(s)
+                        <t t-esc="totalStopsCount"/> parada(s)
                     </span>
                 </div>
                 <div class="d-flex flex-wrap align-items-center gap-2">
@@ -30,14 +30,14 @@
                     <div class="p-2 border-bottom d-flex flex-column gap-2 bg-light">
                         <div class="d-flex gap-2">
                             <button class="btn btn-primary btn-sm flex-grow-1"
-                                    t-att-disabled="state.routing or selectedStopsCount === 0"
+                                    t-att-disabled="state.routing or totalStopsCount === 0"
                                     t-on-click="onOptimizeRoute">
                                 <i class="fa fa-road me-1"/>
                                 <t t-if="state.routing">Calculando...</t>
                                 <t t-else="">Ruta Óptima (Tráfico Mapbox)</t>
                             </button>
                             <button class="btn btn-outline-primary btn-sm"
-                                    t-att-disabled="selectedStopsCount === 0"
+                                    t-att-disabled="totalStopsCount === 0"
                                     t-on-click="onOpenGoogleMaps"
                                     title="Abrir ruta óptima en Google Maps">
                                 <i class="fa fa-map-marker me-1"/> Google Maps
@@ -52,20 +52,156 @@
                     </div>
 
                     <div class="flex-grow-1 overflow-auto">
-                        <!-- Hub Fijo -->
-                        <div t-if="state.hub" class="p-2 border-bottom d-flex align-items-start gap-2" style="background:#f6f0f5;">
-                            <input type="checkbox" class="form-check-input mt-1" checked="checked" disabled="disabled"/>
-                            <div class="flex-grow-1">
-                                <div class="fw-bold d-flex align-items-center gap-1" style="color:#714B67;">
-                                    <i class="fa fa-home"/>
-                                    <t t-esc="state.hub.name"/>
+                        <!-- Configuración de Inicio / Final / Puntos obligatorios -->
+                        <div class="p-2 border-bottom d-flex flex-column gap-2" style="background:#f6f0f5;">
+
+                            <!-- INICIO -->
+                            <div>
+                                <label class="form-label fw-bold mb-1 small" style="color:#198754;">
+                                    <i class="fa fa-flag me-1"/> Inicio de ruta
+                                </label>
+                                <select class="form-select form-select-sm"
+                                        t-att-value="state.routeConfig.startMode"
+                                        t-on-change="onStartModeChange">
+                                    <option value="hub">Oficina Central / Bodega</option>
+                                    <option value="address">Dirección libre…</option>
+                                    <option value="contact">Elegir contacto…</option>
+                                </select>
+                                <small t-if="state.routeConfig.startMode === 'hub'" class="text-muted d-block mt-1 text-truncate">
+                                    <t t-esc="state.hub and state.hub.address or 'Sin hub configurado'"/>
+                                    <button t-if="state.hub and !state.hub.has_coords" class="btn btn-warning btn-sm py-0 px-1 ms-1"
+                                            t-on-click="() => this.onGeolocalizePartner(state.hub.partner_id)">
+                                        Geolocalizar
+                                    </button>
+                                </small>
+                                <div t-if="state.routeConfig.startMode === 'address'" class="input-group input-group-sm mt-1">
+                                    <input type="text" class="form-control" placeholder="Ej: Av. Las Condes 1234, Santiago"
+                                           t-att-value="state.routeConfig.startQuery"
+                                           t-on-input="(ev) => { this.state.routeConfig.startQuery = ev.target.value; this.state.routeConfig.startPoint = null; }"
+                                           t-on-keydown="(ev) => this.onStartKeydown(ev)"/>
+                                    <button class="btn btn-outline-success" t-on-click="onGeocodeStart" title="Buscar dirección">
+                                        <i class="fa fa-search"/>
+                                    </button>
                                 </div>
-                                <small class="text-muted d-block"><t t-esc="state.hub.address"/></small>
-                                <span class="badge text-bg-dark mt-1">Origen y Destino Fijo</span>
-                                <button t-if="!state.hub.has_coords" class="btn btn-warning btn-sm py-0 px-1 ms-1"
-                                        t-on-click="() => this.onGeolocalizePartner(state.hub.partner_id)">
-                                    Geolocalizar Hub
-                                </button>
+                                <div t-if="state.routeConfig.startMode === 'contact'" class="mt-1">
+                                    <button class="btn btn-outline-success btn-sm w-100" t-on-click="() => this.openPicker('start')">
+                                        <i class="fa fa-address-book me-1"/> Buscar contacto…
+                                    </button>
+                                </div>
+                                <span t-if="(state.routeConfig.startMode === 'address' or state.routeConfig.startMode === 'contact') and state.routeConfig.startPoint"
+                                      class="badge text-bg-success mt-1 d-block text-start text-truncate">
+                                    <i class="fa fa-check me-1"/><t t-esc="state.routeConfig.startPoint.name"/>
+                                </span>
+                            </div>
+
+                            <!-- FINAL -->
+                            <div>
+                                <label class="form-label fw-bold mb-1 small" style="color:#212529;">
+                                    <i class="fa fa-flag-checkered me-1"/> Final de ruta
+                                </label>
+                                <select class="form-select form-select-sm"
+                                        t-att-value="state.routeConfig.endMode"
+                                        t-on-change="onEndModeChange">
+                                    <option value="hub">Oficina Central / Bodega</option>
+                                    <option value="same">Mismo que el inicio</option>
+                                    <option value="open">Sin punto fijo (ruta abierta)</option>
+                                    <option value="address">Dirección libre…</option>
+                                    <option value="contact">Elegir contacto…</option>
+                                </select>
+                                <small t-if="state.routeConfig.endMode === 'open'" class="text-muted d-block mt-1">
+                                    Termina en la última parada óptima (sin regreso).
+                                </small>
+                                <div t-if="state.routeConfig.endMode === 'address'" class="input-group input-group-sm mt-1">
+                                    <input type="text" class="form-control" placeholder="Ej: Bodega, Av. Industrial 456"
+                                           t-att-value="state.routeConfig.endQuery"
+                                           t-on-input="(ev) => { this.state.routeConfig.endQuery = ev.target.value; this.state.routeConfig.endPoint = null; }"
+                                           t-on-keydown="(ev) => this.onEndKeydown(ev)"/>
+                                    <button class="btn btn-outline-dark" t-on-click="onGeocodeEnd" title="Buscar dirección">
+                                        <i class="fa fa-search"/>
+                                    </button>
+                                </div>
+                                <div t-if="state.routeConfig.endMode === 'contact'" class="mt-1">
+                                    <button class="btn btn-outline-dark btn-sm w-100" t-on-click="() => this.openPicker('end')">
+                                        <i class="fa fa-address-book me-1"/> Buscar contacto…
+                                    </button>
+                                </div>
+                                <span t-if="(state.routeConfig.endMode === 'address' or state.routeConfig.endMode === 'contact') and state.routeConfig.endPoint"
+                                      class="badge text-bg-dark mt-1 d-block text-start text-truncate">
+                                    <i class="fa fa-check me-1"/><t t-esc="state.routeConfig.endPoint.name"/>
+                                </span>
+                            </div>
+
+                            <!-- PUNTOS OBLIGATORIOS -->
+                            <div>
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <label class="form-label fw-bold mb-0 small" style="color:#fd7e14;">
+                                        <i class="fa fa-map-pin me-1"/> Puntos obligatorios
+                                    </label>
+                                    <button class="btn btn-outline-warning btn-sm py-0 px-2" t-on-click="addMandatory" title="Agregar punto obligatorio">
+                                        <i class="fa fa-plus"/>
+                                    </button>
+                                </div>
+                                <small t-if="state.mandatory.length === 0" class="text-muted d-block">
+                                    Opcional: paradas que la ruta debe incluir sí o sí.
+                                </small>
+                                <t t-foreach="state.mandatory" t-as="wp" t-key="wp.key">
+                                    <div class="border rounded p-1 mb-1 bg-white">
+                                        <div class="d-flex gap-1 align-items-center">
+                                            <select class="form-select form-select-sm py-0"
+                                                    t-att-value="wp.mode"
+                                                    t-on-change="(ev) => this.onMandatoryModeChange(wp, ev)">
+                                                <option value="address">Dirección</option>
+                                                <option value="contact">Contacto</option>
+                                            </select>
+                                            <button class="btn btn-outline-danger btn-sm py-0 px-1"
+                                                    t-on-click="() => this.removeMandatory(wp.key)" title="Quitar">
+                                                <i class="fa fa-times"/>
+                                            </button>
+                                        </div>
+                                        <div t-if="wp.mode === 'address'" class="input-group input-group-sm mt-1">
+                                            <input type="text" class="form-control" placeholder="Dirección obligatoria"
+                                                   t-att-value="wp.query"
+                                                   t-on-input="(ev) => { wp.query = ev.target.value; wp.has_coords = false; }"
+                                                   t-on-keydown="(ev) => this.onMandatoryKeydown(wp, ev)"/>
+                                            <button class="btn btn-outline-warning" t-on-click="() => this.onGeocodeMandatory(wp)">
+                                                <i class="fa fa-search"/>
+                                            </button>
+                                        </div>
+                                        <div t-if="wp.mode === 'contact'" class="mt-1">
+                                            <button class="btn btn-outline-warning btn-sm w-100" t-on-click="() => this.openPicker(wp.key)">
+                                                <i class="fa fa-address-book me-1"/> Buscar contacto…
+                                            </button>
+                                        </div>
+                                        <span t-if="wp.has_coords" class="badge text-bg-warning mt-1 d-block text-start text-truncate">
+                                            <i class="fa fa-check me-1"/><t t-esc="wp.name"/>
+                                        </span>
+                                    </div>
+                                </t>
+                            </div>
+
+                            <!-- BUSCADOR DE CONTACTOS (compartido) -->
+                            <div t-if="state.picker.field" class="border rounded p-2 bg-white shadow-sm">
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <span class="fw-bold small">Buscar contacto</span>
+                                    <button class="btn btn-link btn-sm p-0 text-decoration-none" t-on-click="closePicker">Cerrar</button>
+                                </div>
+                                <input type="text" class="form-control form-control-sm"
+                                       placeholder="Nombre, calle o comuna…"
+                                       t-att-value="state.picker.term"
+                                       t-on-input="onPickerSearch"/>
+                                <div t-if="state.picker.loading" class="small text-muted mt-1">Buscando…</div>
+                                <div class="mt-1" style="max-height:170px;overflow:auto;">
+                                    <t t-foreach="state.picker.results" t-as="ct" t-key="ct.partner_id">
+                                        <a href="#" class="d-block border-bottom py-1 px-1 text-decoration-none small"
+                                           t-on-click.prevent="() => this.pickContact(ct)">
+                                            <span class="fw-semibold" t-esc="ct.name"/>
+                                            <span t-if="!ct.has_coords" class="badge text-bg-warning ms-1">geo</span>
+                                            <br/><span class="text-muted" t-esc="ct.address"/>
+                                        </a>
+                                    </t>
+                                    <div t-if="!state.picker.loading and state.picker.results.length === 0 and state.picker.term.length >= 2"
+                                         class="small text-muted mt-1">Sin resultados.</div>
+                                </div>
                             </div>
                         </div>
 

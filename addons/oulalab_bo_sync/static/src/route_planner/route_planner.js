@@ -30,7 +30,22 @@ export class OulalabRentalRoutePlanner extends Component {
             selection: {},
             routeOrder: [], // [stop_key, ...]
             routeSummary: null,
+            // Configuración de inicio / final independientes de la ruta.
+            routeConfig: {
+                startMode: "hub",      // 'hub' | 'address' | 'contact'
+                startQuery: "",        // texto de dirección libre
+                startPoint: null,      // {lat, lng, name} resuelto (address/contact)
+                endMode: "hub",        // 'hub' | 'same' | 'open' | 'address' | 'contact'
+                endQuery: "",
+                endPoint: null,
+                resolving: false,
+            },
+            // Puntos obligatorios de tránsito que la ruta debe incluir sí o sí.
+            mandatory: [],             // [{ key, mode, query, name, lat, lng, has_coords }]
+            // Buscador de contactos compartido (inicio / final / punto obligatorio).
+            picker: { field: null, term: "", results: [], loading: false },
         });
+        this._mandatorySeq = 0;
 
         onMounted(async () => {
             await this.ensureLeaflet();
@@ -209,29 +224,52 @@ export class OulalabRentalRoutePlanner extends Component {
         this.markersLayer.clearLayers();
         const bounds = [];
 
-        // 1. Oficina Central / Bodega (SIEMPRE visible)
-        const hub = this.state.hub;
-        if (hub && hub.has_coords) {
-            const hubIcon = L.divIcon({
-                className: "oulalab-hub-marker",
-                html: `<div style="background:#714B67;color:#fff;width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:3px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.4);font-size:15px;"><i class="fa fa-home"></i></div>`,
+        // 1. Anclas de Inicio y Final (según la configuración elegida).
+        const cfg = this.state.routeConfig;
+        const startPreview = cfg.startMode === "hub" ? this.hubPoint() : cfg.startPoint;
+        let endPreview = null;
+        if (cfg.endMode === "hub") endPreview = this.hubPoint();
+        else if (cfg.endMode === "same") endPreview = startPreview;
+        else if (cfg.endMode === "open") endPreview = null;
+        else endPreview = cfg.endPoint;
+
+        const samePt = (a, b) => a && b && Math.abs(a.lat - b.lat) < 1e-7 && Math.abs(a.lng - b.lng) < 1e-7;
+
+        if (startPreview) {
+            const startIcon = L.divIcon({
+                className: "oulalab-start-marker",
+                html: `<div style="background:#198754;color:#fff;width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:3px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.4);font-size:15px;"><i class="fa fa-flag"></i></div>`,
                 iconSize: [34, 34],
                 iconAnchor: [17, 17],
             });
-            L.marker([hub.lat, hub.lng], { icon: hubIcon, zIndexOffset: 1000 })
-                .bindPopup(`<b>${hub.name}</b><br/>${hub.address}<br/><small>Origen y Regreso Fijo</small>`)
+            L.marker([startPreview.lat, startPreview.lng], { icon: startIcon, zIndexOffset: 1100 })
+                .bindPopup(`<b>Inicio</b><br/>${startPreview.name || ""}`)
                 .addTo(this.markersLayer);
-            bounds.push([hub.lat, hub.lng]);
+            bounds.push([startPreview.lat, startPreview.lng]);
+        }
+        // El final solo se dibuja aparte si es un punto fijo distinto del inicio.
+        if (endPreview && !samePt(endPreview, startPreview)) {
+            const endIcon = L.divIcon({
+                className: "oulalab-end-marker",
+                html: `<div style="background:#212529;color:#fff;width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:3px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.4);font-size:15px;"><i class="fa fa-flag-checkered"></i></div>`,
+                iconSize: [34, 34],
+                iconAnchor: [17, 17],
+            });
+            L.marker([endPreview.lat, endPreview.lng], { icon: endIcon, zIndexOffset: 1100 })
+                .bindPopup(`<b>Final</b><br/>${endPreview.name || ""}`)
+                .addTo(this.markersLayer);
+            bounds.push([endPreview.lat, endPreview.lng]);
         }
 
-        // 2. Solo las paradas con checkbox activado aparecen en el mapa
-        const activeStops = this.getActiveStops();
+        // 2. Paradas activas (clientas) + puntos obligatorios de tránsito.
+        const activeStops = [...this.getActiveStops(), ...this.getMandatoryStops()];
         const seenCoords = {};
         for (const stop of activeStops) {
             const seqIdx = this.state.routeOrder.indexOf(stop.stop_key);
             const label = seqIdx >= 0 ? String(seqIdx + 1) : "•";
             const bgColor =
-                stop.action_type === "both" ? "#8e44ad"
+                stop.action_type === "transit" ? "#fd7e14"
+                : stop.action_type === "both" ? "#8e44ad"
                 : stop.action_type === "delivery" ? "#0d6efd"
                 : "#d9534f";
 
@@ -250,18 +288,24 @@ export class OulalabRentalRoutePlanner extends Component {
             });
 
             const c = stop.client;
-            const delHtml = stop.action_type !== "pickup"
-                ? c.deliveries.map((o) => `<div>🚚 <b>Entrega:</b> ${o.name} (${o.status_label})</div>`).join("")
-                : "";
-            const pickHtml = stop.action_type !== "delivery"
-                ? c.pickups.map((o) => `<div>📦 <b>Retiro:</b> ${o.name} (${o.task || o.status_label})</div>`).join("")
-                : "";
-            const badgeSwap = stop.action_type === "both"
-                ? `<div class="badge text-bg-dark mb-1">Mismo viaje: Retiro + Entrega</div>`
-                : "";
+            let popupExtra = "";
+            if (stop.action_type === "transit") {
+                popupExtra = `<div class="badge text-bg-warning">Punto obligatorio de tránsito</div>`;
+            } else if (c) {
+                const delHtml = stop.action_type !== "pickup"
+                    ? c.deliveries.map((o) => `<div>🚚 <b>Entrega:</b> ${o.name} (${o.status_label})</div>`).join("")
+                    : "";
+                const pickHtml = stop.action_type !== "delivery"
+                    ? c.pickups.map((o) => `<div>📦 <b>Retiro:</b> ${o.name} (${o.task || o.status_label})</div>`).join("")
+                    : "";
+                const badgeSwap = stop.action_type === "both"
+                    ? `<div class="badge text-bg-dark mb-1">Mismo viaje: Retiro + Entrega</div>`
+                    : "";
+                popupExtra = `${badgeSwap}${pickHtml}${delHtml}`;
+            }
 
             L.marker([lat, lng], { icon })
-                .bindPopup(`<b>${stop.name}</b><br/><small>${stop.address}</small><hr class="my-1"/>${badgeSwap}${pickHtml}${delHtml}`)
+                .bindPopup(`<b>${stop.name}</b><br/><small>${stop.address}</small><hr class="my-1"/>${popupExtra}`)
                 .addTo(this.markersLayer);
             bounds.push([lat, lng]);
         }
@@ -282,7 +326,7 @@ export class OulalabRentalRoutePlanner extends Component {
             return;
         }
         const sel = this.getClientSel(client);
-        if (!sel.selected && this.selectedStopsCount >= 23) {
+        if (!sel.selected && this.totalStopsCount >= 23) {
             this.notification.add("Máximo 23 paradas por ruta para enrutamiento Mapbox.", { type: "warning" });
             return;
         }
@@ -347,15 +391,284 @@ export class OulalabRentalRoutePlanner extends Component {
         await this.loadData();
     }
 
+    // ----- Inicio / Final / Puntos obligatorios -------------------------------
+
+    hubPoint() {
+        const hub = this.state.hub;
+        if (hub && hub.has_coords) {
+            return { lat: hub.lat, lng: hub.lng, name: hub.name };
+        }
+        return null;
+    }
+
+    /** Geocodifica una dirección libre vía backend (Mapbox). Retorna {lat,lng,name} o null. */
+    async geocodeQuery(query) {
+        const q = (query || "").trim();
+        if (!q) {
+            this.notification.add("Escribe una dirección para buscar.", { type: "warning" });
+            return null;
+        }
+        const res = await this.orm.call("sale.order", "geocode_address", [q]);
+        if (res.error) {
+            this.notification.add(res.error, { type: "danger" });
+            return null;
+        }
+        return { lat: res.lat, lng: res.lng, name: res.label };
+    }
+
+    async onGeocodeStart() {
+        const cfg = this.state.routeConfig;
+        const pt = await this.geocodeQuery(cfg.startQuery);
+        if (pt) {
+            cfg.startPoint = pt;
+            this.clearRouteOverlay();
+            this.renderMarkers();
+        }
+    }
+
+    async onGeocodeEnd() {
+        const cfg = this.state.routeConfig;
+        const pt = await this.geocodeQuery(cfg.endQuery);
+        if (pt) {
+            cfg.endPoint = pt;
+            this.clearRouteOverlay();
+            this.renderMarkers();
+        }
+    }
+
+    // OWL no admite sentencias `if` en handlers inline del template, por eso el
+    // Enter se maneja en estos métodos en vez de dentro de la expresión t-on-keydown.
+    onStartKeydown(ev) {
+        if (ev.key === "Enter") {
+            this.onGeocodeStart();
+        }
+    }
+
+    onEndKeydown(ev) {
+        if (ev.key === "Enter") {
+            this.onGeocodeEnd();
+        }
+    }
+
+    onMandatoryKeydown(wp, ev) {
+        if (ev.key === "Enter") {
+            this.onGeocodeMandatory(wp);
+        }
+    }
+
+    onStartModeChange(ev) {
+        this.state.routeConfig.startMode = ev.target.value;
+        this.state.routeConfig.startPoint = null;
+        this.clearRouteOverlay();
+        this.renderMarkers();
+    }
+
+    onEndModeChange(ev) {
+        this.state.routeConfig.endMode = ev.target.value;
+        this.state.routeConfig.endPoint = null;
+        this.clearRouteOverlay();
+        this.renderMarkers();
+    }
+
+    /** Punto de inicio resuelto (o null + aviso). */
+    async resolveStart() {
+        const cfg = this.state.routeConfig;
+        if (cfg.startMode === "hub") {
+            const pt = this.hubPoint();
+            if (!pt) {
+                this.notification.add("La Oficina Central / Bodega no tiene coordenadas. Geolocalízala primero.", { type: "warning" });
+            }
+            return pt;
+        }
+        if (cfg.startMode === "contact") {
+            if (!cfg.startPoint) {
+                this.notification.add("Elige un contacto para el inicio de la ruta.", { type: "warning" });
+            }
+            return cfg.startPoint;
+        }
+        // address
+        if (!cfg.startPoint) {
+            cfg.startPoint = await this.geocodeQuery(cfg.startQuery);
+        }
+        return cfg.startPoint;
+    }
+
+    /** Punto final resuelto. Retorna {point, open}: open=true => ruta abierta. */
+    async resolveEnd(startPoint) {
+        const cfg = this.state.routeConfig;
+        if (cfg.endMode === "open") {
+            return { point: null, open: true };
+        }
+        if (cfg.endMode === "same") {
+            return { point: startPoint, open: false };
+        }
+        if (cfg.endMode === "hub") {
+            const pt = this.hubPoint();
+            if (!pt) {
+                this.notification.add("La Oficina Central / Bodega no tiene coordenadas para el regreso.", { type: "warning" });
+            }
+            return { point: pt, open: false };
+        }
+        if (cfg.endMode === "contact") {
+            if (!cfg.endPoint) {
+                this.notification.add("Elige un contacto para el final de la ruta.", { type: "warning" });
+            }
+            return { point: cfg.endPoint, open: false };
+        }
+        // address
+        if (!cfg.endPoint) {
+            cfg.endPoint = await this.geocodeQuery(cfg.endQuery);
+        }
+        return { point: cfg.endPoint, open: false };
+    }
+
+    // ----- Buscador de contactos (inicio / final / obligatorio) ---------------
+
+    openPicker(field) {
+        this.state.picker = { field, term: "", results: [], loading: false };
+    }
+
+    closePicker() {
+        this.state.picker = { field: null, term: "", results: [], loading: false };
+    }
+
+    async onPickerSearch(ev) {
+        const term = ev.target.value;
+        this.state.picker.term = term;
+        if (!term || term.trim().length < 2) {
+            this.state.picker.results = [];
+            return;
+        }
+        this.state.picker.loading = true;
+        try {
+            const res = await this.orm.call("sale.order", "search_route_contacts", [term]);
+            this.state.picker.results = res || [];
+        } finally {
+            this.state.picker.loading = false;
+        }
+    }
+
+    async pickContact(contact) {
+        const field = this.state.picker.field;
+        let point = { lat: contact.lat, lng: contact.lng, name: contact.name };
+        if (!contact.has_coords) {
+            const res = await this.orm.call("sale.order", "get_partner_point", [contact.partner_id]);
+            if (res.error) {
+                this.notification.add(res.error, { type: "danger" });
+                return;
+            }
+            point = { lat: res.lat, lng: res.lng, name: res.name };
+        }
+        if (field === "start") {
+            this.state.routeConfig.startPoint = point;
+        } else if (field === "end") {
+            this.state.routeConfig.endPoint = point;
+        } else if (field && field.startsWith("wp_")) {
+            const wp = this.state.mandatory.find((m) => m.key === field);
+            if (wp) {
+                wp.name = point.name;
+                wp.lat = point.lat;
+                wp.lng = point.lng;
+                wp.has_coords = true;
+            }
+        }
+        this.closePicker();
+        this.clearRouteOverlay();
+        this.renderMarkers();
+    }
+
+    // ----- Puntos obligatorios de tránsito ------------------------------------
+
+    addMandatory() {
+        this._mandatorySeq += 1;
+        this.state.mandatory.push({
+            key: `wp_${this._mandatorySeq}`,
+            mode: "address",   // 'address' | 'contact'
+            query: "",
+            name: "",
+            lat: null,
+            lng: null,
+            has_coords: false,
+        });
+    }
+
+    removeMandatory(key) {
+        const idx = this.state.mandatory.findIndex((m) => m.key === key);
+        if (idx >= 0) {
+            this.state.mandatory.splice(idx, 1);
+            this.clearRouteOverlay();
+            this.renderMarkers();
+        }
+    }
+
+    onMandatoryModeChange(wp, ev) {
+        wp.mode = ev.target.value;
+        wp.name = "";
+        wp.query = "";
+        wp.lat = null;
+        wp.lng = null;
+        wp.has_coords = false;
+        this.clearRouteOverlay();
+        this.renderMarkers();
+    }
+
+    async onGeocodeMandatory(wp) {
+        const pt = await this.geocodeQuery(wp.query);
+        if (pt) {
+            wp.name = pt.name;
+            wp.lat = pt.lat;
+            wp.lng = pt.lng;
+            wp.has_coords = true;
+            this.clearRouteOverlay();
+            this.renderMarkers();
+        }
+    }
+
+    /** Paradas obligatorias ya resueltas, en formato de stop. */
+    getMandatoryStops() {
+        return this.state.mandatory
+            .filter((m) => m.has_coords && m.lat != null && m.lng != null)
+            .map((m) => ({
+                stop_key: m.key,
+                partner_id: null,
+                name: m.name || "Punto obligatorio",
+                address: m.name || "",
+                lat: m.lat,
+                lng: m.lng,
+                action_type: "transit",
+                client: null,
+            }));
+    }
+
+    get totalStopsCount() {
+        return this.getActiveStops().length + this.getMandatoryStops().length;
+    }
+
+    // --------------------------------------------------------------------------
+
     async onOptimizeRoute() {
         const activeStops = this.getActiveStops();
-        if (!activeStops.length) {
-            this.notification.add("Marca al menos una clienta para trazar la ruta.", { type: "warning" });
+        const mandatoryStops = this.getMandatoryStops();
+        const allStops = [...activeStops, ...mandatoryStops];
+        if (!allStops.length) {
+            this.notification.add("Marca al menos una clienta o agrega un punto obligatorio para trazar la ruta.", { type: "warning" });
             return;
         }
         this.state.routing = true;
         try {
-            const payload = activeStops.map((s) => ({
+            const startPoint = await this.resolveStart();
+            if (!startPoint) {
+                return;
+            }
+            const { point: endPoint } = await this.resolveEnd(startPoint);
+            // resolveEnd ya avisa si un modo con punto fijo no quedó resuelto.
+            const cfg = this.state.routeConfig;
+            const endUnresolved =
+                (cfg.endMode === "contact" || cfg.endMode === "address" || cfg.endMode === "hub") && !endPoint;
+            if (endUnresolved) {
+                return;
+            }
+            const payload = allStops.map((s) => ({
                 stop_key: s.stop_key,
                 partner_id: s.partner_id,
                 name: s.name,
@@ -365,7 +678,8 @@ export class OulalabRentalRoutePlanner extends Component {
                 must_precede_key: s.must_precede_key || null,
             }));
             const res = await this.orm.call("sale.order", "compute_optimal_rental_route", [
-                this.state.hub,
+                startPoint,
+                endPoint || false,
                 payload,
             ]);
             if (res.error) {
