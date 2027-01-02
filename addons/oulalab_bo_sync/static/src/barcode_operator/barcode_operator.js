@@ -1,340 +1,640 @@
-/** @odoo-module **/
+import base64
+from odoo import api, fields, models
+from odoo.exceptions import UserError
 
-import { Component, onMounted, useRef, useState } from "@odoo/owl";
-import { registry } from "@web/core/registry";
-import { useService } from "@web/core/utils/hooks";
-import { scanBarcode } from "@web/core/barcode/barcode_dialog";
 
-export class OulalabBarcodeOperator extends Component {
-    static template = "oulalab_bo_sync.BarcodeOperator";
+class OulalabBarcodeOperator(models.AbstractModel):
+    _name = 'oulalab.barcode.operator'
+    _description = 'Motor Móvil de Código de Barras y Unicidad de Inventario OulaLab'
 
-    setup() {
-        this.orm = useService("orm");
-        this.notification = useService("notification");
-        this.scanInputRef = useRef("scanInput");
-        this.hasCamera = Boolean(
-            typeof scanBarcode === "function" &&
-            navigator.mediaDevices &&
-            navigator.mediaDevices.getUserMedia
-        );
+    RACK_ROOT_BARCODE = 'STKTCLLTN-LADEHESA'
 
-        this.state = useState({
-            screen: "home",
-            loading: false,
-            counts: { picking: 0, delivery: 0, returns: 0, in_5asec: 0, in_repair: 0 },
-            racks: [],
-            loc5asecName: "",
-            locRepairName: "",
+    # -------------------------------------------------------------------------
+    # HELPERS DE BÚSQUEDA Y UBICACIÓN ACTUAL
+    # -------------------------------------------------------------------------
+    @api.model
+    def _clean_scanned_code(self, raw_code):
+        code = (raw_code or '').strip()
+        if '/' in code and code.lower().startswith('http'):
+            code = code.rstrip('/').split('/')[-1].strip()
+        return code
 
-            // Ubicaciones (Origen opcional en Transferencia Interna + Destino)
-            sourceLocationId: "",
-            selectedLocationId: "",
-            fiveAsecMode: "to_5asec",
-            repairNote: "",
-            scanValue: "",
-            recentScans: [],
+    @api.model
+    def _is_parent_rack_root(self, location):
+        if not location:
+            return False
+        name = (location.name or '').strip().lower()
+        barcode = (location.barcode or '').strip().upper()
+        return name == 'racks' or barcode == self.RACK_ROOT_BARCODE
 
-            // Sesión de Inventario (para confirmar al final)
-            inventoryQueue: [],
+    @api.model
+    def _find_product_by_scan(self, raw_code):
+        code = self._clean_scanned_code(raw_code)
+        if not code:
+            return self.env['product.product']
+        Product = self.env['product.product'].with_context(active_test=False)
+        prod = Product.search([
+            '|', ('barcode', '=ilike', code), ('default_code', '=ilike', code),
+        ], limit=1)
+        if not prod:
+            lot = self.env['stock.lot'].search([('name', '=ilike', code)], limit=1)
+            if lot:
+                prod = lot.product_id
+        return prod
 
-            // Previsualización visual antes de confirmar movimiento (Rack/5asec/Reparación)
-            pendingMove: null,
+    @api.model
+    def _find_location_by_keywords(self, keywords):
+        Location = self.env['stock.location']
+        for kw in keywords:
+            loc = Location.search([
+                ('usage', '=', 'internal'),
+                ('complete_name', 'ilike', kw),
+            ], order='id asc', limit=1)
+            if loc:
+                return loc
+        return Location.browse()
 
-            // Picking / Entregas / Devoluciones
-            pickingFilter: "all",
-            pickings: [],
-            activePickingId: null,
-        });
+    @api.model
+    def _find_picking_type_by_keywords(self, keywords, code=False, warehouse=False):
+        """Primer tipo de operación cuyo nombre contenga alguna de las palabras clave.
 
-        onMounted(async () => {
-            await this.loadDashboard();
-        });
-    }
+        ``code`` limita a ese código (p. ej. 'internal'). Con ``warehouse`` busca primero
+        en los tipos de esa bodega y luego en los de su compañía, para no tomar el tipo de
+        otra compañía solo porque tiene menor secuencia.
+        """
+        PT = self.env['stock.picking.type']
+        domain = [('code', '=', code)] if code else []
+        if warehouse:
+            scopes = [[('warehouse_id', '=', warehouse.id)], [('company_id', '=', warehouse.company_id.id)]]
+        else:
+            scopes = [[]]
+        for scope in scopes:
+            for kw in keywords:
+                pt = PT.search(domain + scope + [('name', 'ilike', kw)], limit=1)
+                if pt:
+                    return pt
+        return PT.browse()
 
-    get isOrderScreen() {
-        return ["picking", "delivery", "return"].includes(this.state.screen);
-    }
+    @api.model
+    def _get_product_current_location(self, product):
+        """
+        Obtiene la ubicación física real priorizando el último movimiento completado
+        (sin importar si tiene Contacto o no e ignorando salidas a Ajustes de Inventario).
+        """
+        if not product:
+            return self.env['stock.location'].browse()
 
-    async loadDashboard() {
-        this.state.loading = true;
-        try {
-            const data = await this.orm.call("oulalab.barcode.operator", "get_operator_dashboard_data", []);
-            this.state.counts = data.counts;
-            this.state.racks = data.racks || [];
-            this.state.loc5asecName = data.loc_5asec_name;
-            this.state.locRepairName = data.loc_repair_name;
-            if (!this.state.selectedLocationId && this.state.racks.length) {
-                this.state.selectedLocationId = String(this.state.racks[0].id);
+        variants = product.product_tmpl_id.with_context(active_test=False).product_variant_ids
+        variant_ids = variants.ids or [product.id]
+
+        last_move = self.env['stock.move.line'].sudo().search([
+            ('product_id', 'in', variant_ids),
+            ('state', '=', 'done'),
+            ('quantity', '>', 0),
+            ('location_dest_id.usage', 'in', ('internal', 'transit', 'customer')),
+        ], order='date desc, id desc', limit=1)
+        if last_move:
+            return last_move.location_dest_id
+
+        quant = self.env['stock.quant'].sudo().search([
+            ('product_id', 'in', variant_ids),
+            ('quantity', '>', 0),
+            ('location_id.usage', 'in', ('internal', 'transit', 'customer')),
+        ], order='write_date desc, id desc', limit=1)
+        if quant:
+            return quant.location_id
+
+        studio_loc = getattr(product.product_tmpl_id, 'x_studio_ubicacion_actual_1', False)
+        if studio_loc:
+            return studio_loc
+        return self.env['stock.location'].browse()
+
+    @api.model
+    def _get_product_display_meta(self, product):
+        tmpl = product.product_tmpl_id
+        return {
+            'image_url': f"/web/image/product.template/{tmpl.id}/image_128",
+            'size': (getattr(tmpl, 'x_studio_talla', '') or '').strip(),
+        }
+
+    @api.model
+    def _get_picking_types_for_mode(self, op_mode='picking', line_filter='all'):
+        if op_mode == 'delivery':
+            pt_tcn = self._find_picking_type_by_keywords(['entrega pedido tcn'])
+            pt_btl = self._find_picking_type_by_keywords(['entrega pedido btl'])
+        elif op_mode == 'return':
+            pt_tcn = self._find_picking_type_by_keywords(['retiro de arriendos en terreno'])
+            pt_btl = self._find_picking_type_by_keywords(['prendas retiradas a calidad'])
+        else:
+            pt_tcn = self._find_picking_type_by_keywords(['recolectar pedidos the collection', 'recolectar pedidos tcn'])
+            pt_btl = self._find_picking_type_by_keywords(['recolectar pedidos btl'])
+
+        pt_ids = []
+        if line_filter in ('all', 'tcn') and pt_tcn:
+            pt_ids.append(pt_tcn.id)
+        if line_filter in ('all', 'btl') and pt_btl:
+            pt_ids.append(pt_btl.id)
+        return pt_ids, pt_tcn, pt_btl
+
+    @api.model
+    def operator_lookup_location(self, raw_code):
+        code = self._clean_scanned_code(raw_code)
+        if not code:
+            return {'ok': False, 'message': 'Código de ubicación vacío.'}
+        loc = self.env['stock.location'].search([
+            ('usage', '=', 'internal'),
+            '|', ('barcode', '=ilike', code), ('complete_name', '=ilike', code),
+        ], limit=1)
+        if not loc:
+            return {'ok': False, 'message': f"Ubicación no encontrada para '{code}'."}
+        if self._is_parent_rack_root(loc):
+            return {
+                'ok': False,
+                'message': "No uses la ubicación padre 'Racks'. Escanea un Rack o tramo específico (ej. Rack A - Tramo 1).",
             }
-        } finally {
-            this.state.loading = false;
-        }
-    }
-
-    focusScanInput() {
-        setTimeout(() => {
-            if (this.scanInputRef.el) {
-                this.scanInputRef.el.focus();
-            }
-        }, 120);
-    }
-
-    async openScreen(screen) {
-        this.state.screen = screen;
-        this.state.scanValue = "";
-        this.state.activePickingId = null;
-        this.state.pickingFilter = "all";
-        this.state.pendingMove = null;
-        if (["picking", "delivery", "return"].includes(screen)) {
-            await this.loadPickings();
-        } else if (screen === "home") {
-            await this.loadDashboard();
-        } else {
-            this.focusScanInput();
-        }
-    }
-
-    async loadPickings() {
-        this.state.loading = true;
-        try {
-            this.state.pickings = await this.orm.call(
-                "oulalab.barcode.operator",
-                "get_pending_picking_orders",
-                [this.state.pickingFilter, this.state.screen]
-            );
-        } finally {
-            this.state.loading = false;
-        }
-    }
-
-    get activePicking() {
-        return this.state.pickings.find((p) => p.id === this.state.activePickingId) || null;
-    }
-
-    openPicking(pk) {
-        this.state.activePickingId = pk.id;
-        this.focusScanInput();
-    }
-
-    async onPickingFilter(filter) {
-        this.state.pickingFilter = filter;
-        this.state.activePickingId = null;
-        await this.loadPickings();
-    }
-
-    async onScanLocationCamera(targetField) {
-        if (!this.hasCamera) {
-            this.notification.add("Cámara no disponible en este navegador.", { type: "warning" });
-            return;
-        }
-        try {
-            const barcode = await scanBarcode(this.env);
-            if (!barcode) return;
-            const res = await this.orm.call("oulalab.barcode.operator", "operator_lookup_location", [barcode]);
-            if (res.ok) {
-                this.state[targetField] = String(res.location_id);
-                this.state.pendingMove = null;
-                this.notification.add(res.message, { type: "success" });
-            } else {
-                this.notification.add(res.message, { type: "danger" });
-            }
-        } catch {
-            // Usuario cerró el escáner
-        }
-    }
-
-    async onScanCamera() {
-        if (!this.hasCamera) {
-            this.notification.add("Cámara no disponible en este navegador. Usa el campo de escaneo.", { type: "warning" });
-            return;
-        }
-        try {
-            const barcode = await scanBarcode(this.env);
-            if (barcode) {
-                await this.processScannedCode(barcode);
-            }
-        } catch {
-            // Usuario cerró el escáner
-        }
-    }
-
-    async onScanKeydown(ev) {
-        if (ev.key === "Enter") {
-            ev.preventDefault();
-            const val = this.state.scanValue.trim();
-            this.state.scanValue = "";
-            if (val) {
-                await this.processScannedCode(val);
-            }
-        }
-    }
-
-    async onSubmitManualScan() {
-        const val = this.state.scanValue.trim();
-        this.state.scanValue = "";
-        if (val) {
-            await this.processScannedCode(val);
-        }
-    }
-
-    pushLog(ok, message) {
-        this.state.recentScans.unshift({
-            id: Date.now() + Math.random(),
-            ok,
-            message,
-            time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-        });
-        if (this.state.recentScans.length > 15) {
-            this.state.recentScans.pop();
-        }
-        this.notification.add(message, { type: ok ? "success" : "danger" });
-    }
-
-    async processScannedCode(code) {
-        if (this.isOrderScreen && this.state.activePickingId) {
-            const res = await this.orm.call("oulalab.barcode.operator", "operator_picking_scan", [
-                this.state.activePickingId,
-                code,
-            ]);
-            if (res.ok) {
-                await this.loadPickings();
-            }
-            this.pushLog(res.ok, res.message);
-            this.focusScanInput();
-            return;
+        return {
+            'ok': True,
+            'location_id': loc.id,
+            'location_name': loc.complete_name,
+            'message': f"Ubicación seleccionada: {loc.complete_name}",
         }
 
-        // Flujos con previsualización visual de Ubicación Actual y validaciones
-        let flowType = this.state.screen;
-        if (flowType === "5asec") {
-            flowType = this.state.fiveAsecMode;
-        } else if (flowType === "repair") {
-            flowType = "to_repair";
+    @api.model
+    def operator_lookup_picking(self, raw_code):
+        """Busca una transferencia por QR (WH/..., RO-..., BTL-RO-...) para abrirla en vivo."""
+        code = self._clean_scanned_code(raw_code)
+        if not code:
+            return {'ok': False, 'message': 'Código de operación vacío.'}
+
+        Picking = self.env['stock.picking'].sudo()
+        picking = Picking.search([('name', '=ilike', code)], limit=1)
+        if not picking:
+            picking = Picking.search([
+                ('origin', '=ilike', code),
+                ('state', 'not in', ('done', 'cancel')),
+            ], order='id desc', limit=1)
+        if not picking:
+            return {'ok': False, 'message': f"No se encontró transferencia para '{code}'."}
+
+        pcode = picking.picking_type_code
+        screen = 'return' if pcode == 'incoming' else ('delivery' if pcode == 'outgoing' else 'picking')
+        pt_name = (picking.picking_type_id.name or '').lower()
+        if pcode == 'incoming':
+            tag = 'QC' if 'calidad' in pt_name else 'RETIRO'
+        else:
+            tag = 'BTL' if 'btl' in pt_name else 'TCN'
+
+        lines = []
+        for mv in picking.move_ids.filtered(lambda m: m.state != 'cancel'):
+            qty_req = mv.product_uom_qty
+            qty_done = sum(mv.move_line_ids.mapped('quantity'))
+            curr_loc = self._get_product_current_location(mv.product_id)
+            meta = self._get_product_display_meta(mv.product_id)
+            lines.append({
+                'move_id': mv.id,
+                'product_id': mv.product_id.id,
+                'sku': mv.product_id.default_code or '',
+                'barcode': mv.product_id.barcode or '',
+                'name': mv.product_id.name,
+                'image_url': meta['image_url'],
+                'size': meta['size'],
+                'location': curr_loc.complete_name if curr_loc else mv.location_id.complete_name,
+                'location_short': curr_loc.name if curr_loc else mv.location_id.name,
+                'qty_req': qty_req,
+                'qty_done': qty_done,
+                'done': qty_done >= qty_req,
+            })
+
+        return {
+            'ok': True,
+            'picking_id': picking.id,
+            'name': picking.name,
+            'origin': picking.origin or '',
+            'state': picking.state,
+            'line_type': tag,
+            'partner_name': picking.partner_id.name if picking.partner_id else '',
+            'screen': screen,
+            'lines': lines,
         }
 
-        const srcId = flowType === "internal_rack" && this.state.sourceLocationId
-            ? Number(this.state.sourceLocationId)
-            : false;
-        const dstId = ["inventory", "internal_rack", "from_5asec"].includes(flowType) && this.state.selectedLocationId
-            ? Number(this.state.selectedLocationId)
-            : false;
+    # -------------------------------------------------------------------------
+    # VALIDACIONES DE INCOHERENCIA Y PREVISUALIZACIÓN VISUAL
+    # -------------------------------------------------------------------------
+    @api.model
+    def _validate_flow_coherence(self, prod, flow_type, src_loc, dest_loc, explicit_src_loc=False):
+        if not prod.active:
+            return False, f"Operación bloqueada: '{prod.default_code or prod.name}' está archivado."
+        if prod.type != 'consu' or not prod.is_storable:
+            return False, f"Operación bloqueada: '{prod.name}' no es un producto almacenable (es Servicio o Consumible)."
 
-        const res = await this.orm.call("oulalab.barcode.operator", "operator_preview_garment", [
-            code,
-            flowType,
-            srcId,
-            dstId,
-        ]);
+        src_name = (src_loc.complete_name or '').lower() if src_loc else ''
+        in_rental = ('alquileres' in src_name) or (src_loc and src_loc.usage == 'customer')
+        in_5asec = any(k in src_name for k in ('5asec', 'lavado'))
+        in_repair = any(k in src_name for k in ('reparaciones', 'reparacion'))
 
-        if (!res.ok) {
-            this.pushLog(false, res.message);
-            this.focusScanInput();
-            return;
-        }
+        if flow_type == 'inventory':
+            if not dest_loc:
+                return False, "Selecciona o escanea un Rack destino antes de escanear prendas."
+            if self._is_parent_rack_root(dest_loc):
+                return False, "No puedes asignar inventario al padre 'Racks'. Selecciona un Rack o tramo específico."
+            return True, ''
 
-        if (res.type === "location") {
-            this.state.selectedLocationId = String(res.location_id);
-            this.state.pendingMove = null;
-            this.pushLog(true, res.message);
-            this.focusScanInput();
-            return;
-        }
+        if not dest_loc:
+            return False, "Selecciona o escanea la ubicación destino."
 
-        if (flowType === "inventory") {
-            const already = this.state.inventoryQueue.some((i) => i.product_id === res.product_id);
-            if (already) {
-                this.notification.add(`${res.sku || res.name} ya está en la lista de inventario.`, { type: "warning" });
-            } else {
-                this.state.inventoryQueue.unshift(res);
-                this.notification.add(`Agregada al conteo: ${res.sku || res.name}`, { type: "info" });
-            }
-        } else {
-            this.state.pendingMove = { ...res, flowType };
-        }
-        this.focusScanInput();
-    }
+        if flow_type in ('internal_rack', 'from_5asec') and self._is_parent_rack_root(dest_loc):
+            return False, "No puedes dejar prendas en el padre 'Racks'. Selecciona un Rack o tramo específico."
 
-    removeInventoryItem(productId) {
-        this.state.inventoryQueue = this.state.inventoryQueue.filter((i) => i.product_id !== productId);
-    }
+        if in_rental:
+            return False, (
+                f"Operación no permitida: {prod.default_code or prod.name} figura en '{src_loc.complete_name}' "
+                f"(en poder de cliente). Debes registrar primero su Devolución de Cliente."
+            )
 
-    async onConfirmInventory() {
-        if (!this.state.inventoryQueue.length) return;
-        this.state.loading = true;
-        try {
-            const productIds = this.state.inventoryQueue.map((i) => i.product_id);
-            const res = await this.orm.call("oulalab.barcode.operator", "operator_inventory_confirm", [
-                Number(this.state.selectedLocationId),
-                productIds,
-            ]);
-            this.pushLog(res.ok, res.message);
-            if (res.ok) {
-                this.state.inventoryQueue = [];
-            }
-        } finally {
-            this.state.loading = false;
-            this.focusScanInput();
-        }
-    }
+        if src_loc and dest_loc and src_loc.id == dest_loc.id:
+            return False, f"Movimiento redundante: {prod.default_code or prod.name} ya se encuentra en '{dest_loc.complete_name}'."
 
-    async onConfirmPendingMove() {
-        const pm = this.state.pendingMove;
-        if (!pm) return;
-        this.state.loading = true;
-        try {
-            const srcId = pm.flowType === "internal_rack" && this.state.sourceLocationId
-                ? Number(this.state.sourceLocationId)
-                : false;
-            const res = await this.orm.call("oulalab.barcode.operator", "operator_move_garment_confirmed", [
-                pm.product_id,
-                pm.flowType,
-                srcId,
-                pm.target_location_id || false,
-                pm.flowType === "to_repair" ? (this.state.repairNote || "") : "",
-            ]);
-            this.pushLog(res.ok, res.message);
-            if (res.ok) {
-                this.state.pendingMove = null;
-                if (pm.flowType === "to_repair") {
-                    this.state.repairNote = "";
+        if flow_type == 'internal_rack':
+            if explicit_src_loc and src_loc and src_loc.id != explicit_src_loc.id:
+                return False, (
+                    f"Origen no coincide: indicaste '{explicit_src_loc.name}', pero {prod.default_code or prod.name} "
+                    f"figura actualmente en '{src_loc.complete_name}'."
+                )
+            if explicit_src_loc and dest_loc and explicit_src_loc.id == dest_loc.id:
+                return False, "El Rack de Origen y el Rack de Destino no pueden ser el mismo."
+
+        elif flow_type == 'to_5asec':
+            if in_5asec:
+                return False, f"{prod.default_code or prod.name} ya se encuentra en 5asec ({src_loc.complete_name})."
+
+        elif flow_type == 'from_5asec':
+            if not in_5asec:
+                return False, (
+                    f"Operación no permitida: {prod.default_code or prod.name} NO está en 5asec "
+                    f"(ubicación actual: '{src_loc.complete_name if src_loc else 'Sin stock'}')."
+                )
+
+        elif flow_type == 'to_repair':
+            if in_repair:
+                return False, f"{prod.default_code or prod.name} ya se encuentra en Reparaciones ({src_loc.complete_name})."
+
+        return True, ''
+
+    @api.model
+    def operator_preview_garment(self, raw_code, flow_type, source_location_id=False, target_location_id=False):
+        code = self._clean_scanned_code(raw_code)
+        if not code:
+            return {'ok': False, 'message': 'Código vacío.'}
+
+        if flow_type in ('inventory', 'from_5asec', 'internal_rack'):
+            scanned_loc = self.env['stock.location'].search([
+                ('usage', '=', 'internal'),
+                '|', ('barcode', '=ilike', code), ('complete_name', '=ilike', code),
+            ], limit=1)
+            if scanned_loc:
+                if self._is_parent_rack_root(scanned_loc):
+                    return {
+                        'ok': False,
+                        'message': "No uses el padre 'Racks'. Escanea un Rack o tramo específico.",
+                    }
+                return {
+                    'ok': True,
+                    'type': 'location',
+                    'location_id': scanned_loc.id,
+                    'location_name': scanned_loc.complete_name,
+                    'message': f"Rack destino seleccionado: {scanned_loc.complete_name}",
                 }
-            }
-        } finally {
-            this.state.loading = false;
-            this.focusScanInput();
+
+        prod = self._find_product_by_scan(code)
+        if not prod:
+            return {'ok': False, 'message': f"Prenda no encontrada para el código '{code}'."}
+
+        curr_loc = self._get_product_current_location(prod)
+        explicit_src_loc = self.env['stock.location'].browse(int(source_location_id)).exists() if source_location_id else False
+
+        if flow_type == 'to_5asec':
+            dest_loc = self._find_location_by_keywords(['5asec', 'lavado'])
+        elif flow_type == 'to_repair':
+            dest_loc = self._find_location_by_keywords(['reparaciones', 'reparacion'])
+        else:
+            dest_loc = self.env['stock.location'].browse(int(target_location_id)).exists() if target_location_id else False
+
+        ok, err_msg = self._validate_flow_coherence(prod, flow_type, curr_loc, dest_loc, explicit_src_loc=explicit_src_loc)
+        if not ok:
+            return {'ok': False, 'message': err_msg}
+
+        warning = ''
+        if flow_type == 'inventory' and curr_loc and ('alquileres' in (curr_loc.complete_name or '').lower()):
+            warning = 'Atención: figuraba en Alquileres (cliente). Al confirmar pasará a este Rack.'
+
+        meta = self._get_product_display_meta(prod)
+        return {
+            'ok': True,
+            'type': 'preview',
+            'product_id': prod.id,
+            'sku': prod.default_code or prod.barcode or '',
+            'name': prod.name,
+            'image_url': meta['image_url'],
+            'size': meta['size'],
+            'current_location_id': curr_loc.id if curr_loc else False,
+            'current_location_name': curr_loc.complete_name if curr_loc else 'Sin ubicación / Stock 0',
+            'target_location_id': dest_loc.id if dest_loc else False,
+            'target_location_name': dest_loc.complete_name if dest_loc else '',
+            'warning': warning,
+            'message': f"Prenda lista: {prod.default_code or prod.name}",
         }
-    }
 
-    cancelPendingMove() {
-        this.state.pendingMove = null;
-        this.focusScanInput();
-    }
+    # -------------------------------------------------------------------------
+    # REGLA DE UNICIDAD: QTY = 1, SIN NÚMERO DE SERIE, EN UNA SOLA UBICACIÓN
+    # -------------------------------------------------------------------------
+    @api.model
+    def _client_rental_locations(self):
+        Location = self.env['stock.location'].sudo()
+        Company = self.env['res.company'].sudo()
+        if 'rental_loc_id' not in Company._fields:
+            return Location.browse()
+        roots = Location.browse()
+        for company in Company.search([]):
+            loc = company.rental_loc_id
+            if not loc:
+                continue
+            parent = loc.location_id
+            roots |= parent if parent and parent.usage == 'internal' else loc
+        return Location.search([('id', 'child_of', roots.ids)]) if roots else Location.browse()
 
-    async onValidatePicking() {
-        if (!this.state.activePickingId) return;
-        const res = await this.orm.call("oulalab.barcode.operator", "operator_picking_validate", [
-            this.state.activePickingId,
-        ]);
-        this.pushLog(res.ok, res.message);
-        if (res.ok) {
-            this.state.activePickingId = null;
-            await this.loadPickings();
+    @api.model
+    def _client_stock_explained(self, products):
+        if 'sale.order.line' not in self.env:
+            return False
+        SOL = self.env['sale.order.line'].sudo()
+        if 'qty_returned' not in SOL._fields or 'is_rental' not in SOL._fields:
+            return False
+        lines = SOL.search([
+            ('product_id', 'in', products.ids),
+            ('is_rental', '=', True),
+            ('state', '=', 'sale'),
+            ('qty_delivered', '>', 0),
+        ])
+        return any(line.qty_delivered > line.qty_returned for line in lines)
+
+    @api.model
+    def _consolidation_location_without_scan(self, product, related_products, positive):
+        _, reserved_locs = self.env['product.template']._get_bo_rental_locations()
+        client_locs = self._client_rental_locations()
+        on_client = positive.filtered(lambda q: q.location_id in client_locs)
+        phantom = positive.browse()
+        if on_client and not self._client_stock_explained(related_products):
+            phantom = on_client
+        usable = positive - phantom
+        in_use = usable.filtered(lambda q: q.location_id in reserved_locs)
+        if in_use:
+            return in_use[0].location_id
+        if usable:
+            curr_loc = self._get_product_current_location(product)
+            same = usable.filtered(lambda q: q.location_id == curr_loc)
+            return (same or usable)[0].location_id
+        return phantom[0].location_id
+
+    @api.model
+    def enforce_single_unit_no_serial(self, product, target_location=False):
+        if not product or product.type != 'consu' or not product.is_storable:
+            return {'adjusted_serials': 0, 'adjusted_others': 0, 'location': ''}
+
+        Quant = self.env['stock.quant'].sudo()
+        Product = self.env['product.product'].sudo()
+
+        dom_parts = [('id', '=', product.id)]
+        if product.default_code:
+            dom_parts = ['|', ('default_code', '=', product.default_code)] + dom_parts
+        if product.barcode:
+            dom_parts = ['|', ('barcode', '=', product.barcode)] + dom_parts
+        related_products = Product.search(dom_parts)
+
+        positive = Quant.search([
+            ('product_id', 'in', related_products.ids),
+            ('location_id.usage', '=', 'internal'),
+            ('quantity', '>', 0),
+        ], order='write_date desc, id desc')
+
+        if target_location:
+            inside = positive.filtered(
+                lambda q: (q.location_id.parent_path or '').startswith(target_location.parent_path or '/'))
+            if inside:
+                target_location = inside[0].location_id
+        elif positive:
+            target_location = self._consolidation_location_without_scan(product, related_products, positive)
+
+        if not target_location:
+            curr_loc = self._get_product_current_location(product)
+            if curr_loc and curr_loc.usage == 'internal':
+                target_location = curr_loc
+            else:
+                any_pos = Quant.search([
+                    ('product_id', 'in', related_products.ids),
+                    ('location_id.usage', '=', 'internal'),
+                    ('quantity', '>', 0),
+                ], order='write_date desc, id desc', limit=1)
+                if any_pos:
+                    target_location = any_pos.location_id
+                else:
+                    target_location = self._find_location_by_keywords(['bod shw rm', 'racks', 'garmets btl'])
+
+        if not target_location:
+            raise UserError(f"No se pudo determinar una ubicación interna válida para {product.display_name}.")
+
+        adjusted_serials = 0
+        adjusted_others = 0
+
+        serial_quants = Quant.search([
+            ('product_id', 'in', related_products.ids),
+            ('location_id.usage', '=', 'internal'),
+            ('lot_id', '!=', False),
+            ('quantity', '!=', 0),
+        ])
+        for sq in serial_quants:
+            sq.with_context(inventory_mode=True).write({'inventory_quantity': 0.0})
+            sq.with_context(inventory_name=f"Limpieza serie duplicada ({product.default_code or product.name})").action_apply_inventory()
+            adjusted_serials += 1
+
+        if product.product_tmpl_id.tracking != 'none':
+            product.product_tmpl_id.sudo().write({'tracking': 'none'})
+
+        other_quants = Quant.search([
+            ('product_id', 'in', related_products.ids),
+            ('location_id.usage', '=', 'internal'),
+            ('lot_id', '=', False),
+            ('quantity', '!=', 0),
+        ]).filtered(lambda q: q.product_id.id != product.id or q.location_id.id != target_location.id)
+
+        for oq in other_quants:
+            oq.with_context(inventory_mode=True).write({'inventory_quantity': 0.0})
+            oq.with_context(inventory_name=f"Consolidación ubicación única ({product.default_code or product.name})").action_apply_inventory()
+            adjusted_others += 1
+
+        target_quant = Quant.search([
+            ('product_id', '=', product.id),
+            ('location_id', '=', target_location.id),
+            ('lot_id', '=', False),
+            ('package_id', '=', False),
+            ('owner_id', '=', False),
+        ], limit=1)
+
+        if not target_quant:
+            target_quant = Quant.with_context(inventory_mode=True).create({
+                'product_id': product.id,
+                'location_id': target_location.id,
+                'inventory_quantity': 1.0,
+            })
+            target_quant.with_context(inventory_name=f"Inventario unitario ({product.default_code or product.name})").action_apply_inventory()
+        elif target_quant.quantity != 1.0:
+            target_quant.with_context(inventory_mode=True).write({'inventory_quantity': 1.0})
+            target_quant.with_context(inventory_name=f"Ajuste unitario a 1 ({product.default_code or product.name})").action_apply_inventory()
+
+        return {
+            'adjusted_serials': adjusted_serials,
+            'adjusted_others': adjusted_others,
+            'location': target_location.complete_name,
         }
-    }
 
-    async onSanitizeAllStock() {
-        this.state.loading = true;
-        try {
-            const res = await this.orm.call("oulalab.barcode.operator", "action_sanitize_all_garments_stock", []);
-            this.notification.add(
-                `Saneamiento completo: ${res.fixed_products} prendas corregidas (${res.adjusted_serials} series a 0, ${res.adjusted_others} ubicaciones limpiadas).`,
-                { type: "success" }
-            );
-            await this.loadDashboard();
-        } finally {
-            this.state.loading = false;
+    @api.model
+    def operator_inventory_confirm(self, location_id, product_ids):
+        if not location_id:
+            return {'ok': False, 'message': 'Debe seleccionar un Rack destino.'}
+        if not product_ids:
+            return {'ok': False, 'message': 'No hay prendas escaneadas para validar.'}
+
+        target_loc = self.env['stock.location'].browse(int(location_id)).exists()
+        if not target_loc:
+            return {'ok': False, 'message': 'Ubicación destino no encontrada.'}
+        if self._is_parent_rack_root(target_loc):
+            return {'ok': False, 'message': "No puedes asignar inventario al padre 'Racks'. Selecciona un Rack o tramo específico."}
+
+        products = self.env['product.product'].browse([int(pid) for pid in set(product_ids)]).exists()
+        total_serials = 0
+        total_others = 0
+        count = 0
+        for prod in products:
+            if prod.type != 'consu' or not prod.is_storable:
+                continue
+            res = self.enforce_single_unit_no_serial(prod, target_location=target_loc)
+            total_serials += res['adjusted_serials']
+            total_others += res['adjusted_others']
+            count += 1
+
+        return {
+            'ok': True,
+            'message': (
+                f"Inventario validado: {count} prenda(s) en {target_loc.name} "
+                f"({total_serials} series a 0, {total_others} ubicaciones previas limpiadas)."
+            ),
         }
-    }
-}
 
-registry.category("actions").add("oulalab_barcode_operator", OulalabBarcodeOperator);
+    @api.model
+    def action_sanitize_all_garments_stock(self):
+        garments = self.env['product.product'].search([
+            ('active', '=', True),
+            ('rent_ok', '=', True),
+            ('type', '=', 'consu'),
+            ('is_storable', '=', True),
+            ('default_code', '!=', 'OULABAGRENT'),
+        ])
+        Quant = self.env['stock.quant'].sudo()
+        total_serials = 0
+        total_others = 0
+        fixed_products = 0
+
+        for prod in garments:
+            quants = Quant.search([
+                ('product_id', '=', prod.id),
+                ('location_id.usage', '=', 'internal'),
+                ('quantity', '!=', 0),
+            ])
+            has_serial = any(q.lot_id for q in quants)
+            multi_loc = len(quants) != 1 or (quants and quants[0].quantity != 1.0)
+            if has_serial or multi_loc:
+                res = self.enforce_single_unit_no_serial(prod)
+                total_serials += res['adjusted_serials']
+                total_others += res['adjusted_others']
+                fixed_products += 1
+
+        return {
+            'fixed_products': fixed_products,
+            'adjusted_serials': total_serials,
+            'adjusted_others': total_others,
+        }
+
+    # -------------------------------------------------------------------------
+    # DATOS INICIALES PARA LA CONSOLA MÓVIL
+    # -------------------------------------------------------------------------
+    @api.model
+    def get_operator_dashboard_data(self):
+        Picking = self.env['stock.picking']
+        Location = self.env['stock.location']
+        Quant = self.env['stock.quant'].sudo()
+
+        pick_ids, _, _ = self._get_picking_types_for_mode('picking', 'all')
+        del_ids, _, _ = self._get_picking_types_for_mode('delivery', 'all')
+        ret_ids, _, _ = self._get_picking_types_for_mode('return', 'all')
+
+        open_states = ('assigned', 'confirmed', 'waiting')
+        pick_count = Picking.search_count([('picking_type_id', 'in', pick_ids), ('state', 'in', open_states)]) if pick_ids else 0
+        del_count = Picking.search_count([('picking_type_id', 'in', del_ids), ('state', 'in', open_states)]) if del_ids else 0
+        ret_count = Picking.search_count([('picking_type_id', 'in', ret_ids), ('state', 'in', open_states)]) if ret_ids else 0
+
+        loc_5asec = self._find_location_by_keywords(['5asec', 'lavado'])
+        loc_repair = self._find_location_by_keywords(['reparaciones', 'reparacion'])
+
+        in_5asec_count = Quant.search_count([('location_id', 'child_of', loc_5asec.id), ('quantity', '>', 0)]) if loc_5asec else 0
+        in_repair_count = Quant.search_count([('location_id', 'child_of', loc_repair.id), ('quantity', '>', 0)]) if loc_repair else 0
+
+        racks = Location.search([
+            ('usage', '=', 'internal'),
+            '|', '|', '|',
+            ('complete_name', 'ilike', 'rack'),
+            ('complete_name', 'ilike', 'garmets btl'),
+            ('complete_name', 'ilike', 'bod shw rm'),
+            ('complete_name', 'ilike', '/qc'),
+        ], order='complete_name asc').filtered(lambda l: not self._is_parent_rack_root(l))
+
+        return {
+            'counts': {
+                'picking': pick_count,
+                'delivery': del_count,
+                'returns': ret_count,
+                'in_5asec': in_5asec_count,
+                'in_repair': in_repair_count,
+            },
+            'racks': [
+                {'id': l.id, 'name': l.complete_name, 'barcode': l.barcode or ''}
+                for l in racks
+            ],
+            'loc_5asec_name': loc_5asec.complete_name if loc_5asec else 'No encontrada (5asec)',
+            'loc_repair_name': loc_repair.complete_name if loc_repair else 'No encontrada (Reparaciones)',
+        }
+
+    # -------------------------------------------------------------------------
+    # MODOS POR PEDIDO: PICKING / ENTREGAS A CLIENTES / DEVOLUCIONES
+    # -------------------------------------------------------------------------
+    @api.model
+    def get_pending_picking_orders(self, line_filter='all', op_mode='picking'):
+        Picking = self.env['stock.picking']
+        pt_ids, pt_tcn, pt_btl = self._get_picking_types_for_mode(op_mode, line_filter)
+        if not pt_ids:
+            return []
+
+        pickings = Picking.search([
+            ('picking_type_id', 'in', pt_ids),
+            ('state', 'in', ('assigned', 'confirmed', 'waiting')),
+        ], order='scheduled_date asc, id asc')
+
+        result = []
+        for pk in pickings:
+            if op_mode == 'return':
+                tag = 'QC' if (pt_btl and pk.picking_type_id.id == pt_btl.id) else 'RETIRO'
+            else:
+                tag = 'BTL' if (pt_btl and pk.picking_type_id.id == pt_btl.id) else 'TCN'
+
+            lines = []
+            for mv in pk.move_ids.filtered(lambda m: m.state != 'cancel'):
+                qty_req = mv.product_uom_qty
+                qty_done
