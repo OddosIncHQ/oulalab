@@ -1,3 +1,4 @@
+import base64
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
@@ -143,6 +144,57 @@ class OulalabBarcodeOperator(models.AbstractModel):
             'message': f"Ubicación seleccionada: {loc.complete_name}",
         }
 
+    @api.model
+    def operator_lookup_picking(self, raw_code):
+        """Busca una transferencia por QR (WH/..., RO-..., BTL-RO-...) para abrirla en vivo."""
+        code = self._clean_scanned_code(raw_code)
+        if not code:
+            return {'ok': False, 'message': 'Código de operación vacío.'}
+
+        Picking = self.env['stock.picking'].sudo()
+        picking = Picking.search([('name', '=ilike', code)], limit=1)
+        if not picking:
+            picking = Picking.search([
+                ('origin', '=ilike', code),
+                ('state', 'not in', ('done', 'cancel')),
+            ], order='id desc', limit=1)
+        if not picking:
+            return {'ok': False, 'message': f"No se encontró transferencia para '{code}'."}
+
+        pcode = picking.picking_type_code
+        screen = 'return' if pcode == 'incoming' else ('delivery' if pcode == 'outgoing' else 'picking')
+        lines = []
+        for mv in picking.move_ids.filtered(lambda m: m.state != 'cancel'):
+            qty_req = mv.product_uom_qty
+            qty_done = sum(mv.move_line_ids.mapped('quantity'))
+            curr_loc = self._get_product_current_location(mv.product_id)
+            meta = self._get_product_display_meta(mv.product_id)
+            lines.append({
+                'move_id': mv.id,
+                'product_id': mv.product_id.id,
+                'sku': mv.product_id.default_code or '',
+                'barcode': mv.product_id.barcode or '',
+                'name': mv.product_id.name,
+                'image_url': meta['image_url'],
+                'size': meta['size'],
+                'location': curr_loc.complete_name if curr_loc else mv.location_id.complete_name,
+                'location_short': curr_loc.name if curr_loc else mv.location_id.name,
+                'qty_req': qty_req,
+                'qty_done': qty_done,
+                'done': qty_done >= qty_req,
+            })
+
+        return {
+            'ok': True,
+            'picking_id': picking.id,
+            'name': picking.name,
+            'origin': picking.origin or '',
+            'state': picking.state,
+            'partner_name': picking.partner_id.name if picking.partner_id else '',
+            'screen': screen,
+            'lines': lines,
+        }
+
     # -------------------------------------------------------------------------
     # VALIDACIONES DE INCOHERENCIA Y PREVISUALIZACIÓN VISUAL
     # -------------------------------------------------------------------------
@@ -265,11 +317,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
     # -------------------------------------------------------------------------
     @api.model
     def _client_rental_locations(self):
-        """Árbol de ubicaciones donde la prenda está en manos de la clienta.
-
-        Sale de la ubicación de alquiler de cada compañía (Alquiler TCN): se toma su padre si
-        es interno (Alquileres: Alquiler TCN, Alquiler BTL, Clutch Rentals) o ella misma.
-        """
         Location = self.env['stock.location'].sudo()
         Company = self.env['res.company'].sudo()
         if 'rental_loc_id' not in Company._fields:
@@ -285,11 +332,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
 
     @api.model
     def _client_stock_explained(self, products):
-        """¿Hay un arriendo que explique que la prenda está con una clienta?
-
-        Sí, si una orden de arriendo confirmada la tiene entregada y no devuelta: es el mismo
-        dato con que Odoo marca la orden como retirada por la clienta (estado de arriendo 'return').
-        """
         if 'sale.order.line' not in self.env:
             return False
         SOL = self.env['sale.order.line'].sudo()
@@ -305,18 +347,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
 
     @api.model
     def _consolidation_location_without_scan(self, product, related_products, positive):
-        """Dónde dejar la prenda cuando nadie la escaneó (saneo de stock, carga del catálogo).
-
-        Guard anti-fantasma (#57): si la prenda figura en flota EN USO (Alquiler TCN/BTL, QC,
-        Returns, Prep, Packing, 5àsec, Reparaciones, Sanitize) se ancla ahí y no se consolida
-        hacia disponible, para no crear una unidad disponible mientras el arriendo sigue vigente.
-
-        Excepción: un registro en el árbol de Alquileres (en manos de la clienta) solo cuenta si
-        un arriendo lo explica. Sin eso es un fantasma (p. ej. una salida que quedó registrada en
-        otra ubicación de alquiler) y no debe borrar el registro del rack: gana el otro registro.
-        Si la prenda solo figura en Alquileres se deja ahí, porque sin otra evidencia no se
-        inventa una unidad disponible.
-        """
         _, reserved_locs = self.env['product.template']._get_bo_rental_locations()
         client_locs = self._client_rental_locations()
         on_client = positive.filtered(lambda q: q.location_id in client_locs)
@@ -355,10 +385,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
         ], order='write_date desc, id desc')
 
         if target_location:
-            # Evidencia física: el operador escaneó la prenda en esa ubicación (inventario de
-            # rack) o la tiene en la mano para un traslado. Manda esa ubicación aunque la prenda
-            # figure en Alquiler; el escáner ya avisa que al confirmar pasará al rack. Si la
-            # prenda está en una sububicación de ella (un rack dentro de Racks), se conserva.
             inside = positive.filtered(
                 lambda q: (q.location_id.parent_path or '').startswith(target_location.parent_path or '/'))
             if inside:
@@ -597,7 +623,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
                     'done': qty_done >= qty_req,
                 })
 
-            # Ordenar líneas por Rack / Ubicación actual para optimizar el recorrido
             lines.sort(key=lambda l: ((l['location_short'] or 'zzz').lower(), (l['location'] or 'zzz').lower(), (l['sku'] or '').lower()))
 
             result.append({
@@ -612,6 +637,38 @@ class OulalabBarcodeOperator(models.AbstractModel):
                 'lines': lines,
             })
         return result
+
+    @api.model
+    def operator_toggle_move_check(self, move_id):
+        """Marca o desmarca manualmente una prenda (checkbox en pantalla)."""
+        move = self.env['stock.move'].sudo().browse(int(move_id))
+        if not move.exists() or move.picking_id.state in ('done', 'cancel'):
+            return {'ok': False, 'message': 'Movimiento no disponible o ya validado.'}
+
+        target_qty = 0.0 if sum(move.move_line_ids.mapped('quantity')) >= move.product_uom_qty else move.product_uom_qty
+        pk = move.picking_id
+        if move.move_line_ids:
+            ml = move.move_line_ids[0]
+            (move.move_line_ids - ml).unlink()
+            ml.write({'quantity': target_qty, 'lot_id': False})
+        else:
+            self.env['stock.move.line'].create({
+                'picking_id': pk.id,
+                'move_id': move.id,
+                'product_id': move.product_id.id,
+                'product_uom_id': move.product_uom.id,
+                'location_id': move.location_id.id,
+                'location_dest_id': move.location_dest_id.id,
+                'quantity': target_qty,
+                'lot_id': False,
+            })
+        if 'picked' in move._fields:
+            move.write({'picked': target_qty > 0})
+        return {
+            'ok': True,
+            'checked': target_qty > 0,
+            'message': f"{'Marcada' if target_qty > 0 else 'Desmarcada'}: {move.product_id.display_name}",
+        }
 
     @api.model
     def operator_picking_scan(self, picking_id, raw_code):
@@ -631,8 +688,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
         if qty_done >= move.product_uom_qty:
             return {'ok': False, 'message': f"{prod.default_code or prod.name} ya fue escaneada en este pedido."}
 
-        # La prenda está en la mano del operador para este traslado: se consolida en su origen,
-        # que es desde donde Odoo la va a sacar al validar (si no, quedaría stock negativo).
         origin = move.location_id if move.location_id.usage == 'internal' else False
         self.enforce_single_unit_no_serial(prod, target_location=origin)
 
@@ -674,6 +729,71 @@ class OulalabBarcodeOperator(models.AbstractModel):
             wiz.process()
         return {'ok': True, 'message': f"Operación {pk.origin or pk.name} validada correctamente."}
 
+    @api.model
+    def operator_picking_validate_signed(self, picking_id, signature_b64=False):
+        pk = self.env['stock.picking'].sudo().browse(int(picking_id)).exists()
+        if not pk:
+            return {'ok': False, 'message': 'Traslado no encontrado.'}
+        if signature_b64 and 'signature' in pk._fields:
+            pk.write({'signature': signature_b64})
+        return self.operator_picking_validate(pk.id)
+
+    @api.model
+    def _get_receipt_report_xmlid(self, picking):
+        if picking.picking_type_code == 'incoming':
+            return 'stock.action_report_picking'
+        return 'stock.action_report_delivery'
+
+    @api.model
+    def operator_print_receipt(self, picking_id):
+        pk = self.env['stock.picking'].sudo().browse(int(picking_id)).exists()
+        if not pk:
+            return {'ok': False, 'message': 'Transferencia no encontrada.'}
+        report = self.env.ref(self._get_receipt_report_xmlid(pk), raise_if_not_found=False)
+        if not report:
+            return {'ok': False, 'message': 'No se encontró el reporte configurado.'}
+        return {'ok': True, 'action': report.report_action(pk)}
+
+    @api.model
+    def operator_send_receipt_email(self, picking_id):
+        pk = self.env['stock.picking'].sudo().browse(int(picking_id)).exists()
+        if not pk:
+            return {'ok': False, 'message': 'Transferencia no encontrada.'}
+        partner = pk.partner_id
+        email_to = (partner.email or '').strip() if partner else ''
+        if not email_to:
+            return {'ok': False, 'message': 'El contacto no tiene correo registrado.'}
+
+        pdf_bytes, _ = self.env['ir.actions.report'].sudo()._render_qweb_pdf(
+            self._get_receipt_report_xmlid(pk), [pk.id]
+        )
+        attachment = self.env['ir.attachment'].sudo().create({
+            'name': f"Comprobante_{pk.name.replace('/', '_')}.pdf",
+            'type': 'binary',
+            'datas': base64.b64encode(pdf_bytes),
+            'res_model': 'stock.picking',
+            'res_id': pk.id,
+            'mimetype': 'application/pdf',
+        })
+        es_recepcion = pk.picking_type_code == 'incoming'
+        mail = self.env['mail.mail'].sudo().create({
+            'subject': f"OulaLab · Comprobante de {'Devolución / Recepción' if es_recepcion else 'Entrega'} ({pk.name})",
+            'body_html': (
+                f"<p>Hola <b>{partner.name}</b>,</p>"
+                f"<p>Adjuntamos el comprobante de tu operación <b>{pk.name}</b>.</p>"
+                f"<p>Saludos,<br/><b>Equipo OulaLab</b></p>"
+            ),
+            'email_to': email_to,
+            'email_from': pk.company_id.email or self.env.company.email or False,
+            'attachment_ids': [(4, attachment.id)],
+        })
+        mail.send()
+        pk.message_post(
+            body=f"Comprobante enviado por correo a <b>{email_to}</b> desde Operaciones QR.",
+            attachment_ids=[attachment.id],
+        )
+        return {'ok': True, 'message': f"Comprobante enviado a {email_to}."}
+
     # -------------------------------------------------------------------------
     # EJECUCIÓN CONFIRMADA DE MOVIMIENTO: 5ASEC / REPARACIÓN / RACK A RACK
     # -------------------------------------------------------------------------
@@ -712,9 +832,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
         self.enforce_single_unit_no_serial(prod, target_location=src_loc if src_loc and src_loc.usage == 'internal' else False)
         if not src_loc or src_loc.usage != 'internal':
             src_loc = self._find_location_by_keywords(['bod shw rm', 'racks'])
-        # Traslado interno de la bodega donde está la prenda. Sin filtrar por bodega y código,
-        # "traslados internos" calzaba con el tipo de otra compañía (menor secuencia) y
-        # "reparaci" con el tipo de órdenes de reparación, que no es un traslado.
         pt = self._find_picking_type_by_keywords(
             pt_keywords, code='internal', warehouse=src_loc.warehouse_id or dest_loc.warehouse_id)
         if not pt:
@@ -727,7 +844,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
             'origin': f"BARCODE-{flow_type.upper()}",
             'note': note or False,
         })
-        # Odoo 19 ya no tiene stock.move.name: la descripción sale del producto.
         move = self.env['stock.move'].create({
             'picking_id': picking.id,
             'product_id': prod.id,
@@ -738,8 +854,6 @@ class OulalabBarcodeOperator(models.AbstractModel):
         })
         picking.action_confirm()
         if move.move_line_ids:
-            # El tipo reserva al confirmar y Odoo ya creó la línea de la prenda: se reutiliza,
-            # porque agregar otra movería dos unidades.
             (move.move_line_ids - move.move_line_ids[0]).unlink()
             move.move_line_ids.write({'quantity': 1.0, 'lot_id': False})
         else:
